@@ -2,6 +2,58 @@
 
 Building from source, the bundled FFmpeg, hardware video encoding, the tests and CI, and how the repository is laid out. Back to the [README](../../README.md).
 
+## Build, run, and develop with Nix
+
+The Flaxative package and development shell support `x86_64-linux` with Nix flakes enabled.
+Run each command from the checkout.
+
+### Build
+
+Build the release package with Rust 1.100. The `result` symlink points to the build output.
+
+```sh
+nix build
+```
+
+A consuming flake with this repository as its `flaxative` input can reference
+`inputs.flaxative.packages.${pkgs.stdenv.hostPlatform.system}.flaxative`.
+
+### Run
+
+Open the client in the current graphical session.
+
+```sh
+nix run
+```
+
+`nix run . -- --debug-info` prints diagnostics without opening a window.
+
+### Develop
+
+Enter the development shell with Rust 1.100, Clippy, rustfmt, and the package's native dependencies.
+
+```sh
+nix develop
+```
+
+The shell provides a Cargo configuration for using the locked sources offline.
+
+```sh
+cargo --config "$FLAXATIVE_CARGO_CONFIG" check --offline --locked --workspace
+cargo --config "$FLAXATIVE_CARGO_CONFIG" run --offline --locked -p flaxative -- --devserver
+```
+
+`nix fmt` formats the Nix files with Alejandra.
+
+### Validate the flake
+
+Evaluate the flake and verify that the packaged executable can print its command-line help in
+the Nix sandbox.
+
+```sh
+nix flake check
+```
+
 ## Build from source
 
 Rust 1.98.1 (pinned in `rust-toolchain.toml`; `rustup` installs it on first use). On
