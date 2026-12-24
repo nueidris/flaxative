@@ -26,4 +26,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# A server that answers slowly, stalls or hangs up (`downloads.rs`), which wiremock cannot do.
+tokio = { workspace = true, features = ["net", "io-util"] }
 wiremock.workspace = true

@@ -317,6 +317,36 @@ async fn server_close_triggers_reconnect_with_resume_payload() {
     );
 }
 
+/// Waits out the real 20 s: the driver reads the system clock.
+#[tokio::test]
+async fn an_unanswered_resume_ends_in_a_new_session() {
+    let server = Server::bind().await;
+    let (connection, mut peer) = tokio::join!(
+        Connection::connect(server.url.clone(), machine()),
+        server.accept()
+    );
+    let mut connection = connection.unwrap();
+    peer.handshake().await;
+    until_state(&mut connection, &ready_state()).await;
+    peer.close(4000).await;
+
+    let mut silent = server.accept().await;
+    silent.send(&fixture("hello.json")).await;
+    assert_eq!(silent.recv().await.op, Opcode::Resume);
+    until_state(&mut connection, &GatewayState::Resuming).await;
+    let gave_up = tokio::time::timeout(Duration::from_secs(30), connection.next())
+        .await
+        .expect("the RESUME deadline");
+    assert_eq!(
+        gave_up,
+        Some(ConnectionEvent::State(GatewayState::Reconnecting))
+    );
+
+    let mut peer = server.accept().await;
+    assert_eq!(peer.handshake().await.op, Opcode::Identify);
+    until_state(&mut connection, &ready_state()).await;
+}
+
 #[tokio::test]
 async fn zstd_roundtrip_both_directions() {
     let server = Server::bind().await;

@@ -14,6 +14,7 @@ use uuid::Uuid;
 use fluxer_proto::errors::{ApiErrorBody, ApiFieldError, INVALID_FORM_BODY};
 
 use crate::captcha::{self, AltchaChallenge};
+use crate::downloads::download_client;
 use crate::error::{ApiError, Result};
 use crate::ratelimit::MAX_RETRY_WAIT;
 
@@ -63,17 +64,25 @@ struct Failure {
 
 /// The body of `response`, at most `max` bytes: a larger one is [`ApiError::Decode`], and
 /// nothing past the cap is read (a `Content-Length` over it is refused before reading).
-pub(crate) async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let too_large = || {
+pub(crate) async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    read_within(response, max).await?.ok_or_else(|| {
         ApiError::Decode(<serde_json::Error as serde::de::Error>::custom(format!(
             "the answer is larger than {max} bytes"
         )))
-    };
+    })
+}
+
+/// The body of `response`, or `None` when it is larger than `max` bytes, announced or counted
+/// (the announced length is only a hint, and absent for a chunked body).
+pub(crate) async fn read_within(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Option<Vec<u8>>> {
     if response
         .content_length()
         .is_some_and(|length| length > max as u64)
     {
-        return Err(too_large());
+        return Ok(None);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -82,11 +91,11 @@ pub(crate) async fn read_capped(mut response: reqwest::Response, max: usize) -> 
         .map_err(|error| ApiError::Transport(error.without_url()))?
     {
         if body.len() + chunk.len() > max {
-            return Err(too_large());
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(Some(body))
 }
 
 impl From<reqwest::Error> for Failure {
@@ -176,7 +185,8 @@ pub type Observer = Arc<dyn Fn(&Exchange<'_>) + Send + Sync>;
 /// REST client for one Fluxer instance.
 ///
 /// Cloning is cheap and clones share its connection pools (one for the instance, one for
-/// [`ApiClient::fetch_media`] and the presigned uploads). A client starts anonymous
+/// [`ApiClient::fetch_media`] and the presigned uploads, one for
+/// [`ApiClient::download_media`]). A client starts anonymous
 /// (discovery and login need no token); [`ApiClient::with_token`] returns the signed-in
 /// client for everything else.
 #[derive(Clone)]
@@ -185,6 +195,8 @@ pub struct ApiClient {
     api: reqwest::Client,
     /// [`ApiClient::http`]: reqwest's default redirect policy.
     plain: reqwest::Client,
+    /// [`ApiClient::download_media`]: like `plain`, without a limit on the total time.
+    pub(crate) downloads: reqwest::Client,
     instance: Url,
     installation_id: Uuid,
     token: Option<SecretString>,
@@ -223,6 +235,7 @@ impl ApiClient {
         Self {
             api,
             plain,
+            downloads: download_client(),
             instance,
             installation_id,
             token: None,

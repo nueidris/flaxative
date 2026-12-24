@@ -777,15 +777,21 @@ fn stereo_needs_64kbit_and_non_voice_profile() {
         &mut app,
         VoiceSettingChange::ProcessingMode(VoiceProcessingMode::Custom),
     );
-    assert!(!capture_config(&app).stereo, "echo cancellation is on");
-    set(&mut app, VoiceSettingChange::EchoCancellation(false));
+    set(
+        &mut app,
+        VoiceSettingChange::NoiseSuppression(Some(NoiseSuppressionBackend::None)),
+    );
+    assert!(!capture_config(&app).stereo, "automatic gain is mono");
     set(&mut app, VoiceSettingChange::AutoGainControl(false));
+    set(&mut app, VoiceSettingChange::NoiseSuppression(None));
     assert!(!capture_config(&app).stereo, "RNNoise is mono");
     set(
         &mut app,
         VoiceSettingChange::NoiseSuppression(Some(NoiseSuppressionBackend::None)),
     );
     let config = capture_config(&app);
+    // Nothing cancels echo yet (#90), so asking for it takes no channel away.
+    assert!(config.echo_cancellation);
     assert!(config.stereo);
     assert_eq!(config.gate, None, "the gate works on one channel");
 

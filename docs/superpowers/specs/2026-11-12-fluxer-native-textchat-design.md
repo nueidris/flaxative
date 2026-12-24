@@ -644,8 +644,8 @@ existing `fetch_media`.
 - Paste: Ctrl+V (or Shift+Insert) in the composer asks the clipboard (`arboard`) for an image
   first, else lets `text_editor` paste text; text over the limit becomes `message.txt`.
 - Copy: text, links and IDs through iced's clipboard; images through `arboard`.
-- Save attachment: save dialog, then the runtime downloads with `fetch_media` (limit raised for
-  attachments to the instance's attachment limit) and writes the file.
+- Save attachment: save dialog, then the runtime streams it with `download_media` (no size
+  limit) into a temporary file beside the target, which takes the target's name when complete.
 
 ## 9. UI (`fluxer-ui`)
 

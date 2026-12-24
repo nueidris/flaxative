@@ -184,6 +184,48 @@ async fn same_origin_307_keeps_the_body_and_the_sudo_header() {
         .expect("a 307 on the same origin is followed with the same request");
 }
 
+/// A download carries nothing of the account, so storage may redirect it to another origin.
+#[tokio::test]
+async fn a_download_follows_a_cross_origin_redirect_without_the_account() {
+    let media = MockServer::start().await;
+    let storage = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/file.zip"))
+        .respond_with(redirect(302, &format!("{}/stored.zip", storage.uri())))
+        .expect(1)
+        .mount(&media)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/stored.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"zip".to_vec()))
+        .expect(1)
+        .mount(&storage)
+        .await;
+
+    let mut download = client(&media)
+        .with_sudo_token(SudoToken::new(SUDO_JWT))
+        .download_media(&format!("{}/file.zip", media.uri()))
+        .await
+        .expect("the redirect is followed");
+    let mut body = Vec::new();
+    while let Some(chunk) = download.chunk().await.expect("a chunk") {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"zip");
+
+    for server in [&media, &storage] {
+        for request in server.received_requests().await.expect("recording") {
+            assert!(
+                request.headers.keys().all(|name| {
+                    name != "authorization" && !name.as_str().starts_with("x-fluxer-")
+                }),
+                "{:?}",
+                request.headers
+            );
+        }
+    }
+}
+
 /// `http://h:p` to `https://h:p`: the same host and port, another scheme, so another origin.
 /// The reverse (`https` to `http`, which reqwest would follow with the token in clear text)
 /// cannot be served by `wiremock`, which speaks plain HTTP only; the policy compares whole
