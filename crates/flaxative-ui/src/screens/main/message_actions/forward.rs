@@ -11,6 +11,7 @@
 //! (The original orders its first fifteen by the user's forward history and channel frecency,
 //! which this client does not keep; a search looks at all of them, as here.)
 
+use flaxative_core::chat::forward_needs_token_warning;
 use flaxative_core::{App, MediaItem, UserAction};
 use fluxer_proto::{Channel, ChannelType, Permissions, Snowflake};
 use iced::widget::text::LineHeight;
@@ -227,8 +228,9 @@ pub fn model(app: &App, state: &State) -> ForwardModel {
     }
 }
 
-/// Applies `message` to the open modal and says what the store is told.
-pub fn update(state: &mut ActionsState, message: Message) -> Vec<UserAction> {
+/// Applies `message` to the open modal and says what the store is told. The modal stays open
+/// under the token warning, so that a cancel goes back to it.
+pub fn update(state: &mut ActionsState, message: Message, app: &App) -> Vec<UserAction> {
     let Some(open) = &mut state.forward else {
         return Vec::new();
     };
@@ -256,7 +258,16 @@ pub fn update(state: &mut ActionsState, message: Message) -> Vec<UserAction> {
                     comment: open.comment.trim().to_owned(),
                 },
             };
-            state.forward = None;
+            let warns = forward_needs_token_warning(
+                app,
+                (open.channel_id, open.message_id),
+                open.media.is_some(),
+                &open.selected,
+                &open.comment,
+            );
+            if !warns {
+                state.forward = None;
+            }
             return vec![action];
         }
     }

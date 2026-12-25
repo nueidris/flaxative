@@ -1333,6 +1333,9 @@ pub enum UserAction {
     CancelEdit(Snowflake),
     /// The answer to the `@everyone` confirm: send, or go back to the draft.
     ConfirmEveryone(bool),
+    /// "Send anyway" in the token warning: what it holds goes on, once. `CloseConfirm` goes
+    /// back to the draft.
+    ConfirmAuthToken,
     /// Attach files to a channel's composer (after a drop or a paste).
     AddFiles {
         channel_id: Snowflake,

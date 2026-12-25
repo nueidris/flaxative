@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use fluxer_proto::models::{Attachment, Embed, EmbedMedia, FavoriteMeme};
 use fluxer_proto::{Message, Snowflake};
 
-use super::actions::{self, Confirm, Forwards};
+use super::actions::{self, Confirm, ForwardRequest, Forwards};
 use super::known::Listed;
 use super::port::{ClipboardWrite, FileDialog, MediaRef, MediaSaved};
 use super::{ChatCtx, Effects};
@@ -426,20 +426,20 @@ impl AttachmentActions {
                 let Some(message) = sent_message(ctx.messages, *channel_id, *message_id) else {
                     return;
                 };
-                let selection = match (Item::of(message, *media), media) {
+                let (attachment_ids, embed_indices) = match (Item::of(message, *media), media) {
                     (Some(_), MediaItem::Attachment(id)) => (vec![*id], Vec::new()),
                     (Some(_), MediaItem::Embed(index)) => (Vec::new(), vec![*index]),
                     (None, _) => return,
                 };
-                actions::forward(
-                    forwards,
-                    (*channel_id, *message_id),
-                    destinations,
-                    comment,
-                    selection,
-                    (ctx, listed),
-                    effects,
-                );
+                let request = ForwardRequest {
+                    channel_id: *channel_id,
+                    message_id: *message_id,
+                    destinations: destinations.clone(),
+                    comment: comment.clone(),
+                    attachment_ids,
+                    embed_indices,
+                };
+                actions::forward(confirm, forwards, request, false, (ctx, listed), effects);
             }
             // "Download" (the hover button, the viewer, the media menu): the save dialog,
             // then the download, by the runtime (#1211). Which items may be downloaded (a

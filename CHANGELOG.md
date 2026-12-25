@@ -62,6 +62,7 @@ How lines get their version (nothing to do per release):
 - Flaxative no longer signs in to fluxer.forked.io by default: on a first start the instance field is empty, and nothing is sent anywhere until you type the address of your instance (accounts you already have keep theirs) (#1556)
 - With several accounts, click an account's name in the community bar (or Shift+Tab to it from the message box and press Enter) to collapse its group to its DM button, which then shows the unread and mention badges of everything hidden; it stays collapsed after a restart (#1576)
 - Settings → Profile can now edit your profile for one community: pick it under "Profile type" to give yourself a nickname, avatar, banner, bio, pronouns and accent color there (#1092)
+- Flaxative asks before it sends a message, edit, forum post or forward that looks like it has a Fluxer login, bot or app token in it; Cancel leaves your text as it was, and your personal notes are not checked
 
 ### Fixes
 

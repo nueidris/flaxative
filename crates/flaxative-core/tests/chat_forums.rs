@@ -13,7 +13,7 @@ use flaxative_core::chat::forums::{
     SEARCH_DEBOUNCE, SearchBoxState, UnreadLabel,
 };
 use flaxative_core::chat::{
-    FileRef, FileSource, ForumAction, UploadCommand, UploadEvent, UploadPath,
+    Confirm, FileRef, FileSource, ForumAction, Held, UploadCommand, UploadEvent, UploadPath,
 };
 use flaxative_core::selectors::{forum_view, post_card};
 use flaxative_core::{
@@ -1375,6 +1375,66 @@ fn submit_json_without_files() {
         })
         .expect("upload");
     assert_eq!(spec.request.auto_archive_duration, Some(10_080));
+}
+
+/// The token warning (fluxerapp/fluxer#4879); the composer's other ways out are in
+/// `chat_auth_tokens.rs`.
+#[test]
+fn submit_with_a_token_asks_first() {
+    let mut app = plain_app();
+    select_forum(&mut app, FORUM);
+    app.apply(forum(ForumAction::OpenComposer {
+        title: Some("Help".to_owned()),
+    }));
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    type_body(&mut app, FORUM, &token);
+    let posts = |effects: &[Effect]| {
+        api_requests(effects)
+            .iter()
+            .filter(|req| matches!(req, ApiRequest::CreateForumPost { .. }))
+            .count()
+    };
+    assert_eq!(posts(&app.apply(forum(ForumAction::SubmitPost))), 0);
+    assert!(matches!(
+        app.chat.confirm.as_ref().and_then(Confirm::held),
+        Some(Held::ForumPost { .. })
+    ));
+
+    // A cancel keeps the post as it was written.
+    app.apply(user(UserAction::CloseConfirm));
+    assert_eq!(app.chat.confirm, None);
+    let composer = forum_view(&app, FORUM).composer.expect("still open");
+    assert_eq!(composer.title, "Help");
+    assert!(!composer.submitting);
+    assert_eq!(app.chat.composer.by_channel[&FORUM].text, token);
+    assert_eq!(posts(&app.apply(user(UserAction::ConfirmAuthToken))), 0);
+
+    // The answer about a body that changed since posts nothing, with a token or without one.
+    for changed in [format!("{token} and more"), "no token any more".to_owned()] {
+        type_body(&mut app, FORUM, &token);
+        app.apply(forum(ForumAction::SubmitPost));
+        assert!(app.chat.confirm.is_some());
+        type_body(&mut app, FORUM, &changed);
+        assert_eq!(posts(&app.apply(user(UserAction::ConfirmAuthToken))), 0);
+        assert_eq!(app.chat.confirm, None);
+        assert_eq!(app.chat.composer.by_channel[&FORUM].text, changed);
+    }
+    assert_eq!(posts(&app.apply(forum(ForumAction::SubmitPost))), 1);
+
+    // The title is sent too.
+    let mut app = plain_app();
+    select_forum(&mut app, FORUM);
+    app.apply(forum(ForumAction::OpenComposer {
+        title: Some(token.clone()),
+    }));
+    type_body(&mut app, FORUM, "what is this?");
+    assert_eq!(posts(&app.apply(forum(ForumAction::SubmitPost))), 0);
+    app.apply(forum(ForumAction::ComposerTitle(format!("{token} help"))));
+    assert_eq!(posts(&app.apply(user(UserAction::ConfirmAuthToken))), 0);
+    assert_eq!(app.chat.confirm, None);
+    assert_eq!(posts(&app.apply(forum(ForumAction::SubmitPost))), 0);
+    assert_eq!(posts(&app.apply(user(UserAction::ConfirmAuthToken))), 1);
+    assert_eq!(app.chat.confirm, None);
 }
 
 #[test]

@@ -27,6 +27,7 @@ use fluxer_proto::{
 };
 
 use super::actions::Confirm;
+use super::auth_tokens::{self, Held};
 use super::autocomplete::{self, AutocompleteItem, AutocompleteState, Sources, Trigger};
 use super::content::{ConvertRules, wire_with};
 use super::expressions::Expressions;
@@ -77,6 +78,17 @@ pub struct Composers {
     /// shows something else: a `ComposerEdited` with that text and another cursor is a
     /// stale echo and changes nothing (#400, Daily use 22b).
     sent_echo: HashMap<Snowflake, (String, usize)>,
+    /// The send [`Confirm::Everyone`] asks about, as it was then.
+    mention_asked: Option<Held>,
+}
+
+/// What the user already agreed to for one [`Composers::send`], in the order it is asked.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Accepted {
+    Nothing,
+    Token,
+    /// The `@everyone` confirm, which comes after the token's.
+    Everyone,
 }
 
 /// What is being written in one channel.
@@ -170,6 +182,16 @@ impl Draft {
             channel_id,
             ..Self::default()
         }
+    }
+
+    /// The draft with its cursors at the start, to compare what would be sent.
+    pub(crate) fn without_cursors(&self) -> Self {
+        let mut draft = self.clone();
+        draft.cursor = 0;
+        if let Some(edit) = &mut draft.edit {
+            edit.cursor = 0;
+        }
+        draft
     }
 
     /// The text being typed: the inline edit's while editing, else the draft's.
@@ -329,9 +351,13 @@ impl Composers {
                 }
             }
             // Another composer is built from the store: nothing it says is an echo.
-            UserAction::SelectChannel(_) => self.sent_echo.clear(),
+            UserAction::SelectChannel(_) => {
+                self.sent_echo.clear();
+                self.drop_mention_confirm(confirm);
+            }
+            UserAction::SelectGuild(_) => self.drop_mention_confirm(confirm),
             UserAction::SendDraft(channel_id) if !env.ctx.legacy_send => {
-                self.send(*channel_id, false, env, confirm, effects);
+                self.send(*channel_id, Accepted::Nothing, env, confirm, effects);
             }
             // The Foundation path sends the text of `ui.drafts`; files in the tray still go
             // as their own upload job.
@@ -339,11 +365,32 @@ impl Composers {
                 self.send_with_files(*channel_id, &env.rules(*channel_id), env.ctx, effects);
             }
             UserAction::ConfirmEveryone(send) => {
-                if let Some(Confirm::Everyone { channel_id }) = confirm.clone() {
+                if matches!(confirm, Some(Confirm::Everyone { .. })) {
                     *confirm = None;
-                    if *send {
-                        self.send(channel_id, true, env, confirm, effects);
+                    if let Some(Held::Send(draft)) = self.mention_asked.take()
+                        && *send
+                        && self.is_unchanged(&draft)
+                    {
+                        let accepted = Accepted::Everyone;
+                        self.send(draft.channel_id, accepted, env, confirm, effects);
                     }
+                }
+            }
+            UserAction::ConfirmAuthToken => {
+                match confirm.as_ref().and_then(Confirm::held).cloned() {
+                    Some(Held::Send(draft)) => {
+                        *confirm = None;
+                        if self.is_unchanged(&draft) {
+                            self.send(draft.channel_id, Accepted::Token, env, confirm, effects);
+                        }
+                    }
+                    Some(Held::Edit(draft)) => {
+                        *confirm = None;
+                        if self.is_unchanged(&draft) {
+                            self.save_edit(draft.channel_id, true, env, confirm, effects);
+                        }
+                    }
+                    Some(Held::ForumPost { .. } | Held::Forward { .. }) | None => {}
                 }
             }
             UserAction::StartReply {
@@ -423,7 +470,9 @@ impl Composers {
                     self.start_edit(channel_id, message_id, env);
                 }
             }
-            UserAction::SaveEdit(channel_id) => self.save_edit(*channel_id, env, confirm, effects),
+            UserAction::SaveEdit(channel_id) => {
+                self.save_edit(*channel_id, false, env, confirm, effects);
+            }
             UserAction::CancelEdit(channel_id) => {
                 if let Some(draft) = self.by_channel.get_mut(channel_id) {
                     draft.edit = None;
@@ -713,9 +762,27 @@ impl Composers {
         });
     }
 
+    /// Whether the draft is still what the user was asked about: an answer about another one
+    /// sends nothing.
+    pub(crate) fn is_unchanged(&self, asked: &Draft) -> bool {
+        self.by_channel
+            .get(&asked.channel_id)
+            .is_some_and(|draft| draft.without_cursors() == *asked)
+    }
+
+    /// The `@everyone` confirm does not follow the user to another channel.
+    fn drop_mention_confirm(&mut self, confirm: &mut Option<Confirm>) {
+        self.mention_asked = None;
+        if matches!(confirm, Some(Confirm::Everyone { .. })) {
+            *confirm = None;
+        }
+    }
+
+    /// `token_accepted`: the user agreed to send this very edit despite its token.
     fn save_edit(
         &mut self,
         channel_id: Snowflake,
+        token_accepted: bool,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
@@ -774,6 +841,15 @@ impl Composers {
         if wire.length_utf16 > limit as usize {
             return;
         }
+        if !token_accepted
+            && let Some(warning) =
+                auth_tokens::warning(env.ctx.channels, &[channel_id], &wire.content, || {
+                    Held::Edit(draft.without_cursors())
+                })
+        {
+            *confirm = Some(warning);
+            return;
+        }
         effects.api(ApiRequest::PatchMessage {
             channel_id,
             message_id: edit.message_id,
@@ -811,7 +887,7 @@ impl Composers {
     pub(crate) fn send(
         &mut self,
         channel_id: Snowflake,
-        confirmed: bool,
+        accepted: Accepted,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
@@ -890,7 +966,21 @@ impl Composers {
         if wire.length_utf16 > limit as usize {
             return;
         }
-        if !confirmed && needs_mention_confirm(ctx, channel, permissions, &wire.content) {
+        if accepted < Accepted::Token
+            && let Some(warning) = auth_tokens::warning(
+                ctx.channels,
+                &[channel_id],
+                &auth_tokens::outgoing_text(&wire.content, &draft.attachments),
+                || Held::Send(draft.without_cursors()),
+            )
+        {
+            *confirm = Some(warning);
+            return;
+        }
+        if accepted < Accepted::Everyone
+            && needs_mention_confirm(ctx, channel, permissions, &wire.content)
+        {
+            self.mention_asked = Some(Held::Send(draft.without_cursors()));
             *confirm = Some(Confirm::Everyone { channel_id });
             return;
         }

@@ -7,12 +7,14 @@
 //! with their own modules, which this one only lists in the menu.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use fluxer_proto::models::{EditMessageRequest, MessageReferenceRequest, SendMessageRequest};
 use fluxer_proto::{
     Channel, ChannelType, GatewayEvent, Message, MessageFlags, MessageType, Permissions, Snowflake,
 };
 
+use super::auth_tokens::{self, Held};
 use super::known::{self, Listed};
 use super::navigation::Navigation;
 use super::port::{ClipboardWrite, CopyWhat};
@@ -32,7 +34,7 @@ pub const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 pub const MAX_FORWARD_DESTINATIONS: usize = 5;
 
 /// A confirm dialog waiting for the user (`app.chat.confirm`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     /// "Delete message".
     Delete {
@@ -56,6 +58,8 @@ pub enum Confirm {
     },
     /// The draft of this channel mentions `@everyone` or `@here`.
     Everyone { channel_id: Snowflake },
+    /// What is about to be sent has a Fluxer token ([`auth_tokens`](super::auth_tokens)).
+    AuthToken(Box<Held>),
     /// "Publish this message?" (Text chat 40, [`announcements`](super::announcements)).
     Crosspost {
         channel_id: Snowflake,
@@ -182,6 +186,7 @@ impl Confirm {
                 ..
             } => Some((*channel_id, *message_id)),
             Self::Everyone { .. }
+            | Self::AuthToken(_)
             | Self::DeleteThread { .. }
             | Self::LeaveThread { .. }
             | Self::PurgeNotes { .. }
@@ -200,6 +205,15 @@ impl Confirm {
             | Self::AnnouncementOff { .. }
             | Self::DeleteGuild { .. }
             | Self::TransferOwnership { .. } => None,
+        }
+    }
+
+    /// What waits for the answer to the token warning, if this is one.
+    #[must_use]
+    pub fn held(&self) -> Option<&Held> {
+        match self {
+            Self::AuthToken(held) => Some(held),
+            _ => None,
         }
     }
 
@@ -232,6 +246,38 @@ impl Confirm {
                 | Self::DeleteGuild { .. }
                 | Self::TransferOwnership { .. }
         )
+    }
+}
+
+/// One forward: the message, or only the attachments and embeds listed here (one item of the
+/// media viewer, Daily use 22a: `MediaViewerModal.tsx:462-493`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ForwardRequest {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub destinations: Vec<Snowflake>,
+    pub comment: String,
+    pub attachment_ids: Vec<Snowflake>,
+    pub embed_indices: Vec<u32>,
+}
+
+impl ForwardRequest {
+    /// Whether only some of the message's media goes, without its text.
+    pub(super) fn media_only(&self) -> bool {
+        !self.attachment_ids.is_empty() || !self.embed_indices.is_empty()
+    }
+}
+
+impl fmt::Debug for ForwardRequest {
+    /// Without the comment, which may hold a token.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForwardRequest")
+            .field("channel_id", &self.channel_id)
+            .field("message_id", &self.message_id)
+            .field("destinations", &self.destinations)
+            .field("attachment_ids", &self.attachment_ids)
+            .field("embed_indices", &self.embed_indices)
+            .finish_non_exhaustive()
     }
 }
 
@@ -899,20 +945,27 @@ pub(crate) fn reduce(
                 message_id,
                 destinations,
                 comment,
-            } => forward(
-                forwards,
-                (*channel_id, *message_id),
-                destinations,
-                comment,
-                (Vec::new(), Vec::new()),
-                (ctx, listed),
-                effects,
-            ),
+            } => {
+                let request = ForwardRequest {
+                    channel_id: *channel_id,
+                    message_id: *message_id,
+                    destinations: destinations.clone(),
+                    comment: comment.clone(),
+                    attachment_ids: Vec::new(),
+                    embed_indices: Vec::new(),
+                };
+                forward(confirm, forwards, request, false, (ctx, listed), effects);
+            }
+            UserAction::ConfirmAuthToken => {
+                forward_accepted(confirm, forwards, (ctx, listed), effects);
+            }
             // The `@everyone` confirm is answered with `ConfirmEveryone`.
             UserAction::CloseConfirm
             | UserAction::SelectChannel(_)
             | UserAction::SelectGuild(_)
-                if confirm.as_ref().is_some_and(|c| c.message().is_some()) =>
+                if confirm
+                    .as_ref()
+                    .is_some_and(|c| c.message().is_some() || c.held().is_some()) =>
             {
                 *confirm = None;
             }
@@ -1127,21 +1180,42 @@ fn normalize_comment(comment: &str) -> (String, u64) {
     }
 }
 
-/// One send per destination with `message_reference.type = 1`, then the comment in each
-/// destination once its forward exists (`MessageCommands.forward`).
-/// Forwards the message, or only the attachments and embeds of `selection` (one item of
-/// the media viewer, Daily use 22a: `MediaViewerModal.tsx:462-493`).
-pub(super) fn forward(
+/// Sends the forward held behind the token warning, if one is and its message still has the
+/// text the user was asked about.
+fn forward_accepted(
+    confirm: &mut Option<Confirm>,
     forwards: &mut Forwards,
-    (channel_id, message_id): (Snowflake, Snowflake),
-    destinations: &[Snowflake],
-    comment: &str,
-    (attachment_ids, embed_indices): (Vec<Snowflake>, Vec<u32>),
     (ctx, listed): Known<'_, '_>,
     effects: &mut Effects<'_>,
 ) {
-    let mut unique: Vec<Snowflake> = Vec::with_capacity(destinations.len());
-    for destination in destinations {
+    let held = confirm.as_ref().and_then(Confirm::held).cloned();
+    let Some(Held::Forward { request, content }) = held else {
+        return;
+    };
+    *confirm = None;
+    let unchanged = known::find(ctx.messages, listed, request.channel_id, request.message_id)
+        .is_some_and(|(_, message)| {
+            auth_tokens::forwarded_content(message, request.media_only()) == content
+        });
+    if unchanged {
+        forward(confirm, forwards, request, true, (ctx, listed), effects);
+    }
+}
+
+/// One send per destination with `message_reference.type = 1`, then the comment in each
+/// destination once its forward exists (`MessageCommands.forward`). A token in the forwarded
+/// text or the comment asks first, unless `token_accepted`.
+pub(super) fn forward(
+    confirm: &mut Option<Confirm>,
+    forwards: &mut Forwards,
+    request: ForwardRequest,
+    token_accepted: bool,
+    (ctx, listed): Known<'_, '_>,
+    effects: &mut Effects<'_>,
+) {
+    let (channel_id, message_id) = (request.channel_id, request.message_id);
+    let mut unique: Vec<Snowflake> = Vec::with_capacity(request.destinations.len());
+    for destination in &request.destinations {
         if !unique.contains(destination) {
             unique.push(*destination);
         }
@@ -1153,21 +1227,33 @@ pub(super) fn forward(
         );
         return;
     }
-    let Some((channel, _, rights)) = sent(ctx, listed, channel_id, message_id) else {
+    let Some((channel, message, rights)) = sent(ctx, listed, channel_id, message_id) else {
         return;
     };
     if !rights.user_message || !rights.can_forward {
         tracing::debug!(%channel_id, %message_id, "not forwarding this message");
         return;
     }
-    let (comment, flags) = normalize_comment(comment);
+    let (comment, flags) = normalize_comment(&request.comment);
+    if !token_accepted {
+        let content = auth_tokens::forwarded_content(message, request.media_only());
+        let text = format!("{content}\n{comment}");
+        let held = || Held::Forward {
+            request: request.clone(),
+            content: content.to_owned(),
+        };
+        if let Some(warning) = auth_tokens::warning(ctx.channels, &unique, &text, held) {
+            *confirm = Some(warning);
+            return;
+        }
+    }
     let reference = MessageReferenceRequest {
         message_id,
         channel_id,
         guild_id: channel.guild_id,
         r#type: 1,
-        attachment_ids,
-        embed_indices,
+        attachment_ids: request.attachment_ids,
+        embed_indices: request.embed_indices,
     };
     // Grows with the newest id the store knows, so nonces do not repeat across runs either.
     let base = ctx

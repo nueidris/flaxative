@@ -46,7 +46,9 @@ use fluxer_proto::{
     Channel, ChannelType, GatewayEvent, Message, Permissions, ReactionEmoji, Snowflake,
 };
 
-use super::composer::{ComposerEnv, Composers, PendingAttachment, attachment_payload};
+use super::actions::Confirm;
+use super::auth_tokens::{self, Held};
+use super::composer::{ComposerEnv, Composers, Draft, PendingAttachment, attachment_payload};
 use super::content::wire_with;
 use super::port::{
     ArchivedBefore, ArchivedKind, ClipboardWrite, ForumAction, ForumPostUploadSpec, UploadEvent,
@@ -414,6 +416,7 @@ impl Forums {
         env: &ForumEnv<'_>,
         composers: &mut Composers,
         uploads: &mut Uploads,
+        confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
     ) {
         let ctx = env.ctx();
@@ -429,7 +432,19 @@ impl Forums {
             CoreEvent::Upload(event) => self.on_upload(event, env, effects),
             CoreEvent::User(UserAction::Forum(action)) => {
                 self.toast = None;
-                self.on_action(action, env, composers, uploads, effects);
+                self.on_action(action, env, composers, uploads, confirm, effects);
+            }
+            CoreEvent::User(UserAction::ConfirmAuthToken) => {
+                let asked = confirm.as_ref().and_then(Confirm::held).cloned();
+                if let Some(asked @ Held::ForumPost { .. }) = asked {
+                    *confirm = None;
+                    let unchanged = self.composer.as_ref().is_some_and(|composer| {
+                        held_post(composer, composers.by_channel.get(&composer.forum_id)) == asked
+                    });
+                    if unchanged {
+                        self.submit(true, env, composers, uploads, confirm, effects);
+                    }
+                }
             }
             CoreEvent::User(UserAction::SelectChannel(id)) => self.on_select(*id, ctx),
             // [`Uploads`] put the draft back; the runtime reports nothing after a cancel, so
@@ -870,6 +885,7 @@ impl Forums {
         env: &ForumEnv<'_>,
         composers: &mut Composers,
         uploads: &mut Uploads,
+        confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
     ) {
         let ctx = env.ctx();
@@ -1001,7 +1017,9 @@ impl Forums {
                     composer.preview = *preview;
                 }
             }
-            ForumAction::SubmitPost => self.submit(env, composers, uploads, effects),
+            ForumAction::SubmitPost => {
+                self.submit(false, env, composers, uploads, confirm, effects);
+            }
             ForumAction::ToggleDefaultReaction(post) => {
                 self.toggle_reaction(*post, None, env, effects);
             }
@@ -1656,12 +1674,19 @@ impl Forums {
     }
 
     /// "Post": the checks of `ForumPostComposer.handleSubmit`, then the post as JSON or, with
-    /// files, as an upload job that takes the draft.
+    /// files, as an upload job that takes the draft. `token_accepted`: the user agreed to
+    /// send this very post despite its token.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the post's checks in the original's order"
+    )]
     fn submit(
         &mut self,
+        token_accepted: bool,
         env: &ForumEnv<'_>,
         composers: &mut Composers,
         uploads: &mut Uploads,
+        confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
     ) {
         let ctx = env.ctx();
@@ -1708,6 +1733,15 @@ impl Forums {
             return;
         }
         composer.error = None;
+        if !token_accepted {
+            let text = auth_tokens::outgoing_text(&content, attachments);
+            let text = format!("{name}\n{text}");
+            let held = || held_post(composer, draft);
+            if let Some(warning) = auth_tokens::warning(ctx.channels, &[forum], &text, held) {
+                *confirm = Some(warning);
+                return;
+            }
+        }
         let mut request = StartForumPost {
             name,
             auto_archive_duration: channel.default_auto_archive_duration,
@@ -1761,6 +1795,15 @@ impl Forums {
         };
         uploads.start_forum_post(spec, sent, effects);
         composer.pending = Some(PendingPost::Upload(nonce));
+    }
+}
+
+/// The post being written, as the token warning asks about it.
+fn held_post(composer: &ForumComposer, draft: Option<&Draft>) -> Held {
+    Held::ForumPost {
+        title: composer.title.trim().to_owned(),
+        tags: composer.tags.clone(),
+        draft: draft.map(Draft::without_cursors).unwrap_or_default(),
     }
 }
 

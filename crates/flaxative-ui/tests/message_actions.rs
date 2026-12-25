@@ -779,6 +779,96 @@ fn forward_limit_5() {
     assert_eq!(forward::COMMENT_PLACEHOLDER, "Add a comment (optional)");
 }
 
+/// The token warning (fluxerapp/fluxer#4879) over the forward modal: it never shows the
+/// token, "Cancel" goes back to the modal as it was, "Send anyway" closes both.
+#[test]
+fn token_warning_over_the_forward_modal() {
+    let mut app = app();
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    let mut open = forward::State::new(GENERAL, ADAS);
+    open.toggle(DM_ADA);
+    open.comment = token.clone();
+    let mut state = State {
+        forward: Some(open),
+        ..State::default()
+    };
+    let send = |state: &mut State, app: &mut App| {
+        let outcome = message_actions::update(state, Message::Forward(forward::Message::Send), app);
+        for action in outcome.actions {
+            app.apply(CoreEvent::User(action));
+        }
+    };
+    send(&mut state, &mut app);
+    let shown = confirm::model(&app, &state).expect("the warning");
+    assert_eq!(shown.title, confirm::TOKEN_WARNING_TITLE);
+    assert_eq!(shown.body, confirm::TOKEN_WARNING_BODY);
+    assert_eq!(shown.primary, confirm::SEND_ANYWAY);
+    assert!(!shown.shift_tip && !shown.preview);
+    assert!(!format!("{shown:?}").contains(&token));
+
+    let outcome =
+        message_actions::update(&mut state, Message::Confirm(confirm::Message::Cancel), &app);
+    assert_actions!(outcome.actions, [UserAction::CloseConfirm]);
+    app.apply(CoreEvent::User(UserAction::CloseConfirm));
+    let open = state.forward.as_ref().expect("the modal is still open");
+    assert_eq!(open.selected, [DM_ADA]);
+    assert_eq!(open.comment, token);
+
+    send(&mut state, &mut app);
+    let outcome = message_actions::update(
+        &mut state,
+        Message::Confirm(confirm::Message::Confirm),
+        &app,
+    );
+    assert_actions!(outcome.actions, [UserAction::ConfirmAuthToken]);
+    assert!(state.forward.is_none());
+}
+
+/// The forwarded message's own token asks too, with no comment. When the message changes under
+/// the warning, "Send anyway" sends nothing and goes back to the modal.
+#[test]
+fn token_in_the_message_keeps_the_forward_modal_open() {
+    let mut app = app();
+    let change = |app: &mut App, content: &str| {
+        let update = json!({
+            "id": ADAS.to_string(),
+            "channel_id": GENERAL.to_string(),
+            "content": content,
+        });
+        app.apply(CoreEvent::Gateway(GatewayEvent::MessageUpdate(Box::new(
+            serde_json::from_value(update).expect("update"),
+        ))));
+    };
+    change(&mut app, &format!("flx_{}", "A1b2".repeat(9)));
+    let mut open = forward::State::new(GENERAL, ADAS);
+    open.toggle(DM_ADA);
+    let mut state = State {
+        forward: Some(open),
+        ..State::default()
+    };
+    let outcome =
+        message_actions::update(&mut state, Message::Forward(forward::Message::Send), &app);
+    assert!(state.forward.is_some());
+    for action in outcome.actions {
+        app.apply(CoreEvent::User(action));
+    }
+    let shown = confirm::model(&app, &state).expect("the warning");
+    assert_eq!(shown.title, confirm::TOKEN_WARNING_TITLE);
+
+    change(&mut app, "no token any more");
+    let outcome = message_actions::update(
+        &mut state,
+        Message::Confirm(confirm::Message::Confirm),
+        &app,
+    );
+    assert_actions!(outcome.actions, [UserAction::ConfirmAuthToken]);
+    let effects = app.apply(CoreEvent::User(UserAction::ConfirmAuthToken));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(app.chat.confirm, None);
+    let open = state.forward.as_ref().expect("the modal is still open");
+    assert_eq!(open.selected, [DM_ADA]);
+}
+
 #[test]
 fn double_click_edit_or_reply_setting() {
     let mut app = app();
