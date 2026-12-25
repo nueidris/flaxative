@@ -195,9 +195,15 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
-    chat.composer
-        .reduce(event, &env, &mut chat.confirm, effects);
+    chat.composer.reduce(
+        event,
+        &env,
+        &mut chat.confirm,
+        &mut chat.thread_admin.toast,
+        effects,
+    );
     // Before the uploads: a voice message's job joins the ones started by this event.
     chat.voice_note
         .reduce(event, ctx, &mut chat.composer, effects);
@@ -235,6 +241,7 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
     let forum_env = forums::ForumEnv {
         composer: &env,

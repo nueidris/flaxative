@@ -26,7 +26,7 @@ use fluxer_proto::{
     Snowflake,
 };
 
-use super::actions::Confirm;
+use super::actions::{ActionBlock, Confirm};
 use super::auth_tokens::{self, Held};
 use super::autocomplete::{self, AutocompleteItem, AutocompleteState, Sources, Trigger};
 use super::content::{ConvertRules, wire_with};
@@ -34,9 +34,10 @@ use super::expressions::Expressions;
 use super::port::{AutocompleteAction, EmojiRef, FileRef, PickTarget, UploadJobSpec, UploadPath};
 use super::settings::ChatSettings;
 use super::state::resolve_limits;
+use super::threads::Threads;
 use super::uploads::{SPOILER_PREFIX, UploadJob, UploadState};
 use super::voice_note::VoiceNoteFile;
-use super::{ChatCtx, Effects};
+use super::{ChatCtx, Effects, thread_admin};
 use crate::effect::ApiRequest;
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::TimerId;
@@ -220,6 +221,7 @@ pub(crate) struct ComposerEnv<'a> {
     pub ctx: &'a ChatCtx<'a>,
     pub expressions: &'a Expressions,
     pub settings: &'a ChatSettings,
+    pub threads: &'a Threads,
 }
 
 impl ComposerEnv<'_> {
@@ -242,18 +244,32 @@ impl ComposerEnv<'_> {
     fn permissions(&self, channel: &Channel) -> Permissions {
         self.ctx.guilds.permissions_in(self.ctx.me.id, channel)
     }
+
+    /// Why the user's messages in `channel_id` cannot be edited now, if so.
+    fn edit_block(&self, channel_id: Snowflake) -> Option<&'static str> {
+        thread_admin::edit_block(
+            self.threads,
+            self.ctx.channels,
+            self.ctx.guilds,
+            self.ctx.me.id,
+            channel_id,
+        )
+        .and_then(ActionBlock::text)
+    }
 }
 
 impl Composers {
+    /// `toast` gets the reason when the thread's state refuses an edit.
     pub(crate) fn reduce(
         &mut self,
         event: &CoreEvent,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         match event {
-            CoreEvent::User(action) => self.on_user(action, env, confirm, effects),
+            CoreEvent::User(action) => self.on_user(action, env, confirm, toast, effects),
             CoreEvent::Timer(timer) => self.on_timer(*timer, effects),
             CoreEvent::Api(ApiResult::TypingCooldown {
                 channel_id,
@@ -310,6 +326,7 @@ impl Composers {
         action: &UserAction,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         match action {
@@ -397,7 +414,7 @@ impl Composers {
                     Some(Held::Edit(draft)) => {
                         *confirm = None;
                         if self.is_unchanged(&draft) {
-                            self.save_edit(draft.channel_id, true, env, confirm, effects);
+                            self.save_edit(draft.channel_id, true, env, confirm, toast, effects);
                         }
                     }
                     Some(Held::ForumPost { .. } | Held::Forward { .. }) | None => {}
@@ -464,7 +481,10 @@ impl Composers {
             } => {
                 let channel_id = *channel_id;
                 if editable(env.ctx, channel_id, *message_id).is_some() {
-                    self.start_edit(channel_id, *message_id, env);
+                    match env.edit_block(channel_id) {
+                        Some(reason) => *toast = Some(reason.to_owned()),
+                        None => self.start_edit(channel_id, *message_id, env),
+                    }
                 }
             }
             UserAction::EditLastMessage(channel_id) => {
@@ -473,6 +493,8 @@ impl Composers {
                     .by_channel
                     .get(&channel_id)
                     .is_some_and(|draft| !draft.text.is_empty() || draft.edit.is_some())
+                    // Without a toast, as in the original (`handleArrowUpEmpty`).
+                    || env.edit_block(channel_id).is_some()
                 {
                     return;
                 }
@@ -494,7 +516,7 @@ impl Composers {
                 }
             }
             UserAction::SaveEdit(channel_id) => {
-                self.save_edit(*channel_id, false, env, confirm, effects);
+                self.save_edit(*channel_id, false, env, confirm, toast, effects);
             }
             UserAction::CancelEdit(channel_id) => {
                 if let Some(draft) = self.by_channel.get_mut(channel_id) {
@@ -837,13 +859,15 @@ impl Composers {
         }
     }
 
-    /// `token_accepted`: the user agreed to send this very edit despite its token.
+    /// `token_accepted`: the user agreed to send this very edit despite its token. An edit the
+    /// thread's state refuses stays open with its text.
     fn save_edit(
         &mut self,
         channel_id: Snowflake,
         token_accepted: bool,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         let rules = env.rules(channel_id);
@@ -871,33 +895,26 @@ impl Composers {
             return;
         };
         let wire = wire_with(draft, &rules);
-        if wire.content.is_empty() {
-            let keep = !record.message.attachments.is_empty()
-                && env.settings.keep_attachments_on_empty_edit;
-            if keep {
-                effects.api(ApiRequest::PatchMessage {
-                    channel_id,
-                    message_id: edit.message_id,
-                    request: fluxer_proto::models::EditMessageRequest {
-                        content: Some(String::new()),
-                        ..Default::default()
-                    },
-                });
-                draft.edit = None;
-            } else {
-                // The edit stays open behind the confirm.
-                *confirm = Some(Confirm::Delete {
-                    channel_id,
-                    message_id: edit.message_id,
-                });
-            }
+        let empty = wire.content.is_empty();
+        let keep =
+            !record.message.attachments.is_empty() && env.settings.keep_attachments_on_empty_edit;
+        if empty && !keep {
+            // The edit stays open behind the confirm.
+            *confirm = Some(Confirm::Delete {
+                channel_id,
+                message_id: edit.message_id,
+            });
             return;
         }
-        if wire.content == record.message.content {
+        if !empty && wire.content == record.message.content {
             draft.edit = None;
             return;
         }
         if wire.length_utf16 > limit as usize {
+            return;
+        }
+        if let Some(reason) = env.edit_block(channel_id) {
+            *toast = Some(reason.to_owned());
             return;
         }
         if !token_accepted

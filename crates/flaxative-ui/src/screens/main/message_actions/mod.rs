@@ -211,6 +211,7 @@ pub const fn icon(action: MessageAction) -> IconName {
         MessageAction::CopyLink => IconName::Link,
         MessageAction::MarkUnread => IconName::EnvelopeOpen,
         MessageAction::Pin | MessageAction::Unpin => IconName::PushPin,
+        MessageAction::Bookmark | MessageAction::RemoveBookmark => IconName::BookmarkSimple,
         MessageAction::Delete
         | MessageAction::RemoveReactions
         | MessageAction::RemoveAllReactions => IconName::Trash,
@@ -222,8 +223,6 @@ pub const fn icon(action: MessageAction) -> IconName {
         MessageAction::More
         | MessageAction::ViewReactions
         | MessageAction::CopyText
-        | MessageAction::Bookmark
-        | MessageAction::RemoveBookmark
         | MessageAction::SuppressEmbeds
         | MessageAction::UnsuppressEmbeds => IconName::DotsThree,
     }

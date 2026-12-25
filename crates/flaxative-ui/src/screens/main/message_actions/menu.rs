@@ -8,8 +8,9 @@
 //! message has "Try again" and Delete.
 //!
 //! The groups and items are the store's ([`ActionsModel::menu`](flaxative_core::chat::ActionsModel));
-//! items the user may not use are left out, as the original hides them. [`model`] is the
-//! testable half, [`over`] draws the open menu over the screen.
+//! items a permission denies are left out, as the original hides them, and Edit in a closed or
+//! locked thread is disabled with the reason under it. [`model`] is the testable half,
+//! [`over`] draws the open menu over the screen.
 //!
 //! A right click on an invite card (#632) opens the menu of its message with the card's
 //! "Copy community ID" (a guild invite) and "Copy channel ID" in a group after it
@@ -23,7 +24,7 @@
 //! selection before the item acts.
 
 use flaxative_core::App;
-use flaxative_core::chat::{EmojiRef, MessageAction};
+use flaxative_core::chat::{ActionBlock, EmojiRef, MessageAction};
 use flaxative_core::selectors::quick_reactions;
 use fluxer_proto::{ReactionEmoji, Snowflake};
 use iced::widget::text::LineHeight;
@@ -145,6 +146,8 @@ pub struct MenuRow {
     pub action: MessageAction,
     pub label: &'static str,
     pub danger: bool,
+    /// Why the row is disabled, on a line under its label.
+    pub blocked: Option<&'static str>,
     pub kind: RowKind,
 }
 
@@ -177,11 +180,12 @@ pub fn model(app: &App, channel_id: Snowflake, message_id: Snowflake) -> MenuMod
             group
                 .items
                 .into_iter()
-                .filter(|item| item.enabled)
+                .filter(|item| !item.reason.is_some_and(ActionBlock::hides))
                 .map(|item| MenuRow {
                     action: item.action,
                     label: label(item.action),
                     danger: item.danger,
+                    blocked: item.reason.and_then(ActionBlock::text),
                     kind: match item.action {
                         MessageAction::QuickReactions(n) => {
                             RowKind::QuickReactions(quick_reactions(app, usize::from(n)))
@@ -289,8 +293,8 @@ pub fn over<'a, M: Clone + 'a>(
                     label: entry.label.to_owned(),
                     on_press: action(entry.action, None),
                     danger: entry.danger,
-                    hint: None,
-                    disabled: false,
+                    hint: entry.blocked.map(str::to_owned),
+                    disabled: entry.blocked.is_some(),
                     icon: None,
                 },
                 RowKind::QuickReactions(emoji) => Item::Custom {

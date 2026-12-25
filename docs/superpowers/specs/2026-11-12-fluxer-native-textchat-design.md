@@ -359,9 +359,11 @@ inserts it instead) and `POST /gifs/register-share`.
 
 ### 3.6 Message actions
 
-Hover bar (`MessageActionBar.tsx:463-690`): 3 quick reactions, Add Reaction, Edit or Reply,
-Forward, Create thread, More; Shift expands it (Copy message ID, Copy message link, Mark as
-unread, Pin/Unpin, Reply, Delete instead of More). Context menu (`MessageContextMenu.tsx:423-664`):
+Hover bar (`MessageActionBar.tsx:463-690`, upstream #4876 and #4878): 3 quick reactions, a
+divider, Add Reaction, Edit or Reply, Forward, More; Shift expands it (Copy message ID, Copy
+message link, Mark as unread, Bookmark/Remove bookmark, Pin/Unpin, Create thread, Reply, Add
+Reaction, Edit, Forward, Delete instead of More). Edit is disabled with the reason in a closed
+or locked thread. Context menu (`MessageContextMenu.tsx:423-664`):
 4 quick reactions, "Add reaction" submenu (16 + "Other reaction…"), "View reactions"; Edit,
 Reply, Forward, Create thread; Copy message, Pin/Unpin, Bookmark/Remove bookmark, Mark as
 unread, Copy message link, Speak message (§1: later), Suppress embeds; Remove reactions,

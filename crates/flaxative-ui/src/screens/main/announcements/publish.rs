@@ -6,9 +6,9 @@
 //! ([`announcement_actions`](flaxative_core::selectors::announcement_actions), the original's
 //! `canCrosspostMessage`); [`actions`] puts its item into the store's
 //! [`message_actions`](flaxative_core::selectors::message_actions) where the original has it:
-//! in the hover bar after Forward and before Create thread ("Published", disabled, once the
-//! message went out), in the context menu's interaction group after Create thread (only
-//! while unpublished). A click asks with the confirm whose strings are here; Shift skips it.
+//! in the hover bar after Forward, before the closing Delete or More ("Published", disabled,
+//! once the message went out), in the context menu's interaction group after Create thread
+//! (only while unpublished). A click asks with the confirm whose strings are here; Shift skips it.
 
 use flaxative_core::App;
 use flaxative_core::chat::{ActionsModel, MenuGroup, MenuItem, MessageAction};
@@ -52,16 +52,10 @@ pub fn actions(
     else {
         return model;
     };
-    // The bar: before Create thread, else before the closing Delete or More.
     let at = model
         .bar
         .iter()
-        .position(|entry| {
-            matches!(
-                entry.action,
-                MessageAction::CreateThread | MessageAction::Delete | MessageAction::More
-            )
-        })
+        .position(|entry| matches!(entry.action, MessageAction::Delete | MessageAction::More))
         .unwrap_or(model.bar.len());
     model.bar.insert(at, item);
     // The menu: only "Publish", last of the interaction group.

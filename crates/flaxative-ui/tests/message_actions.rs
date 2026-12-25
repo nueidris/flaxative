@@ -16,7 +16,7 @@ use flaxative_ui::screens::main::expressions;
 use flaxative_ui::screens::main::message_actions::{
     self, Message, State, confirm, forward, hover_bar, menu,
 };
-use fluxer_proto::{GatewayEvent, Message as ProtoMessage, Snowflake};
+use fluxer_proto::{GatewayEvent, Message as ProtoMessage, Permissions, Snowflake};
 use iced::{Point, Rectangle, Size};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -119,6 +119,7 @@ fn labels(entries: &[hover_bar::BarEntry]) -> Vec<&'static str> {
         .iter()
         .map(|entry| match entry {
             hover_bar::BarEntry::Reaction(_) => "<emoji>",
+            hover_bar::BarEntry::Divider => "|",
             hover_bar::BarEntry::Button(button) => button.label,
         })
         .collect()
@@ -131,18 +132,18 @@ fn bar(app: &App, message: Snowflake, shift: bool) -> Vec<&'static str> {
 #[test]
 fn hover_bar_items_and_shift() {
     let mut app = app();
-    // `MessageActionBar.tsx:463-690`: three quick reactions, Add reaction, Reply (or Edit on
-    // the user's own), Forward, Create thread (Forked has threads), More.
+    // `MessageActionBar.tsx:463-690`: three quick reactions, the divider, Add reaction, Reply
+    // (or Edit on the user's own), Forward, More.
     assert_eq!(
         bar(&app, ADAS, false),
         [
             "<emoji>",
             "<emoji>",
             "<emoji>",
+            "|",
             "Add reaction",
             "Reply",
             "Forward",
-            "Create thread",
             "More"
         ]
     );
@@ -152,42 +153,44 @@ fn hover_bar_items_and_shift() {
             "<emoji>",
             "<emoji>",
             "<emoji>",
+            "|",
             "Add reaction",
             "Edit message",
             "Forward",
-            "Create thread",
             "More"
         ]
     );
-    // Shift: the quick reactions give way to Copy message ID, Copy message link, Mark as
-    // unread and Pin; More becomes Delete (the user moderates Forked).
+    // Shift: the quick reactions and their divider give way to Copy message ID, Copy message
+    // link, Mark as unread, Bookmark, Pin and Create thread (Forked has threads); More
+    // becomes Delete (the user moderates Forked).
     assert_eq!(
         bar(&app, ADAS, true),
         [
             "Copy message ID",
             "Copy message link",
             "Mark as unread",
+            "Bookmark message",
             "Pin message",
-            "Add reaction",
-            "Reply",
-            "Forward",
             "Create thread",
+            "Reply",
+            "Add reaction",
+            "Forward",
             "Delete message"
         ]
     );
-    // On the user's own message Reply moves next to Pin, as Edit keeps its place.
     assert_eq!(
         bar(&app, MINE, true),
         [
             "Copy message ID",
             "Copy message link",
             "Mark as unread",
+            "Bookmark message",
             "Pin message",
+            "Create thread",
             "Reply",
             "Add reaction",
             "Edit message",
             "Forward",
-            "Create thread",
             "Delete message"
         ]
     );
@@ -212,7 +215,7 @@ fn hover_bar_items_and_shift() {
         .into_iter()
         .filter_map(|entry| match entry {
             hover_bar::BarEntry::Reaction(emoji) => Some(emoji),
-            hover_bar::BarEntry::Button(_) => None,
+            hover_bar::BarEntry::Divider | hover_bar::BarEntry::Button(_) => None,
         })
         .collect();
     assert_eq!(
@@ -221,17 +224,17 @@ fn hover_bar_items_and_shift() {
         "the store's first three quick reactions"
     );
 
-    // "Show quick reactions" off: no emoji.
+    // "Show quick reactions" off: no emoji and no divider.
     app.chat.settings.show_message_action_bar_quick_reactions = false;
     assert_eq!(
         bar(&app, ADAS, false),
-        ["Add reaction", "Reply", "Forward", "Create thread", "More"]
+        ["Add reaction", "Reply", "Forward", "More"]
     );
     // "Expand with Shift" off: Shift changes nothing.
     app.chat.settings.show_message_action_bar_shift_expand = false;
     assert_eq!(
         bar(&app, ADAS, true),
-        ["Add reaction", "Reply", "Forward", "Create thread", "More"]
+        ["Add reaction", "Reply", "Forward", "More"]
     );
     // "Only show More": More alone, Shift or not.
     app.chat.settings.show_message_action_bar_only_more = true;
@@ -311,6 +314,92 @@ fn hover_bar_items_and_shift() {
             keep_open: false,
         }]
     );
+}
+
+/// The bar draws no button a permission denies, and Edit in a closed thread disabled with the
+/// reason as its tooltip; the menu has the reason under its disabled Edit.
+#[test]
+fn denied_buttons_hide_and_a_blocked_edit_says_why() {
+    const THREAD: Snowflake = Snowflake(1_554_249_000_000_000_400);
+    const CLOSED: &str = "This thread is closed. Reopen it to edit messages.";
+    let mut app = app();
+    let thread = json!({
+        "t": "THREAD_CREATE",
+        "d": {
+            "id": THREAD.to_string(),
+            "type": 11,
+            "guild_id": GUILD.to_string(),
+            "parent_id": GENERAL.to_string(),
+            "owner_id": ADA,
+            "name": "release notes",
+            // The user may read here, but neither react, pin nor reply.
+            "permission_overwrites": [{
+                "id": ME,
+                "type": 1,
+                "allow": "0",
+                "deny": (Permissions::ADD_REACTIONS
+                    | Permissions::PIN_MESSAGES
+                    | Permissions::SEND_MESSAGES).bits().to_string(),
+            }],
+            "thread_metadata": {
+                "archived": true,
+                "auto_archive_duration": 4320,
+                "archive_timestamp": "2026-11-12T09:00:00.000Z",
+                "locked": false,
+            },
+        },
+    });
+    app.apply(CoreEvent::Gateway(dispatch(&thread.to_string())));
+    app.apply(CoreEvent::User(UserAction::SelectChannel(THREAD)));
+    app.apply(CoreEvent::Api(ApiResult::Messages {
+        channel_id: THREAD,
+        before: None,
+        items: vec![message(
+            MINE,
+            author(ME, "charlie"),
+            "Mine.",
+            &json!({ "channel_id": THREAD.to_string() }),
+        )],
+    }));
+
+    let entries = |shift| hover_bar::model(&app, THREAD, MINE, shift).expect("the bar shows");
+    assert_eq!(labels(&entries(false)), [CLOSED, "Forward", "More"]);
+    assert_eq!(
+        labels(&entries(true)),
+        [
+            "Copy message ID",
+            "Copy message link",
+            "Mark as unread",
+            "Bookmark message",
+            CLOSED,
+            "Forward",
+            "Delete message"
+        ]
+    );
+    for shift in [false, true] {
+        for entry in entries(shift) {
+            let hover_bar::BarEntry::Button(button) = entry else {
+                panic!("no quick reactions without ADD_REACTIONS: {entry:?}");
+            };
+            assert_eq!(button.enabled, button.action != MessageAction::Edit);
+        }
+    }
+
+    let rows: Vec<_> = menu::model(&app, THREAD, MINE)
+        .groups
+        .into_iter()
+        .flatten()
+        .collect();
+    let edit = rows
+        .iter()
+        .find(|row| row.action == MessageAction::Edit)
+        .expect("Edit in the menu");
+    assert_eq!((edit.label, edit.blocked), ("Edit message", Some(CLOSED)));
+    assert!(
+        rows.iter()
+            .all(|row| { row.action == MessageAction::Edit || row.blocked.is_none() })
+    );
+    assert!(!rows.iter().any(|row| row.action == MessageAction::Reply));
 }
 
 #[test]

@@ -12,11 +12,11 @@ use flaxative_core::chat::thread_admin::{
     thread_menu, thread_starter, thread_welcome,
 };
 use flaxative_core::chat::{
-    ArchivedBefore, ArchivedKind, BrowserTab, Confirm, ThreadBrowserAction, ThreadEdit,
-    ThreadNotifyLevel,
+    ActionBlock, ArchivedBefore, ArchivedKind, BrowserTab, Confirm, MessageAction,
+    ThreadBrowserAction, ThreadEdit, ThreadNotifyLevel,
 };
-use flaxative_core::selectors::ChannelIcon;
 use flaxative_core::selectors::members::display_name;
+use flaxative_core::selectors::{ChannelIcon, message_actions};
 use flaxative_core::{
     ApiRequest, ApiResult, App, Auth, CoreConfig, CoreEvent, Effect, TimerId, UserAction,
 };
@@ -52,6 +52,7 @@ const M2: Snowflake = Snowflake(1_554_260_000_000_000_102);
 const M9: Snowflake = Snowflake(1_554_260_000_000_000_109);
 
 const EVERYONE: u64 = 1_117_184;
+const SEND_MESSAGES: u64 = 1 << 11;
 const MANAGE_THREADS: u64 = 1 << 34;
 
 /// Who the user is in the guild.
@@ -404,6 +405,316 @@ fn locked_hides_composer_without_manage_threads() {
     let mut moderator = app_as(Rank::Moderator);
     add_thread(&mut moderator, T1, TEXT, shape);
     assert_eq!(thread_composer_notice(&moderator, T1), None);
+}
+
+/// The Edit item of the user's own message in thread `id`: in the compact bar, the expanded
+/// bar and the menu, with whether it is enabled and what it says.
+fn edit_items(app: &mut App, id: Snowflake) -> [Option<(bool, Option<&'static str>)>; 3] {
+    load(app, id, vec![message(M1, id, ME, json!({}))]);
+    let state =
+        |enabled, reason: Option<ActionBlock>| (enabled, reason.and_then(ActionBlock::text));
+    let in_bar = |shift| {
+        message_actions(app, id, M1, shift)
+            .bar
+            .into_iter()
+            .find(|item| item.action == MessageAction::Edit)
+            .map(|item| state(item.enabled, item.reason))
+    };
+    let in_menu = message_actions(app, id, M1, false)
+        .menu
+        .into_iter()
+        .flat_map(|group| group.items)
+        .find(|item| item.action == MessageAction::Edit)
+        .map(|item| state(item.enabled, item.reason));
+    [in_bar(false), in_bar(true), in_menu]
+}
+
+/// `threadEditDenial`: a closed thread blocks edits for everyone, a locked one for all but its
+/// moderators; the compact bar then has Reply instead.
+#[test]
+fn edit_blocked_in_closed_and_locked_threads() {
+    let closed = Shape {
+        archived: true,
+        joined: true,
+        ..Shape::default()
+    };
+    let locked = Shape {
+        locked: true,
+        joined: true,
+        ..Shape::default()
+    };
+    let both = Shape {
+        archived: true,
+        ..locked
+    };
+    let open = Some((true, None));
+    let blocked = |text| [None, Some((false, Some(text))), Some((false, Some(text)))];
+
+    let mut member = app_as(Rank::Member);
+    for (index, (parent, shape, expected)) in [
+        (TEXT, Shape::default(), [open; 3]),
+        (
+            TEXT,
+            closed,
+            blocked("This thread is closed. Reopen it to edit messages."),
+        ),
+        (TEXT, locked, blocked("This thread is locked.")),
+        (TEXT, both, blocked("This thread is locked.")),
+        (
+            FORUM,
+            closed,
+            blocked("This post is closed. Reopen it to edit messages."),
+        ),
+        (FORUM, locked, blocked("This post is locked.")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Snowflake(T1.0 + index as u64);
+        add_thread(&mut member, id, parent, shape);
+        assert_eq!(edit_items(&mut member, id), expected, "case {index}");
+    }
+    assert_eq!(edit_items(&mut member, TEXT), [open; 3], "not a thread");
+
+    let mut moderator = app_as(Rank::Moderator);
+    add_thread(&mut moderator, T1, TEXT, locked);
+    assert_eq!(edit_items(&mut moderator, T1), [open; 3]);
+    add_thread(&mut moderator, T2, TEXT, both);
+    assert_eq!(
+        edit_items(&mut moderator, T2),
+        blocked("This thread is closed. Reopen it to edit messages.")
+    );
+
+    // Without SEND_MESSAGES there is no Reply to show: the blocked Edit keeps its place.
+    let mut thread = thread_json(T3, TEXT, closed);
+    thread["permission_overwrites"] = json!([
+        {"id": GUILD.to_string(), "type": 0, "allow": "0", "deny": SEND_MESSAGES.to_string()}
+    ]);
+    member.apply(gateway("THREAD_CREATE", thread));
+    let text = "This thread is closed. Reopen it to edit messages.";
+    assert_eq!(
+        edit_items(&mut member, T3),
+        [Some((false, Some(text))); 3],
+        "blocked in the compact bar too"
+    );
+}
+
+const CLOSED: &str = "This thread is closed. Reopen it to edit messages.";
+const LOCKED: &str = "This thread is locked.";
+
+fn open_shape() -> Shape {
+    Shape {
+        joined: true,
+        ..Shape::default()
+    }
+}
+
+fn closed_shape() -> Shape {
+    Shape {
+        archived: true,
+        ..open_shape()
+    }
+}
+
+fn locked_shape() -> Shape {
+    Shape {
+        locked: true,
+        ..open_shape()
+    }
+}
+
+/// `T1` of the given shape is open on screen, with a message of the user's.
+fn in_thread(rank: Rank, shape: Shape) -> App {
+    let mut app = app_as(rank);
+    add_thread(&mut app, T1, TEXT, shape);
+    load(&mut app, T1, vec![message(M1, T1, ME, json!({}))]);
+    app
+}
+
+/// The gateway's word that `T1` changed.
+fn reshape(app: &mut App, shape: Shape) {
+    app.apply(gateway("THREAD_UPDATE", thread_json(T1, TEXT, shape)));
+}
+
+fn start_edit(app: &mut App) -> Vec<Effect> {
+    app.apply(user(UserAction::StartEdit {
+        channel_id: T1,
+        message_id: M1,
+    }))
+}
+
+fn type_text(app: &mut App, text: &str) {
+    app.apply(user(UserAction::ComposerEdited {
+        channel_id: T1,
+        text: text.to_owned(),
+        cursor: text.len(),
+    }));
+}
+
+fn save_edit(app: &mut App) -> Vec<Effect> {
+    app.apply(user(UserAction::SaveEdit(T1)))
+}
+
+/// The text of the open edit in `T1`.
+fn edit_text(app: &App) -> Option<&str> {
+    let draft = app.chat.composer.by_channel.get(&T1)?;
+    draft.edit.as_ref().map(|edit| edit.text.as_str())
+}
+
+/// The contents of the message edits sent to the server.
+fn patched(effects: &[Effect]) -> Vec<Option<String>> {
+    api_requests(effects)
+        .into_iter()
+        .filter_map(|req| match req {
+            ApiRequest::PatchMessage { request, .. } => Some(request.content),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The thread's state is checked in the store, whatever asked for the edit: "Edit" says why
+/// not, the Up key does nothing (`handleArrowUpEmpty`), and the draft stays.
+#[test]
+fn blocked_thread_starts_no_edit() {
+    for (rank, shape, reason) in [
+        (Rank::Member, closed_shape(), CLOSED),
+        (Rank::Member, locked_shape(), LOCKED),
+        (Rank::Moderator, closed_shape(), CLOSED),
+    ] {
+        let mut app = in_thread(rank, shape);
+        let toasts = app.chat.thread_admin.toasts;
+        let effects = app.apply(user(UserAction::EditLastMessage(T1)));
+        assert_eq!(patched(&effects), []);
+        assert_eq!(edit_text(&app), None);
+        assert_eq!(app.chat.thread_admin.toasts, toasts, "Up says nothing");
+
+        type_text(&mut app, "for later");
+        for count in 1..=2 {
+            assert_eq!(patched(&start_edit(&mut app)), []);
+            assert_eq!(edit_text(&app), None);
+            assert_eq!(app.chat.thread_admin.toast.as_deref(), Some(reason));
+            assert_eq!(app.chat.thread_admin.toasts, toasts + count);
+        }
+        assert_eq!(app.chat.composer.by_channel[&T1].text, "for later");
+    }
+}
+
+#[test]
+fn open_thread_and_moderator_edit_as_before() {
+    for (rank, shape) in [
+        (Rank::Member, open_shape()),
+        (Rank::Moderator, locked_shape()),
+    ] {
+        for up in [false, true] {
+            let mut app = in_thread(rank, shape);
+            let toasts = app.chat.thread_admin.toasts;
+            if up {
+                app.apply(user(UserAction::EditLastMessage(T1)));
+            } else {
+                start_edit(&mut app);
+            }
+            assert_eq!(edit_text(&app), Some("message 101"));
+            type_text(&mut app, "changed");
+            assert_eq!(patched(&save_edit(&mut app)), [Some("changed".to_owned())]);
+            assert_eq!(edit_text(&app), None);
+            assert_eq!(app.chat.thread_admin.toasts, toasts);
+        }
+    }
+}
+
+/// A thread closed or locked under an open edit: saving, and saving again, sends nothing and
+/// keeps what was typed, until the thread is open again.
+#[test]
+fn thread_blocked_before_the_save_keeps_the_edit() {
+    for (shape, reason) in [(closed_shape(), CLOSED), (locked_shape(), LOCKED)] {
+        let mut app = in_thread(Rank::Member, open_shape());
+        type_text(&mut app, "for later");
+        start_edit(&mut app);
+        type_text(&mut app, "changed");
+        reshape(&mut app, shape);
+        let toasts = app.chat.thread_admin.toasts;
+        for count in 1..=2 {
+            assert_eq!(patched(&save_edit(&mut app)), []);
+            assert_eq!(edit_text(&app), Some("changed"));
+            assert_eq!(app.chat.thread_admin.toast.as_deref(), Some(reason));
+            assert_eq!(app.chat.thread_admin.toasts, toasts + count);
+        }
+
+        reshape(&mut app, open_shape());
+        assert_eq!(patched(&save_edit(&mut app)), [Some("changed".to_owned())]);
+        assert_eq!(edit_text(&app), None);
+        assert_eq!(app.chat.composer.by_channel[&T1].text, "for later");
+    }
+}
+
+/// The same under the token warning: accepting it sends nothing, and a blocked edit does not
+/// ask.
+#[test]
+fn thread_blocked_under_the_token_warning_saves_nothing() {
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    for (shape, reason) in [(closed_shape(), CLOSED), (locked_shape(), LOCKED)] {
+        let mut app = in_thread(Rank::Member, open_shape());
+        start_edit(&mut app);
+        type_text(&mut app, &token);
+        assert_eq!(patched(&save_edit(&mut app)), []);
+        assert!(matches!(app.chat.confirm, Some(Confirm::AuthToken(_))));
+        reshape(&mut app, shape);
+        let toasts = app.chat.thread_admin.toasts;
+        let effects = app.apply(user(UserAction::ConfirmAuthToken));
+        assert_eq!(patched(&effects), []);
+        assert_eq!(app.chat.confirm, None);
+        assert_eq!(edit_text(&app), Some(token.as_str()));
+        assert_eq!(app.chat.thread_admin.toast.as_deref(), Some(reason));
+        assert_eq!(app.chat.thread_admin.toasts, toasts + 1);
+
+        assert_eq!(patched(&save_edit(&mut app)), []);
+        assert_eq!(app.chat.confirm, None, "blocked before the warning");
+
+        // Open again: the used-up answer does not count, the warning comes back.
+        reshape(&mut app, open_shape());
+        assert_eq!(patched(&save_edit(&mut app)), []);
+        assert!(matches!(app.chat.confirm, Some(Confirm::AuthToken(_))));
+        let effects = app.apply(user(UserAction::ConfirmAuthToken));
+        assert_eq!(patched(&effects), [Some(token.clone())]);
+        assert_eq!(edit_text(&app), None);
+    }
+}
+
+/// An emptied edit that keeps its attachments is an edit too; one that asks to delete, and an
+/// unchanged one, send no edit and go on as before.
+#[test]
+fn emptied_and_unchanged_edits_in_a_blocked_thread() {
+    let file = json!({"attachments": [{
+        "id": "1554260000000000500", "filename": "a.png", "size": 3,
+        "url": "https://media.example/a.png", "proxy_url": "https://media.example/a.png",
+        "content_type": "image/png", "width": 1, "height": 1, "flags": 0
+    }]});
+    for keep in [true, false] {
+        let mut app = app_as(Rank::Member);
+        add_thread(&mut app, T1, TEXT, open_shape());
+        load(&mut app, T1, vec![message(M1, T1, ME, file.clone())]);
+        app.chat.settings.keep_attachments_on_empty_edit = keep;
+        start_edit(&mut app);
+        type_text(&mut app, "");
+        reshape(&mut app, closed_shape());
+        let toasts = app.chat.thread_admin.toasts;
+        assert_eq!(patched(&save_edit(&mut app)), []);
+        assert_eq!(edit_text(&app), Some(""));
+        assert_eq!(app.chat.thread_admin.toasts, toasts + u64::from(keep));
+        let asks = (!keep).then_some(Confirm::Delete {
+            channel_id: T1,
+            message_id: M1,
+        });
+        assert_eq!(app.chat.confirm, asks);
+    }
+
+    let mut app = in_thread(Rank::Member, open_shape());
+    start_edit(&mut app);
+    reshape(&mut app, closed_shape());
+    let toasts = app.chat.thread_admin.toasts;
+    assert_eq!(patched(&save_edit(&mut app)), []);
+    assert_eq!(edit_text(&app), None);
+    assert_eq!(app.chat.thread_admin.toasts, toasts);
 }
 
 #[test]

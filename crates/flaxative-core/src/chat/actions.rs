@@ -18,7 +18,7 @@ use super::auth_tokens::{self, Held};
 use super::known::{self, Listed};
 use super::navigation::Navigation;
 use super::port::{ClipboardWrite, CopyWhat};
-use super::{ChatCtx, Effects};
+use super::{ChatCtx, Effects, thread_admin};
 use crate::app::App;
 use crate::effect::{ApiRequest, Effect};
 use crate::event::{ApiResult, CoreEvent, UserAction};
@@ -400,12 +400,41 @@ impl MessageAction {
     }
 }
 
-/// Why an item is disabled. The original hides such items; the UI does the same and keeps
-/// the reason for tooltips.
+/// Why an item is disabled. The original hides what a permission denies and shows a blocked
+/// edit disabled, with [`text`](Self::text) saying why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionBlock {
     /// The user lacks this permission in the channel.
     Permission(Permissions),
+    /// The message is in a closed (archived) thread, or a forum's `post`.
+    ThreadClosed { post: bool },
+    /// The message is in a locked thread, or a forum's `post`, the user does not moderate.
+    ThreadLocked { post: bool },
+}
+
+impl ActionBlock {
+    /// What the disabled item says (`ThreadMessageDescriptors.ts`); `None` when the item is
+    /// hidden instead.
+    #[must_use]
+    pub const fn text(self) -> Option<&'static str> {
+        match self {
+            Self::Permission(_) => None,
+            Self::ThreadClosed { post: false } => {
+                Some("This thread is closed. Reopen it to edit messages.")
+            }
+            Self::ThreadClosed { post: true } => {
+                Some("This post is closed. Reopen it to edit messages.")
+            }
+            Self::ThreadLocked { post: false } => Some("This thread is locked."),
+            Self::ThreadLocked { post: true } => Some("This post is locked."),
+        }
+    }
+
+    /// Whether the item is left out rather than shown disabled.
+    #[must_use]
+    pub const fn hides(self) -> bool {
+        self.text().is_none()
+    }
 }
 
 /// One button of the hover bar.
@@ -441,8 +470,8 @@ pub struct ActionsModel {
 
 /// What the user may do with one message: `getMessagePermissionsForChannel` of the original
 /// (`MessageActionUtils.tsx`), without what this client does not model (blocked authors,
-/// disabled guild operations, verification levels, timeouts, guild previews, thread write
-/// rules).
+/// disabled guild operations, verification levels, timeouts, guild previews, the thread write
+/// rules but the edit's, which [`thread_admin::edit_block`] has).
 #[allow(
     clippy::struct_excessive_bools,
     reason = "one flag per permission check of the original"
@@ -588,6 +617,18 @@ pub fn message_actions(
             }
             let rights = Rights::new(&app.guilds, me.id, channel, message);
             let threads = thread_item(app, channel, message);
+            let editable =
+                rights.user_message && rights.is_author && message.message_snapshots.is_empty();
+            let edit = editable.then(|| {
+                let block = thread_admin::edit_block(
+                    &app.chat.threads,
+                    &app.channels,
+                    &app.guilds,
+                    me.id,
+                    channel_id,
+                );
+                (block.is_none(), block)
+            });
             let saved = app
                 .chat
                 .inbox
@@ -599,8 +640,12 @@ pub fn message_actions(
             let speak = (!effective_content(message).trim().is_empty())
                 .then(|| app.machine.read_aloud.is_busy());
             let mut model = ActionsModel {
-                bar: bar(message, &rights, threads, shift),
-                menu: menu(message, &rights, threads, saved, report, speak),
+                bar: if shift {
+                    expanded_bar(message, &rights, threads, saved, edit)
+                } else {
+                    compact_bar(&rights, edit)
+                },
+                menu: menu(message, &rights, threads, saved, edit, report, speak),
             };
             // A card of a message the channel has not loaded (a pin, a search result, an
             // inbox entry, #863): what needs the loaded message (the composer's reply and
@@ -684,61 +729,101 @@ fn pin_action(message: &Message) -> MessageAction {
     }
 }
 
-fn bar(message: &Message, rights: &Rights, threads: bool, shift: bool) -> Vec<BarItem> {
+const fn bookmark_action(saved: bool) -> MessageAction {
+    if saved {
+        MessageAction::RemoveBookmark
+    } else {
+        MessageAction::Bookmark
+    }
+}
+
+fn bar_item(action: MessageAction, (enabled, reason): Gate) -> BarItem {
+    BarItem {
+        action,
+        enabled,
+        reason,
+    }
+}
+
+/// The bar without Shift: one of Edit and Reply, a blocked edit only where the user cannot
+/// reply either.
+fn compact_bar(rights: &Rights, edit: Option<Gate>) -> Vec<BarItem> {
     let mut items = Vec::new();
-    let mut push = |action, (enabled, reason): Gate| {
-        items.push(BarItem {
-            action,
-            enabled,
-            reason,
-        });
-    };
-    let reply = gate(rights.can_send, Permissions::SEND_MESSAGES);
-    let edit_in_tail =
-        rights.user_message && rights.is_author && message.message_snapshots.is_empty();
-    if rights.can_react && !shift {
-        push(MessageAction::QuickReactions(3), OPEN);
+    if rights.can_react {
+        items.push(bar_item(MessageAction::QuickReactions(3), OPEN));
     }
-    if shift {
-        push(MessageAction::CopyId, OPEN);
-        push(MessageAction::CopyLink, OPEN);
-        push(MessageAction::MarkUnread, OPEN);
-        if rights.user_message {
-            push(
-                pin_action(message),
-                gate(rights.can_pin, Permissions::PIN_MESSAGES),
-            );
-        }
-        if edit_in_tail {
-            push(MessageAction::Reply, reply);
-        }
-    }
-    push(
+    items.push(bar_item(
         MessageAction::AddReaction,
         gate(rights.can_react, Permissions::ADD_REACTIONS),
-    );
-    if edit_in_tail {
-        push(MessageAction::Edit, OPEN);
-    } else if rights.user_message {
-        push(MessageAction::Reply, reply);
-    }
+    ));
     if rights.user_message {
-        push(
+        items.push(match edit {
+            Some(edit) if edit.0 || !rights.can_send => bar_item(MessageAction::Edit, edit),
+            _ => bar_item(
+                MessageAction::Reply,
+                gate(rights.can_send, Permissions::SEND_MESSAGES),
+            ),
+        });
+        items.push(bar_item(
             MessageAction::Forward,
             gate(rights.can_forward, Permissions::VIEW_CHANNEL),
-        );
+        ));
+    }
+    items.push(bar_item(MessageAction::More, OPEN));
+    items
+}
+
+/// The bar with Shift held (`showFullActions`).
+fn expanded_bar(
+    message: &Message,
+    rights: &Rights,
+    threads: bool,
+    saved: bool,
+    edit: Option<Gate>,
+) -> Vec<BarItem> {
+    let mut items = vec![
+        bar_item(MessageAction::CopyId, OPEN),
+        bar_item(MessageAction::CopyLink, OPEN),
+        bar_item(MessageAction::MarkUnread, OPEN),
+    ];
+    if rights.user_message {
+        items.push(bar_item(bookmark_action(saved), OPEN));
+        items.push(bar_item(
+            pin_action(message),
+            gate(rights.can_pin, Permissions::PIN_MESSAGES),
+        ));
     }
     if threads {
-        push(
+        items.push(bar_item(
             MessageAction::CreateThread,
             gate(rights.can_thread, Permissions::CREATE_PUBLIC_THREADS),
-        );
+        ));
     }
-    if shift && rights.can_delete {
-        push(MessageAction::Delete, OPEN);
+    if rights.user_message {
+        items.push(bar_item(
+            MessageAction::Reply,
+            gate(rights.can_send, Permissions::SEND_MESSAGES),
+        ));
+    }
+    items.push(bar_item(
+        MessageAction::AddReaction,
+        gate(rights.can_react, Permissions::ADD_REACTIONS),
+    ));
+    if let Some(edit) = edit {
+        items.push(bar_item(MessageAction::Edit, edit));
+    }
+    if rights.user_message {
+        items.push(bar_item(
+            MessageAction::Forward,
+            gate(rights.can_forward, Permissions::VIEW_CHANNEL),
+        ));
+    }
+    let last = if rights.can_delete {
+        MessageAction::Delete
     } else {
-        push(MessageAction::More, OPEN);
-    }
+        MessageAction::More
+    };
+    items.push(bar_item(last, OPEN));
     items
 }
 
@@ -747,6 +832,7 @@ fn menu(
     rights: &Rights,
     threads: bool,
     saved: bool,
+    edit: Option<Gate>,
     report: bool,
     speak: Option<bool>,
 ) -> Vec<MenuGroup> {
@@ -772,8 +858,8 @@ fn menu(
 
     let mut interaction = Vec::new();
     if rights.user_message {
-        if rights.is_author && message.message_snapshots.is_empty() {
-            interaction.push(item(MessageAction::Edit, OPEN));
+        if let Some(edit) = edit {
+            interaction.push(item(MessageAction::Edit, edit));
         }
         interaction.push(item(
             MessageAction::Reply,
@@ -808,12 +894,7 @@ fn menu(
             pin_action(message),
             gate(rights.can_pin, Permissions::PIN_MESSAGES),
         ));
-        let bookmark = if saved {
-            MessageAction::RemoveBookmark
-        } else {
-            MessageAction::Bookmark
-        };
-        utility.push(item(bookmark, OPEN));
+        utility.push(item(bookmark_action(saved), OPEN));
     }
     utility.push(item(MessageAction::MarkUnread, OPEN));
     utility.push(item(MessageAction::CopyLink, OPEN));

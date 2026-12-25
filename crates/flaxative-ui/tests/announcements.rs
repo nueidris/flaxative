@@ -174,7 +174,7 @@ fn bar(app: &App, channel: Snowflake, message: Snowflake, shift: bool) -> Vec<&'
         .unwrap_or_default()
         .iter()
         .filter_map(|entry| match entry {
-            hover_bar::BarEntry::Reaction(_) => None,
+            hover_bar::BarEntry::Reaction(_) | hover_bar::BarEntry::Divider => None,
             hover_bar::BarEntry::Button(button) => Some(button.label),
         })
         .collect()
@@ -191,11 +191,14 @@ fn menu_labels(app: &App, channel: Snowflake, message: Snowflake) -> Vec<Vec<&'s
 #[test]
 fn publish_item_only_when_allowed() {
     let app = app();
-    // `MessageActionBar.tsx:640-652`: after Forward, before Create thread.
-    let mine = bar(&app, RELEASES, MINE, false);
-    let forward = mine.iter().position(|label| *label == "Forward");
-    let publish = mine.iter().position(|label| *label == publish::PUBLISH);
-    assert_eq!(publish, forward.map(|index| index + 1), "{mine:?}");
+    // `MessageActionBar.tsx:640-652`: after Forward, before the closing More or Delete.
+    for (shift, last) in [(false, "More"), (true, "Delete message")] {
+        let mine = bar(&app, RELEASES, MINE, shift);
+        assert!(
+            mine.ends_with(&["Forward", publish::PUBLISH, last]),
+            "{mine:?}"
+        );
+    }
     // The moderator may publish Ada's message too (MANAGE_MESSAGES).
     assert!(bar(&app, RELEASES, ADAS, false).contains(&publish::PUBLISH));
     // `MessageContextMenu.tsx:584-591`: the interaction group, after Create thread.

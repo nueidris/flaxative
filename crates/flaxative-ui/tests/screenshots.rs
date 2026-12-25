@@ -4768,8 +4768,8 @@ fn personal_notes_welcome_matches_golden() {
 }
 
 /// [`textchat_scenario`] with the pointer on Ada's last message (Text chat 29): its hover bar
-/// at the top right of the row, three quick reactions (stand-in Twemoji pictures), Add
-/// reaction, Reply, Forward, Create thread and More (`MessageActionBar.{tsx,module.css}`,
+/// at the top right of the row, three quick reactions (stand-in Twemoji pictures), the
+/// divider, Add reaction, Reply, Forward and More (`MessageActionBar.{tsx,module.css}`,
 /// `ActionToolbar.module.css`).
 #[test]
 #[ignore = "needs a Vulkan adapter; run by `cargo xtask ci` when FLUXER_SCREENSHOT_TESTS=1"]
