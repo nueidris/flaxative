@@ -42,6 +42,7 @@ pub mod guild_tag;
 pub mod instance;
 pub mod invite;
 pub mod meme;
+pub mod mention;
 pub mod message;
 pub mod moderation;
 pub mod pins;
@@ -137,6 +138,7 @@ pub use invite::{
     InviteResponse, InviteType,
 };
 pub use meme::{FavoriteMeme, SaveMemeRequest};
+pub use mention::MentionReplyFlags;
 pub use message::{
     AllowedMentions, EditMessageRequest, MentionChannel, MentionParse, Message, MessageCall,
     MessageFlags, MessageReference, MessageReferenceRequest, MessageSnapshot, MessageThread,

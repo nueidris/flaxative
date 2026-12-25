@@ -271,6 +271,10 @@ fn media_type(file: &FileRef) -> String {
 
 /// A change for another domain, turned into an event by `Dms::take_follow_ups`.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "at most a few at a time, drained after each run and moved into a `CoreEvent`"
+)]
 enum FollowUp {
     Select(Snowflake),
     Gateway(GatewayEvent),

@@ -21,7 +21,7 @@ use fluxer_proto::{
     Channel, ChannelType, GatewayEvent, Message, MessageType, Permissions, Snowflake, UserStatus,
 };
 
-use super::actions::Confirm;
+use super::actions::{ActionBlock, Confirm};
 use super::port::{
     ArchivedBefore, ArchivedKind, BrowserTab, ThreadBrowserAction, ThreadEdit, ThreadNotifyLevel,
 };
@@ -73,7 +73,8 @@ pub fn purge_toast(deleted: u64) -> String {
 pub struct ThreadAdmin {
     /// The thread browser, while it is open.
     pub browser: Option<ThreadBrowserState>,
-    /// The last toast put up after a thread action or a purge, kept until the next.
+    /// The last toast put up after a thread action, a purge or an edit the thread's state
+    /// refused, kept until the next.
     pub toast: Option<String>,
     /// How many toasts were put up: each event that sets the toast counts one, the same
     /// text again included (`App::run`). The screen shows the toast when this changes
@@ -1137,6 +1138,23 @@ pub fn thread_composer_notice(app: &App, thread_id: Snowflake) -> Option<ThreadN
     }
     (!is_post_parent(parent) && thread.member.is_none() && actor.can_join())
         .then_some(ThreadNotice::Join)
+}
+
+/// What keeps the user from editing their messages in `thread_id` (`threadEditDenial`);
+/// `None` too for a channel that is no thread.
+pub(super) fn edit_block(
+    threads: &Threads,
+    channels: &Channels,
+    guilds: &Guilds,
+    me: Snowflake,
+    thread_id: Snowflake,
+) -> Option<ActionBlock> {
+    let (_, parent, actor) = lookup(threads, channels, guilds, me, thread_id)?;
+    let post = is_post_parent(parent);
+    if !actor.can_send() {
+        return Some(ActionBlock::ThreadLocked { post });
+    }
+    actor.archived.then_some(ActionBlock::ThreadClosed { post })
 }
 
 /// What a `THREAD_STARTER_MESSAGE` shows (`ThreadStarterMessage`).

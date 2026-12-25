@@ -48,7 +48,8 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 # HTTP + WebSocket server of `fluxer-devserver` only (dev/test; never in a release build).
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 bitflags = "2"
-# The body type of `ApiClient::fetch_media` (Voice 2); already in the graph through reqwest.
+# The body type of `ApiClient::fetch_media` (Voice 2) and `download_media`; already in the graph
+# through reqwest.
 bytes = "1"
 # The system's UTC offset, read by `flaxative-platform` when it loads the settings (search dates,
 # #315). Already in the tree through the LiveKit SDK; `clock` is `Local` (its own TZif reader on

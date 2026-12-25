@@ -18,24 +18,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use fluxer_proto::models::{
-    AttachmentPayload, AttachmentPayloadId, MessageReference, MessageReferenceRequest,
-    SendMessageRequest, StickerItem,
+    AttachmentPayload, AttachmentPayloadId, GuildMember, MentionReplyFlags, MessageReference,
+    MessageReferenceRequest, SendMessageRequest, StickerItem,
 };
 use fluxer_proto::{
     AttachmentFlags, Channel, GatewayEvent, Message, MessageFlags, MessageType, Permissions,
     Snowflake,
 };
 
-use super::actions::Confirm;
+use super::actions::{ActionBlock, Confirm};
+use super::auth_tokens::{self, Held};
 use super::autocomplete::{self, AutocompleteItem, AutocompleteState, Sources, Trigger};
 use super::content::{ConvertRules, wire_with};
 use super::expressions::Expressions;
 use super::port::{AutocompleteAction, EmojiRef, FileRef, PickTarget, UploadJobSpec, UploadPath};
 use super::settings::ChatSettings;
 use super::state::resolve_limits;
+use super::threads::Threads;
 use super::uploads::{SPOILER_PREFIX, UploadJob, UploadState};
 use super::voice_note::VoiceNoteFile;
-use super::{ChatCtx, Effects};
+use super::{ChatCtx, Effects, thread_admin};
 use crate::effect::ApiRequest;
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::TimerId;
@@ -77,6 +79,17 @@ pub struct Composers {
     /// shows something else: a `ComposerEdited` with that text and another cursor is a
     /// stale echo and changes nothing (#400, Daily use 22b).
     sent_echo: HashMap<Snowflake, (String, usize)>,
+    /// The send [`Confirm::Everyone`] asks about, as it was then.
+    mention_asked: Option<Held>,
+}
+
+/// What the user already agreed to for one [`Composers::send`], in the order it is asked.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Accepted {
+    Nothing,
+    Token,
+    /// The `@everyone` confirm, which comes after the token's.
+    Everyone,
 }
 
 /// What is being written in one channel.
@@ -172,6 +185,16 @@ impl Draft {
         }
     }
 
+    /// The draft with its cursors at the start, to compare what would be sent.
+    pub(crate) fn without_cursors(&self) -> Self {
+        let mut draft = self.clone();
+        draft.cursor = 0;
+        if let Some(edit) = &mut draft.edit {
+            edit.cursor = 0;
+        }
+        draft
+    }
+
     /// The text being typed: the inline edit's while editing, else the draft's.
     fn active(&mut self) -> (&mut String, &mut Vec<MentionSpan>, &mut usize) {
         match &mut self.edit {
@@ -198,6 +221,7 @@ pub(crate) struct ComposerEnv<'a> {
     pub ctx: &'a ChatCtx<'a>,
     pub expressions: &'a Expressions,
     pub settings: &'a ChatSettings,
+    pub threads: &'a Threads,
 }
 
 impl ComposerEnv<'_> {
@@ -220,18 +244,32 @@ impl ComposerEnv<'_> {
     fn permissions(&self, channel: &Channel) -> Permissions {
         self.ctx.guilds.permissions_in(self.ctx.me.id, channel)
     }
+
+    /// Why the user's messages in `channel_id` cannot be edited now, if so.
+    fn edit_block(&self, channel_id: Snowflake) -> Option<&'static str> {
+        thread_admin::edit_block(
+            self.threads,
+            self.ctx.channels,
+            self.ctx.guilds,
+            self.ctx.me.id,
+            channel_id,
+        )
+        .and_then(ActionBlock::text)
+    }
 }
 
 impl Composers {
+    /// `toast` gets the reason when the thread's state refuses an edit.
     pub(crate) fn reduce(
         &mut self,
         event: &CoreEvent,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         match event {
-            CoreEvent::User(action) => self.on_user(action, env, confirm, effects),
+            CoreEvent::User(action) => self.on_user(action, env, confirm, toast, effects),
             CoreEvent::Timer(timer) => self.on_timer(*timer, effects),
             CoreEvent::Api(ApiResult::TypingCooldown {
                 channel_id,
@@ -267,6 +305,16 @@ impl Composers {
             }
             _ => {}
         }
+        // The reply mention warning goes with the reply it is about.
+        if let Some(Confirm::ReplyMention {
+            channel_id,
+            message_id,
+            ..
+        }) = *confirm
+            && self.reply_to(channel_id, message_id).is_none()
+        {
+            *confirm = None;
+        }
     }
 
     #[allow(
@@ -278,6 +326,7 @@ impl Composers {
         action: &UserAction,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         match action {
@@ -329,9 +378,13 @@ impl Composers {
                 }
             }
             // Another composer is built from the store: nothing it says is an echo.
-            UserAction::SelectChannel(_) => self.sent_echo.clear(),
+            UserAction::SelectChannel(_) => {
+                self.sent_echo.clear();
+                self.drop_mention_confirm(confirm);
+            }
+            UserAction::SelectGuild(_) => self.drop_mention_confirm(confirm),
             UserAction::SendDraft(channel_id) if !env.ctx.legacy_send => {
-                self.send(*channel_id, false, env, confirm, effects);
+                self.send(*channel_id, Accepted::Nothing, env, confirm, effects);
             }
             // The Foundation path sends the text of `ui.drafts`; files in the tray still go
             // as their own upload job.
@@ -339,11 +392,32 @@ impl Composers {
                 self.send_with_files(*channel_id, &env.rules(*channel_id), env.ctx, effects);
             }
             UserAction::ConfirmEveryone(send) => {
-                if let Some(Confirm::Everyone { channel_id }) = confirm.clone() {
+                if matches!(confirm, Some(Confirm::Everyone { .. })) {
                     *confirm = None;
-                    if *send {
-                        self.send(channel_id, true, env, confirm, effects);
+                    if let Some(Held::Send(draft)) = self.mention_asked.take()
+                        && *send
+                        && self.is_unchanged(&draft)
+                    {
+                        let accepted = Accepted::Everyone;
+                        self.send(draft.channel_id, accepted, env, confirm, effects);
                     }
+                }
+            }
+            UserAction::ConfirmAuthToken => {
+                match confirm.as_ref().and_then(Confirm::held).cloned() {
+                    Some(Held::Send(draft)) => {
+                        *confirm = None;
+                        if self.is_unchanged(&draft) {
+                            self.send(draft.channel_id, Accepted::Token, env, confirm, effects);
+                        }
+                    }
+                    Some(Held::Edit(draft)) => {
+                        *confirm = None;
+                        if self.is_unchanged(&draft) {
+                            self.save_edit(draft.channel_id, true, env, confirm, toast, effects);
+                        }
+                    }
+                    Some(Held::ForumPost { .. } | Held::Forward { .. }) | None => {}
                 }
             }
             UserAction::StartReply {
@@ -365,22 +439,35 @@ impl Composers {
                 else {
                     return;
                 };
-                // On by default, except for the user's own messages and in DMs.
-                let mention = *mention
-                    && record.message.author.id != env.ctx.me.id
-                    && channel.guild_id.is_some();
+                // On by default, except for the user's own messages, in DMs and for an author
+                // who prefers none.
+                let default = record.message.author.id != env.ctx.me.id
+                    && channel.guild_id.is_some()
+                    && reply_preference(env.ctx, channel_id, *message_id)
+                        .default_mention()
+                        .unwrap_or(true);
                 self.draft(channel_id).reply = Some(ReplyTo {
                     message_id: *message_id,
-                    mention,
+                    mention: default,
                 });
+                if default && !*mention {
+                    self.toggle_mention(channel_id, env.ctx, confirm);
+                }
             }
             UserAction::ToggleReplyMention(channel_id) => {
-                if let Some(reply) = self
-                    .by_channel
-                    .get_mut(channel_id)
-                    .and_then(|draft| draft.reply.as_mut())
+                self.toggle_mention(*channel_id, env.ctx, confirm);
+            }
+            UserAction::ConfirmReplyMention => {
+                if let Some(Confirm::ReplyMention {
+                    channel_id,
+                    message_id,
+                    mention,
+                }) = *confirm
                 {
-                    reply.mention = !reply.mention;
+                    *confirm = None;
+                    if let Some(reply) = self.reply_to(channel_id, message_id) {
+                        reply.mention = mention;
+                    }
                 }
             }
             UserAction::CancelReply(channel_id) => {
@@ -394,7 +481,10 @@ impl Composers {
             } => {
                 let channel_id = *channel_id;
                 if editable(env.ctx, channel_id, *message_id).is_some() {
-                    self.start_edit(channel_id, *message_id, env);
+                    match env.edit_block(channel_id) {
+                        Some(reason) => *toast = Some(reason.to_owned()),
+                        None => self.start_edit(channel_id, *message_id, env),
+                    }
                 }
             }
             UserAction::EditLastMessage(channel_id) => {
@@ -403,6 +493,8 @@ impl Composers {
                     .by_channel
                     .get(&channel_id)
                     .is_some_and(|draft| !draft.text.is_empty() || draft.edit.is_some())
+                    // Without a toast, as in the original (`handleArrowUpEmpty`).
+                    || env.edit_block(channel_id).is_some()
                 {
                     return;
                 }
@@ -423,7 +515,9 @@ impl Composers {
                     self.start_edit(channel_id, message_id, env);
                 }
             }
-            UserAction::SaveEdit(channel_id) => self.save_edit(*channel_id, env, confirm, effects),
+            UserAction::SaveEdit(channel_id) => {
+                self.save_edit(*channel_id, false, env, confirm, toast, effects);
+            }
             UserAction::CancelEdit(channel_id) => {
                 if let Some(draft) = self.by_channel.get_mut(channel_id) {
                     draft.edit = None;
@@ -498,6 +592,42 @@ impl Composers {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The reply being written in `channel_id`, if it is to this message.
+    fn reply_to(&mut self, channel_id: Snowflake, message_id: Snowflake) -> Option<&mut ReplyTo> {
+        self.by_channel
+            .get_mut(&channel_id)?
+            .reply
+            .as_mut()
+            .filter(|reply| reply.message_id == message_id)
+    }
+
+    /// Turns the reply's mention over, or asks first when its author wants the sender warned.
+    fn toggle_mention(
+        &mut self,
+        channel_id: Snowflake,
+        ctx: &ChatCtx<'_>,
+        confirm: &mut Option<Confirm>,
+    ) {
+        let Some(reply) = self
+            .by_channel
+            .get_mut(&channel_id)
+            .and_then(|draft| draft.reply.as_mut())
+        else {
+            return;
+        };
+        let message_id = reply.message_id;
+        let mention = !reply.mention;
+        if reply_preference(ctx, channel_id, message_id).warns_against(mention) {
+            *confirm = Some(Confirm::ReplyMention {
+                channel_id,
+                message_id,
+                mention,
+            });
+        } else {
+            reply.mention = mention;
         }
     }
 
@@ -713,11 +843,31 @@ impl Composers {
         });
     }
 
+    /// Whether the draft is still what the user was asked about: an answer about another one
+    /// sends nothing.
+    pub(crate) fn is_unchanged(&self, asked: &Draft) -> bool {
+        self.by_channel
+            .get(&asked.channel_id)
+            .is_some_and(|draft| draft.without_cursors() == *asked)
+    }
+
+    /// The `@everyone` confirm does not follow the user to another channel.
+    fn drop_mention_confirm(&mut self, confirm: &mut Option<Confirm>) {
+        self.mention_asked = None;
+        if matches!(confirm, Some(Confirm::Everyone { .. })) {
+            *confirm = None;
+        }
+    }
+
+    /// `token_accepted`: the user agreed to send this very edit despite its token. An edit the
+    /// thread's state refuses stays open with its text.
     fn save_edit(
         &mut self,
         channel_id: Snowflake,
+        token_accepted: bool,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         let rules = env.rules(channel_id);
@@ -745,33 +895,35 @@ impl Composers {
             return;
         };
         let wire = wire_with(draft, &rules);
-        if wire.content.is_empty() {
-            let keep = !record.message.attachments.is_empty()
-                && env.settings.keep_attachments_on_empty_edit;
-            if keep {
-                effects.api(ApiRequest::PatchMessage {
-                    channel_id,
-                    message_id: edit.message_id,
-                    request: fluxer_proto::models::EditMessageRequest {
-                        content: Some(String::new()),
-                        ..Default::default()
-                    },
-                });
-                draft.edit = None;
-            } else {
-                // The edit stays open behind the confirm.
-                *confirm = Some(Confirm::Delete {
-                    channel_id,
-                    message_id: edit.message_id,
-                });
-            }
+        let empty = wire.content.is_empty();
+        let keep =
+            !record.message.attachments.is_empty() && env.settings.keep_attachments_on_empty_edit;
+        if empty && !keep {
+            // The edit stays open behind the confirm.
+            *confirm = Some(Confirm::Delete {
+                channel_id,
+                message_id: edit.message_id,
+            });
             return;
         }
-        if wire.content == record.message.content {
+        if !empty && wire.content == record.message.content {
             draft.edit = None;
             return;
         }
         if wire.length_utf16 > limit as usize {
+            return;
+        }
+        if let Some(reason) = env.edit_block(channel_id) {
+            *toast = Some(reason.to_owned());
+            return;
+        }
+        if !token_accepted
+            && let Some(warning) =
+                auth_tokens::warning(env.ctx.channels, &[channel_id], &wire.content, || {
+                    Held::Edit(draft.without_cursors())
+                })
+        {
+            *confirm = Some(warning);
             return;
         }
         effects.api(ApiRequest::PatchMessage {
@@ -811,7 +963,7 @@ impl Composers {
     pub(crate) fn send(
         &mut self,
         channel_id: Snowflake,
-        confirmed: bool,
+        accepted: Accepted,
         env: &ComposerEnv<'_>,
         confirm: &mut Option<Confirm>,
         effects: &mut Effects<'_>,
@@ -890,7 +1042,21 @@ impl Composers {
         if wire.length_utf16 > limit as usize {
             return;
         }
-        if !confirmed && needs_mention_confirm(ctx, channel, permissions, &wire.content) {
+        if accepted < Accepted::Token
+            && let Some(warning) = auth_tokens::warning(
+                ctx.channels,
+                &[channel_id],
+                &auth_tokens::outgoing_text(&wire.content, &draft.attachments),
+                || Held::Send(draft.without_cursors()),
+            )
+        {
+            *confirm = Some(warning);
+            return;
+        }
+        if accepted < Accepted::Everyone
+            && needs_mention_confirm(ctx, channel, permissions, &wire.content)
+        {
+            self.mention_asked = Some(Held::Send(draft.without_cursors()));
             *confirm = Some(Confirm::Everyone { channel_id });
             return;
         }
@@ -1361,6 +1527,32 @@ fn editable<'a>(
             MessageType::Default | MessageType::Reply
         );
     ok.then_some(record.message.content.as_str())
+}
+
+/// What a message's author prefers for replies: their choice for the guild, else for their
+/// account. Nothing for the user's own messages, in DMs and for a message that is not loaded.
+fn reply_preference(
+    ctx: &ChatCtx<'_>,
+    channel_id: Snowflake,
+    message_id: Snowflake,
+) -> MentionReplyFlags {
+    let find = || {
+        let guild_id = ctx.channels.by_id.get(&channel_id)?.guild_id?;
+        let messages = ctx.messages.by_channel.get(&channel_id)?;
+        let author = &messages.items.get(&message_id)?.message.author;
+        if author.id == ctx.me.id {
+            return None;
+        }
+        let member = ctx
+            .guilds
+            .by_id
+            .get(&guild_id)
+            .and_then(|guild| guild.members.get(&author.id))
+            .map(GuildMember::mention_reply)
+            .filter(|flags| flags.default_mention().is_some());
+        Some(member.unwrap_or_else(|| ctx.users.get(author.id).unwrap_or(author).mention_reply()))
+    };
+    find().unwrap_or_default()
 }
 
 /// `+:name:` as the whole text (`REACTION_SHORTHAND_PATTERN`, `ReactionShorthandUtils.ts`):

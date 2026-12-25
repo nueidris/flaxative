@@ -62,6 +62,7 @@ How lines get their version (nothing to do per release):
 - Flaxative no longer signs in to fluxer.forked.io by default: on a first start the instance field is empty, and nothing is sent anywhere until you type the address of your instance (accounts you already have keep theirs) (#1556)
 - With several accounts, click an account's name in the community bar (or Shift+Tab to it from the message box and press Enter) to collapse its group to its DM button, which then shows the unread and mention badges of everything hidden; it stays collapsed after a restart (#1576)
 - Settings → Profile can now edit your profile for one community: pick it under "Profile type" to give yourself a nickname, avatar, banner, bio, pronouns and accent color there (#1092)
+- Flaxative asks before it sends a message, edit, forum post or forward that looks like it has a Fluxer login, bot or app token in it; Cancel leaves your text as it was, and your personal notes are not checked
 
 ### Fixes
 
@@ -261,6 +262,9 @@ How lines get their version (nothing to do per release):
 - Starting Flaxative with --time-startup prints how long the start took, to the settings and to the first picture of the window; with --debug-info it then quits (#96)
 - "Edit community profile" in a community's menu now leads to your profile for that community in Settings → Profile (#1092)
 - Members in a community's member list sit a little further apart, as in the web app, and show at most one line under their name: with both a status and a game, the status stays and a small controller at the end of the row names the game when you point at it (#195)
+- Replies start with the mention off for people who prefer none, and ask before you go against someone's mention preference. Settings → Notifications offers both preferences without that question, on servers that support it, and says when a choice could not be saved
+- A still avatar for one community no longer needs premium, on servers that allow it: pick the community under "Profile type" in Settings → Profile. If the server keeps your old avatar, Flaxative says so
+- The bar over a message sets your quick reactions apart with a line and no longer holds "Create thread", which stays in the menu and in the longer bar you get with Shift. That bar now has a bookmark button. In a closed or locked thread, Edit says why it is not available
 
 ## 2026.1202.589
 

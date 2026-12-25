@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use fluxer_proto::ACCOUNT_TIER_UNVERIFIED;
 use fluxer_proto::limits::{
     self, FEATURE_ANIMATED_AVATAR, FEATURE_ANIMATED_BANNER, FEATURE_PER_GUILD_PROFILES,
     MAX_BIO_LENGTH,
@@ -94,10 +95,21 @@ pub fn custom_discriminator(session: &Session) -> bool {
     .is_some_and(|value| value.is_finite() && value > 0.0)
 }
 
+/// Whether the account may give a community a new avatar of its own. No limit key decides it
+/// (fluxer PR 4799): a static one is free, and an animated one needs `feature_animated_avatar`
+/// ([`images::check`](super::images::check)). The server refuses a new one to an unverified
+/// account whatever the instance's interaction tier; removing one stays allowed.
+#[must_use]
+pub fn community_avatar(session: &Session) -> bool {
+    session
+        .user()
+        .is_none_or(|me| me.account_tier.as_deref() != Some(ACCOUNT_TIER_UNVERIFIED))
+}
+
 /// `feature_per_guild_profiles` (Community profiles, #1092; spec §3.5, §5.5): the account may
-/// give a community its own avatar, banner, accent colour and bio (without it the server
-/// drops those members and the page shows the notice of `MyProfileTab.tsx:902-904`); off
-/// without a limit document, as the key's default is 0.
+/// give a community its own banner, accent colour and bio (without it the server drops those
+/// members and the page shows a notice). The avatar is [`community_avatar`]'s. Off without a
+/// limit document, as the key's default is 0.
 #[must_use]
 pub fn per_guild_profiles(session: &Session) -> bool {
     let Some(config) = session.limits.as_deref() else {

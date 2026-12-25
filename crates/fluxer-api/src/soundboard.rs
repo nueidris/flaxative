@@ -3,14 +3,14 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use fluxer_proto::{
     CreateSoundboardSoundRequest, SendSoundboardSoundRequest, Snowflake, SoundboardSound,
     SoundboardSoundList, UpdateSoundboardSoundRequest,
 };
 use reqwest::Method;
 
-use crate::client::{ApiClient, Retry};
+use crate::client::{ApiClient, Retry, read_within};
 use crate::error::{ApiError, Result};
 
 /// Largest body [`ApiClient::fetch_media`] accepts. The server caps a soundboard sound at
@@ -165,32 +165,21 @@ impl ApiClient {
     }
 
     async fn fetch_capped(&self, url: &str, limit: usize) -> Result<Bytes> {
-        let mut response = self.http().get(url).send().await?;
+        let response = self.http().get(url).send().await?;
         let status = response.status();
         if !status.is_success() {
             tracing::debug!(%status, "media download failed");
             // The body is an error page of unknown size; the status says enough.
             return Err(ApiError::from_response(status, response.headers(), &[]));
         }
-        let too_large = || ApiError::Http {
-            status: status.as_u16(),
-            code: Some(CODE_MEDIA_TOO_LARGE.to_owned()),
-            message: format!("the media file is larger than {limit} bytes"),
-        };
-        let announced = response.content_length();
-        if announced.is_some_and(|length| usize::try_from(length).map_or(true, |n| n > limit)) {
-            return Err(too_large());
-        }
-        // The announced length is only a hint (and absent for a chunked body): count what
-        // actually arrives.
-        let mut body = BytesMut::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > limit - body.len() {
-                return Err(too_large());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body.freeze())
+        read_within(response, limit)
+            .await?
+            .map(Bytes::from)
+            .ok_or_else(|| ApiError::Http {
+                status: status.as_u16(),
+                code: Some(CODE_MEDIA_TOO_LARGE.to_owned()),
+                message: format!("the media file is larger than {limit} bytes"),
+            })
     }
 }
 

@@ -801,6 +801,34 @@ fn forward_attachment_reference() {
     }
     assert!(!app.chat.forwards.is_empty());
 
+    // A comment with a token asks first; accepted, it is still the one attachment.
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    let attachment = Snowflake(FILE.0 + 1);
+    let effects = app.apply(forward(MediaItem::Attachment(attachment), &token));
+    assert!(requests(&effects).is_empty());
+    let effects = app.apply(user(UserAction::ConfirmAuthToken));
+    match requests(&effects).as_slice() {
+        [ApiRequest::SendRichMessage { request, .. }] => {
+            let reference = request.message_reference.as_ref().expect("a reference");
+            assert_eq!(reference.attachment_ids, vec![attachment]);
+        }
+        other => panic!("expected a forward, got {other:?}"),
+    }
+
+    // The message's own text does not go with its media, so a token there does not ask.
+    let update = json!({
+        "id": A2.to_string(),
+        "channel_id": TEXT.to_string(),
+        "content": token,
+    });
+    app.apply(CoreEvent::Gateway(GatewayEvent::MessageUpdate(Box::new(
+        serde_json::from_value(update).expect("update"),
+    ))));
+    for media in [MediaItem::Attachment(attachment), MediaItem::Embed(0)] {
+        assert_eq!(requests(&app.apply(forward(media, ""))).len(), 1);
+        assert_eq!(app.chat.confirm, None);
+    }
+
     // Media the message does not have: nothing.
     assert!(requests(&app.apply(forward(MediaItem::Attachment(Snowflake(9)), ""))).is_empty());
     assert!(requests(&app.apply(forward(MediaItem::Embed(5), ""))).is_empty());

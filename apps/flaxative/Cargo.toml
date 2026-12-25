@@ -69,9 +69,11 @@ serde_json.workspace = true
 # `synced_preferences_base_hash` (Settings 14, `settings_rt.rs`); the version `flaxative-platform`
 # already links (no new crate).
 sha2.workspace = true
+# A saved attachment until it is whole (`desktop_rt.rs`).
+tempfile.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "fs", "io-util"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
@@ -87,8 +89,7 @@ flaxative-voice = { path = "../../crates/flaxative-voice", features = ["fake"] }
 flaxative-capture = { path = "../../crates/flaxative-capture", features = ["fake"] }
 # The overlay runtime's tests drive the fake overlay surface (Overlay 10).
 flaxative-platform = { path = "../../crates/flaxative-platform", features = ["fake"] }
-tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util", "net", "io-util"] }
+tokio = { workspace = true, features = ["test-util", "net"] }
 # The natural voice's download against a local server (read aloud Task 13).
 wiremock.workspace = true
 # Captures the log of the video runtime tests (no signed URL in it).

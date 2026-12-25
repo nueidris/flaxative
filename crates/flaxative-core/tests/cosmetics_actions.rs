@@ -205,6 +205,8 @@ fn plate(id: Snowflake, creator: Snowflake) -> Nameplate {
             avatar: None,
             avatar_color: None,
             flags: 0,
+            mention_flags: None,
+            mention_reply_flags: None,
             tag: None,
             bot: false,
             system: false,

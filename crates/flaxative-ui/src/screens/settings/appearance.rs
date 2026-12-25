@@ -583,6 +583,8 @@ pub fn preview_records(app: &App) -> Vec<(MessageRecord, bool)> {
             bot: false,
             system: false,
             flags: 0,
+            mention_flags: None,
+            mention_reply_flags: None,
             tag: None,
         },
         fluxer_proto::UserPrivate::partial,

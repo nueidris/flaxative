@@ -4,7 +4,7 @@
 use flaxative_core::admin::form::{Form, ImageValue};
 use flaxative_core::chat::port::{FileRef, FileSource};
 use flaxative_core::profile_edit::community::draft::{
-    CommunityRights, dirty, edit, flags, from_profile, request, with_member,
+    CommunityRights, avatar_dropped, dirty, edit, flags, from_profile, request, with_member,
 };
 use flaxative_core::profile_edit::community::{
     AssetChoice, AssetMode, CommunityDraft, CommunityField,
@@ -90,6 +90,7 @@ fn limits(banner: bool, animated_avatar: bool) -> ProfileLimits {
 fn all_rights() -> CommunityRights {
     CommunityRights {
         per_guild: true,
+        avatar: true,
         nickname: true,
         limits: limits(true, true),
     }
@@ -283,11 +284,17 @@ fn bio_max_is_at_most_the_member_schema() {
 fn custom_rights() {
     let rights = |per_guild, banner| CommunityRights {
         per_guild,
+        avatar: true,
         nickname: true,
         limits: limits(banner, false),
     };
     assert!(rights(true, false).custom_avatar());
-    assert!(!rights(false, true).custom_avatar());
+    assert!(rights(false, false).custom_avatar());
+    let unverified = CommunityRights {
+        avatar: false,
+        ..all_rights()
+    };
+    assert!(!unverified.custom_avatar() && unverified.custom_banner());
     assert!(rights(true, true).custom_banner());
     assert!(!rights(true, false).custom_banner());
     assert!(!rights(false, true).custom_banner());
@@ -417,11 +424,10 @@ fn dropped_members_cannot_become_dirty() {
         CommunityField::Bio("other".to_owned()),
         CommunityField::AccentColor(Some(9)),
         CommunityField::AccentColor(None),
-        CommunityField::Avatar(png(1)),
         CommunityField::Banner(png(2)),
     ];
 
-    // Without per-community profiles: the bio, the colour and the pictures change nothing.
+    // Without per-community profiles: the bio, the colour and the banner change nothing.
     let rights = CommunityRights {
         per_guild: false,
         ..all_rights()
@@ -433,6 +439,20 @@ fn dropped_members_cannot_become_dirty() {
     assert!(!dirty(&form));
     let (patch, avatar, banner) = request(&form.draft, &form.server, None);
     assert!(patch.is_empty() && avatar.is_none() && banner.is_none());
+    // A static avatar does, and travels alone; an animated one still needs its own grant.
+    edit(&mut form.draft, &CommunityField::Avatar(png(1)), &rights).expect("accepted");
+    let (patch, avatar, banner) = request(&form.draft, &form.server, None);
+    assert!(patch.is_empty() && banner.is_none());
+    assert_eq!(avatar, Some(png(1)));
+    let free = CommunityRights {
+        limits: limits(false, false),
+        ..rights
+    };
+    assert_eq!(
+        edit(&mut form.draft, &CommunityField::Avatar(gif(2)), &free),
+        Err(ImageNotice::AnimatedAvatarNotAllowed)
+    );
+    assert_eq!(form.draft.avatar, picked(png(1)));
     // While both modes that need no picture still apply, and the nickname and pronouns.
     edit(
         &mut form.draft,
@@ -485,11 +505,61 @@ fn dropped_members_cannot_become_dirty() {
         limits: limits(false, true),
         ..all_rights()
     };
-    let mut form = Form::new(server);
+    let mut form = Form::new(server.clone());
     edit(&mut form.draft, &CommunityField::Banner(png(2)), &rights).expect("nothing to refuse");
     assert!(!dirty(&form));
     edit(&mut form.draft, &CommunityField::Avatar(png(1)), &rights).expect("accepted");
     assert_eq!(form.draft.avatar, picked(png(1)));
+
+    // An unverified account: no new avatar, while removing or hiding it still applies.
+    let rights = CommunityRights {
+        avatar: false,
+        ..all_rights()
+    };
+    let mut form = Form::new(server);
+    edit(&mut form.draft, &CommunityField::Avatar(png(1)), &rights).expect("nothing to refuse");
+    assert!(!dirty(&form));
+    for (mode, choice) in [
+        (AssetMode::Inherit, AssetChoice::Inherit),
+        (AssetMode::Unset, AssetChoice::Unset),
+    ] {
+        edit(&mut form.draft, &CommunityField::AvatarMode(mode), &rights).expect("ok");
+        assert_eq!(form.draft.avatar, choice);
+        let (patch, avatar, _) = request(&form.draft, &form.server, None);
+        assert_eq!((patch.avatar, avatar), (Some(None), None));
+    }
+}
+
+#[test]
+fn a_dropped_avatar_is_told_from_a_saved_one() {
+    let old = server_hash("a_old");
+    let new = picked(png(1));
+    let global = AssetChoice::Inherit;
+    // (before, sent, after, with per-community profiles, without)
+    let cases = [
+        (&global, &new, &global, true, true),
+        (&old, &new, &global, true, true),
+        (&global, &new, &server_hash("new"), false, false),
+        (&old, &new, &server_hash("new"), false, false),
+        // The old picture again: the same file sent once more, or an older instance's drop.
+        (&old, &new, &old, false, true),
+        (&old, &new, &server_hash("old"), false, true),
+        // A removal that did not happen, and one that did.
+        (&old, &global, &old, true, true),
+        (&old, &global, &global, false, false),
+        (&old, &AssetChoice::Unset, &AssetChoice::Unset, false, false),
+        // The avatar was not part of the save.
+        (&old, &old, &old, false, false),
+        (&old, &old, &global, false, false),
+    ];
+    for (index, (before, sent, after, with, without)) in cases.into_iter().enumerate() {
+        assert_eq!(avatar_dropped(before, sent, after, true), with, "{index}");
+        assert_eq!(
+            avatar_dropped(before, sent, after, false),
+            without,
+            "{index}"
+        );
+    }
 }
 
 /// What the request carries for one picture.
@@ -875,11 +945,13 @@ fn rights() -> impl Strategy<Value = CommunityRights> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
         prop_oneof![Just(10_usize), Just(320), Just(1024)],
     )
         .prop_map(
-            |(per_guild, nickname, banner, animated_avatar, bio_max)| CommunityRights {
+            |(per_guild, avatar, nickname, banner, animated_avatar, bio_max)| CommunityRights {
                 per_guild,
+                avatar,
                 nickname,
                 limits: ProfileLimits {
                     bio_max,
@@ -927,7 +999,10 @@ proptest! {
         // What the server would drop never travels.
         if !rights.per_guild {
             prop_assert!(patch.bio.is_none() && patch.accent_color.is_none());
-            prop_assert!(avatar.is_none() && banner.is_none());
+            prop_assert!(banner.is_none());
+        }
+        if !rights.avatar {
+            prop_assert!(avatar.is_none());
         }
         if !rights.nickname {
             prop_assert!(patch.nick.is_none());

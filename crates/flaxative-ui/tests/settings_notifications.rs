@@ -175,7 +175,13 @@ fn sections_and_rows() {
     let names: Vec<_> = mention.options.iter().map(|option| option.name).collect();
     assert_eq!(
         names,
-        ["No preference", "Prefer @mention", "Prefer no @mention"]
+        [
+            "No preference",
+            "Prefer @mention",
+            "Prefer @mention, no warning",
+            "Prefer no @mention",
+            "Prefer no @mention, no warning"
+        ]
     );
     assert_eq!(
         mention

@@ -17,6 +17,7 @@
 pub mod actions;
 pub mod announcements;
 pub mod attachment_actions;
+pub mod auth_tokens;
 pub mod autocomplete;
 pub mod channel_kinds;
 pub mod composer;
@@ -57,11 +58,12 @@ use crate::ui::UiState;
 use crate::users::Users;
 
 pub use actions::{
-    ActionBlock, ActionsModel, BarItem, Confirm, Forwards, MenuGroup, MenuItem, MessageAction,
-    RelationshipConfirm, can_report_message, message_actions, message_link,
+    ActionBlock, ActionsModel, BarItem, Confirm, ForwardRequest, Forwards, MenuGroup, MenuItem,
+    MessageAction, RelationshipConfirm, can_report_message, message_actions, message_link,
 };
 pub use announcements::{Announcements, CrosspostCardModel, SourceCard};
 pub use attachment_actions::{AttachmentActions, SavedMediaDraft};
+pub use auth_tokens::{Held, forward_needs_token_warning, held_forward_is_current};
 pub use autocomplete::{
     AutocompleteItem, AutocompleteModel, AutocompleteSection, AutocompleteState, SectionKind,
     Trigger,
@@ -193,9 +195,15 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
-    chat.composer
-        .reduce(event, &env, &mut chat.confirm, effects);
+    chat.composer.reduce(
+        event,
+        &env,
+        &mut chat.confirm,
+        &mut chat.thread_admin.toast,
+        effects,
+    );
     // Before the uploads: a voice message's job joins the ones started by this event.
     chat.voice_note
         .reduce(event, ctx, &mut chat.composer, effects);
@@ -233,6 +241,7 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
     let forum_env = forums::ForumEnv {
         composer: &env,
@@ -243,6 +252,7 @@ pub(crate) fn reduce(
         &forum_env,
         &mut chat.composer,
         &mut chat.uploads,
+        &mut chat.confirm,
         effects,
     );
     chat.announcements

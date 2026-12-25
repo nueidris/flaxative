@@ -19,8 +19,9 @@ use flaxative_core::profile_edit::community::{
     ProfileScope,
 };
 use flaxative_core::selectors::profile_edit::{
-    self as selectors, COMMUNITY_LOAD_FAILED, CONFIRM_EMAIL_TO_EDIT_COMMUNITY, CommunityPage,
-    EDITING_COMMUNITY_PROFILE, GLOBAL_PROFILE, NOT_ENABLED_NOTICE, PROFILE_TYPE,
+    self as selectors, COMMUNITY_LOAD_FAILED, CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR,
+    CONFIRM_EMAIL_TO_EDIT_COMMUNITY, CommunityPage, EDITING_COMMUNITY_PROFILE, GLOBAL_PROFILE,
+    NOT_ENABLED_NOTICE, PROFILE_TYPE,
 };
 use flaxative_core::{ApiResult, App, Auth, CoreConfig, CoreEvent, EffectId, UserAction};
 use fluxer_proto::limits::LimitConfig;
@@ -146,9 +147,13 @@ fn the_strings_are_the_originals() {
     );
     assert_eq!(
         NOT_ENABLED_NOTICE,
-        "Customizing your avatar, banner, accent color, and bio for individual communities is \
-         not enabled on this instance. Community nicknames and pronouns are available for \
-         everyone."
+        "Customizing your banner, accent color, and bio for individual communities is not \
+         enabled on this instance. You can still set a community nickname, pronouns, and a \
+         static avatar."
+    );
+    assert_eq!(
+        CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR,
+        "Confirm your email to use a custom avatar in this community."
     );
     assert_eq!(
         CONFIRM_EMAIL_TO_EDIT_COMMUNITY,
@@ -320,6 +325,26 @@ fn rights_follow_the_permissions_and_the_limits() {
     let form = ready_form(&app);
     assert!(!form.can_change_nick);
     assert_eq!(form.rights, selectors::rights(&app, SECOND));
+}
+
+#[test]
+fn a_static_avatar_needs_a_confirmed_email_not_the_community_profiles() {
+    let mut app = app();
+    for granted in [false, true] {
+        per_guild(&mut app, granted);
+        for (tier, allowed) in [
+            (None, true),
+            (Some("verified"), true),
+            (Some("unverified"), false),
+        ] {
+            let mut me = app.session.user().expect("signed in").clone();
+            me.account_tier = tier.map(str::to_owned);
+            app.apply(CoreEvent::Api(ApiResult::Me(Box::new(me))));
+            let rights = selectors::rights(&app, FORKED);
+            assert_eq!(rights.custom_avatar(), allowed, "{tier:?}, {granted}");
+            assert_eq!(rights.per_guild, granted, "the banner, bio and colour");
+        }
+    }
 }
 
 #[test]

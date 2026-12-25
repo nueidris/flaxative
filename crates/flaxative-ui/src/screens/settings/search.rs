@@ -672,7 +672,10 @@ fn voice_items(rows: &mut Rows<'_>, model: &voice_video::VoiceVideoModel) {
         }
         section
             .row(processing::NOISE_SUPPRESSION, None)
-            .row(processing::ECHO_CANCELLATION, None)
+            .row(
+                processing::ECHO_CANCELLATION,
+                Some(processing::ECHO_CANCELLATION_UNAVAILABLE),
+            )
             .row(
                 processing::STEREO_MICROPHONE,
                 Some(processing::STEREO_MICROPHONE_DESCRIPTION),

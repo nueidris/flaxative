@@ -29,7 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use fluxer_proto::{GatewayEvent, Message, Permissions, Snowflake};
 
 use super::actions::Confirm;
-use super::composer::{ComposerEnv, Composers, Draft, PendingAttachment};
+use super::composer::{Accepted, ComposerEnv, Composers, Draft, PendingAttachment};
 use super::port::{
     FileDialog, FilePurpose, FileRef, FileSource, FilesPicked, ForumPostUploadSpec, UploadCommand,
     UploadEvent, UploadJobSpec,
@@ -157,8 +157,8 @@ impl Uploads {
                 FilePurpose::Attach { channel_id } => {
                     self.add(composers, channel_id, files.clone(), ctx);
                 }
-                // A send as Enter's: slowmode, the length limit and the `@everyone`
-                // confirm apply (#355).
+                // A send as Enter's: slowmode, the length limit, the token warning and the
+                // `@everyone` confirm apply (#355).
                 FilePurpose::AttachAndSend { channel_id } => {
                     if self.add(composers, channel_id, files.clone(), ctx) {
                         if ctx.legacy_send {
@@ -169,7 +169,7 @@ impl Uploads {
                                 effects,
                             );
                         } else {
-                            composers.send(channel_id, false, env, confirm, effects);
+                            composers.send(channel_id, Accepted::Nothing, env, confirm, effects);
                         }
                     }
                 }
@@ -513,7 +513,7 @@ impl Uploads {
             Err(None) => return false,
         }
         self.refusal = None;
-        let draft = composers.by_channel.entry(channel_id).or_default();
+        let draft = composers.draft(channel_id);
         draft
             .attachments
             .extend(files.into_iter().map(pending_attachment));
@@ -663,7 +663,7 @@ fn restore(composers: &mut Composers, job: UploadJob) {
 }
 
 fn restore_draft(composers: &mut Composers, channel_id: Snowflake, sent: Draft) {
-    let draft = composers.by_channel.entry(channel_id).or_default();
+    let draft = composers.draft(channel_id);
     if draft.text.is_empty() {
         draft.text = sent.text;
         draft.mentions = sent.mentions;

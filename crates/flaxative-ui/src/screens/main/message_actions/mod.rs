@@ -211,6 +211,7 @@ pub const fn icon(action: MessageAction) -> IconName {
         MessageAction::CopyLink => IconName::Link,
         MessageAction::MarkUnread => IconName::EnvelopeOpen,
         MessageAction::Pin | MessageAction::Unpin => IconName::PushPin,
+        MessageAction::Bookmark | MessageAction::RemoveBookmark => IconName::BookmarkSimple,
         MessageAction::Delete
         | MessageAction::RemoveReactions
         | MessageAction::RemoveAllReactions => IconName::Trash,
@@ -222,8 +223,6 @@ pub const fn icon(action: MessageAction) -> IconName {
         MessageAction::More
         | MessageAction::ViewReactions
         | MessageAction::CopyText
-        | MessageAction::Bookmark
-        | MessageAction::RemoveBookmark
         | MessageAction::SuppressEmbeds
         | MessageAction::UnsuppressEmbeds => IconName::DotsThree,
     }
@@ -348,7 +347,7 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Outcome {
             message_id,
         } => Outcome::actions(double_click(app, channel_id, message_id, state.shift)),
         Message::Confirm(message) => Outcome::actions(confirm::update(state, message, app)),
-        Message::Forward(message) => Outcome::actions(forward::update(state, message)),
+        Message::Forward(message) => Outcome::actions(forward::update(state, message, app)),
     }
 }
 

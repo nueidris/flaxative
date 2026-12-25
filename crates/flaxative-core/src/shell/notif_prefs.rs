@@ -9,10 +9,11 @@
 //!   as `PATCH /users/@me/settings {afk_timeout}` in seconds
 //!   ([`NotificationPrefsAction::SetAfkTimeout`]). The presence shows it at once and puts it
 //!   back when the write fails, as it does the status (`presence`).
-//! - The mention preference is the user's `mention_flags` (0 none, 1 prefer the mention, 2
-//!   prefer none), written as `PATCH /users/@me {mention_flags}`
+//! - The mention preference is the user's [`MentionReplyFlags`] (0 none, 1 prefer the mention, 2
+//!   prefer none, 5 and 6 the same with no warning), written whole as
+//!   `PATCH /users/@me {mention_flags}`
 //!   ([`NotificationPrefsAction::SetMentionPreference`]): shown at once, the answer is the
-//!   user as changed, and a failed write puts the server's value back.
+//!   user as changed, and a failed write puts the server's value back and says why in a toast.
 //! - The sounds ([`NotificationPrefs`]) are machine-local (the `[notifications.sounds]` table):
 //!   a master volume of 0–200 % (100 by default), "Disable all notification sounds" (which
 //!   keeps the per-sound switches) and a switch per sound. The original syncs them through
@@ -35,7 +36,7 @@
 
 use std::collections::BTreeSet;
 
-use fluxer_proto::models::UserPatch;
+use fluxer_proto::models::{MentionReplyFlags, UserPatch};
 
 use crate::app::App;
 use crate::client::ClientView;
@@ -43,6 +44,7 @@ use crate::effect::{ApiRequest, Effect, Effects};
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::EffectId;
 use crate::machine::Machine;
+use crate::profile_edit::refusal_text;
 use crate::selectors::profile::PRODUCT_NAME;
 use crate::shell::ShellAction;
 use crate::shell::settings::StoredNotificationSounds;
@@ -220,40 +222,53 @@ impl NotificationSound {
     }
 }
 
-/// The user's reply mention preference (`MentionReplyPreferences` of `UserConstants.ts`).
+/// The user's reply mention preference: the values of [`MentionReplyFlags`] a request may carry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MentionPreference {
     #[default]
     NoPreference,
     PreferMention,
+    PreferMentionNoWarning,
     PreferNoMention,
+    PreferNoMentionNoWarning,
 }
 
 impl MentionPreference {
     /// Every choice, in the page's order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 5] = [
         Self::NoPreference,
         Self::PreferMention,
+        Self::PreferMentionNoWarning,
         Self::PreferNoMention,
+        Self::PreferNoMentionNoWarning,
     ];
 
-    /// The value of `mention_flags`.
+    /// The value a request's `mention_flags` takes.
     #[must_use]
-    pub const fn flags(self) -> u32 {
+    pub const fn flags(self) -> MentionReplyFlags {
         match self {
-            Self::NoPreference => 0,
-            Self::PreferMention => 1,
-            Self::PreferNoMention => 2,
+            Self::NoPreference => MentionReplyFlags::empty(),
+            Self::PreferMention => MentionReplyFlags::PREFER_MENTION,
+            Self::PreferMentionNoWarning => {
+                MentionReplyFlags::PREFER_MENTION.union(MentionReplyFlags::NO_WARNING)
+            }
+            Self::PreferNoMention => MentionReplyFlags::PREFER_NO_MENTION,
+            Self::PreferNoMentionNoWarning => {
+                MentionReplyFlags::PREFER_NO_MENTION.union(MentionReplyFlags::NO_WARNING)
+            }
         }
     }
 
-    /// The choice `mention_flags` holds; anything but 1 and 2 is no preference (`flagToValue`).
+    /// The choice `flags` amount to; bits the client does not know change nothing.
     #[must_use]
-    pub const fn from_flags(flags: u32) -> Self {
-        match flags {
-            1 => Self::PreferMention,
-            2 => Self::PreferNoMention,
-            _ => Self::NoPreference,
+    pub const fn from_flags(flags: MentionReplyFlags) -> Self {
+        let no_warning = flags.contains(MentionReplyFlags::NO_WARNING);
+        match (flags.default_mention(), no_warning) {
+            (None, _) => Self::NoPreference,
+            (Some(true), false) => Self::PreferMention,
+            (Some(true), true) => Self::PreferMentionNoWarning,
+            (Some(false), false) => Self::PreferNoMention,
+            (Some(false), true) => Self::PreferNoMentionNoWarning,
         }
     }
 
@@ -263,7 +278,9 @@ impl MentionPreference {
         match self {
             Self::NoPreference => "No preference",
             Self::PreferMention => "Prefer @mention",
+            Self::PreferMentionNoWarning => "Prefer @mention, no warning",
             Self::PreferNoMention => "Prefer no @mention",
+            Self::PreferNoMentionNoWarning => "Prefer no @mention, no warning",
         }
     }
 
@@ -277,8 +294,14 @@ impl MentionPreference {
             Self::PreferMention => {
                 "Default replies to @mention you, and warn the sender if they disable it"
             }
+            Self::PreferMentionNoWarning => {
+                "Default replies to @mention you, with no warning when the sender disables it"
+            }
             Self::PreferNoMention => {
                 "Default replies to omit the @mention, and warn the sender if they enable it"
+            }
+            Self::PreferNoMentionNoWarning => {
+                "Default replies to omit the @mention, with no warning when the sender enables it"
             }
         }
     }
@@ -470,14 +493,19 @@ pub struct NotifPrefsState {
 }
 
 /// The mention preference writes: sent and shown at once, done when the user comes back,
-/// undone when the write fails.
-pub(crate) fn reduce(state: &mut NotifPrefsState, event: &CoreEvent, effects: &mut Effects<'_>) {
+/// undone when the write fails, which `toast` says. A failed write is not sent again.
+pub(crate) fn reduce(
+    state: &mut NotifPrefsState,
+    event: &CoreEvent,
+    toast: &mut Option<String>,
+    effects: &mut Effects<'_>,
+) {
     match event {
         CoreEvent::User(UserAction::Shell(ShellAction::NotificationPrefs(
             NotificationPrefsAction::SetMentionPreference(preference),
         ))) => {
             let patch = UserPatch {
-                mention_flags: Some(preference.flags()),
+                mention_flags: Some(preference.flags().bits()),
                 ..UserPatch::default()
             };
             let id = effects.api(ApiRequest::PatchMe(Box::new(patch)));
@@ -495,6 +523,7 @@ pub(crate) fn reduce(state: &mut NotifPrefsState, event: &CoreEvent, effects: &m
             state.mention_writes.retain(|(sent, _)| sent != id);
             if state.mention_writes.len() != before {
                 tracing::warn!(%error, "a mention preference write failed; reverting");
+                *toast = Some(refusal_text(error));
             }
         }
         _ => {}
@@ -579,8 +608,7 @@ pub(crate) fn follow(view: &ClientView<'_>, event: &CoreEvent, effects: &mut Vec
     }
 }
 
-/// The mention preference shown: the newest write on its way, else the user's
-/// `mention_flags`.
+/// The mention preference shown: the newest write on its way, else the user's.
 #[must_use]
 pub fn mention_preference(app: &App) -> MentionPreference {
     app.machine
@@ -592,8 +620,7 @@ pub fn mention_preference(app: &App) -> MentionPreference {
         .or_else(|| {
             app.session
                 .user()
-                .and_then(|user| user.mention_flags)
-                .map(MentionPreference::from_flags)
+                .map(|user| MentionPreference::from_flags(user.mention_reply()))
         })
         .unwrap_or_default()
 }

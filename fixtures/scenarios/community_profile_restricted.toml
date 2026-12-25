@@ -1,7 +1,8 @@
 # The community profile scenario (`community_profile.toml`) with an account that has neither GIF
 # avatars nor banners on its own profile and a 64 KiB picture limit (`[profile]` as in
-# `profile_restricted.toml`): the server checks no grant for a member's pictures, so a GIF avatar
-# and a banner per community are still taken; a picture over the limit is refused.
+# `profile_restricted.toml`): a GIF avatar per community is refused
+# (`ANIMATED_AVATARS_REQUIRE_PREMIUM`), a static one and a banner are taken; a picture over the
+# limit is refused.
 
 extends = "community_profile"
 

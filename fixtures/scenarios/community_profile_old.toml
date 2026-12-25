@@ -1,0 +1,8 @@
+# The community profile scenario without per-community profiles (`community_profile_off.toml`) on an
+# instance older than fluxer PR 4799: the avatar of a member patch is dropped without an error too,
+# so the answer still has the member's old one.
+
+extends = "community_profile_off"
+
+[community_profile]
+drops_avatar = true

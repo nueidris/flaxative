@@ -68,6 +68,7 @@ the original has it (Settings → Profile, "Profile type").
    (`:297-299`, `CommunicationDisabledError`). In the original a timed-out member cannot save
    any change to their community profile. Flaxative sends only what changed (§5.6), so only a
    nickname change is refused.
+   *(Changed since for `avatar`: §18.)*
 5. **"Use custom image" for the avatar is greyed in the original without
    `feature_animated_avatar`** (`MP/my_profile_tab/AvatarUploader.tsx:346-350`), although the
    server takes a still community avatar from anyone with per-community profiles. This
@@ -374,7 +375,8 @@ pub enum AssetChoice { Inherit, Custom(ImageValue), Unset }   // ImageValue: Ser
 ### 5.5 Without per-community profiles on the instance
 
 `limits::per_guild_profiles(session)` resolves `feature_per_guild_profiles` with the
-account's traits, off without a limit document. When off:
+account's traits, off without a limit document. When off (the avatar's part is replaced by
+§18):
 
 - the notice of §3.5 shows between Pronouns and Avatar, as a warning alert;
 - "Use custom image" is greyed for both pictures, and so are "Change …" and "Remove …";
@@ -837,3 +839,22 @@ What the tasks built where it differs from, or adds to, the text above. The pari
   named in `docs/parity/profile.md`); `profile-type` and `profile-community-nickname` keep
   owner 20 and are listed in `settings_nav.rs`'s `ADDED_BY_LATER_SUB_PROJECTS`, since their
   section of the skeleton is User settings' (7).
+
+## 18. Amendment 2026-12-25: a still avatar without per-community profiles
+
+The server changed (fluxerapp/fluxer PR 4799, `GuildMemberOperationsService.ts`); this replaces
+what §0 finding 3, §3.5, §5.4, §5.5, §9.4 and §13 D3 say of the avatar. The banner, the bio and
+the accent colour are as before.
+
+- `feature_per_guild_profiles` no longer restricts `avatar`. An animated one needs
+  `feature_animated_avatar`, else 400 `ANIMATED_AVATARS_REQUIRE_PREMIUM`. `GuildModel` shows the
+  avatar of an account that lost the grant as the same hash without `a_`.
+- An unverified account under the enforced interaction tier cannot set an avatar (403
+  `PROFILE_EMAIL_VERIFICATION_REQUIRED`) but can clear it. `limits::community_avatar` greys "Use
+  custom image" and "Change avatar" for it; "Remove avatar" and the other modes work. The legacy
+  tier locks the whole form (§5.11).
+- The client cannot tell an older server beforehand. After a save it compares the returned member
+  with what was sent (`draft::avatar_dropped`): a dropped avatar goes back to the server's, with a
+  message under it and in the toast, and nothing is sent again.
+- The devserver has the rule, with `drops_avatar` for an older server
+  (`community_profile_old.toml`) and `community_profile_unverified_enforced.toml`.

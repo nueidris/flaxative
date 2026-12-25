@@ -1494,6 +1494,7 @@ impl App {
         shell::reduce(
             &mut Arc::make_mut(&mut self.machine).shell,
             &event,
+            &mut self.admin.toast,
             &mut effects,
         );
         // The tray's rows and availability (Desktop shell plan, Task 8).

@@ -16,7 +16,7 @@ use flaxative_ui::screens::main::expressions;
 use flaxative_ui::screens::main::message_actions::{
     self, Message, State, confirm, forward, hover_bar, menu,
 };
-use fluxer_proto::{GatewayEvent, Message as ProtoMessage, Snowflake};
+use fluxer_proto::{GatewayEvent, Message as ProtoMessage, Permissions, Snowflake};
 use iced::{Point, Rectangle, Size};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -119,6 +119,7 @@ fn labels(entries: &[hover_bar::BarEntry]) -> Vec<&'static str> {
         .iter()
         .map(|entry| match entry {
             hover_bar::BarEntry::Reaction(_) => "<emoji>",
+            hover_bar::BarEntry::Divider => "|",
             hover_bar::BarEntry::Button(button) => button.label,
         })
         .collect()
@@ -131,18 +132,18 @@ fn bar(app: &App, message: Snowflake, shift: bool) -> Vec<&'static str> {
 #[test]
 fn hover_bar_items_and_shift() {
     let mut app = app();
-    // `MessageActionBar.tsx:463-690`: three quick reactions, Add reaction, Reply (or Edit on
-    // the user's own), Forward, Create thread (Forked has threads), More.
+    // `MessageActionBar.tsx:463-690`: three quick reactions, the divider, Add reaction, Reply
+    // (or Edit on the user's own), Forward, More.
     assert_eq!(
         bar(&app, ADAS, false),
         [
             "<emoji>",
             "<emoji>",
             "<emoji>",
+            "|",
             "Add reaction",
             "Reply",
             "Forward",
-            "Create thread",
             "More"
         ]
     );
@@ -152,42 +153,44 @@ fn hover_bar_items_and_shift() {
             "<emoji>",
             "<emoji>",
             "<emoji>",
+            "|",
             "Add reaction",
             "Edit message",
             "Forward",
-            "Create thread",
             "More"
         ]
     );
-    // Shift: the quick reactions give way to Copy message ID, Copy message link, Mark as
-    // unread and Pin; More becomes Delete (the user moderates Forked).
+    // Shift: the quick reactions and their divider give way to Copy message ID, Copy message
+    // link, Mark as unread, Bookmark, Pin and Create thread (Forked has threads); More
+    // becomes Delete (the user moderates Forked).
     assert_eq!(
         bar(&app, ADAS, true),
         [
             "Copy message ID",
             "Copy message link",
             "Mark as unread",
+            "Bookmark message",
             "Pin message",
-            "Add reaction",
-            "Reply",
-            "Forward",
             "Create thread",
+            "Reply",
+            "Add reaction",
+            "Forward",
             "Delete message"
         ]
     );
-    // On the user's own message Reply moves next to Pin, as Edit keeps its place.
     assert_eq!(
         bar(&app, MINE, true),
         [
             "Copy message ID",
             "Copy message link",
             "Mark as unread",
+            "Bookmark message",
             "Pin message",
+            "Create thread",
             "Reply",
             "Add reaction",
             "Edit message",
             "Forward",
-            "Create thread",
             "Delete message"
         ]
     );
@@ -212,7 +215,7 @@ fn hover_bar_items_and_shift() {
         .into_iter()
         .filter_map(|entry| match entry {
             hover_bar::BarEntry::Reaction(emoji) => Some(emoji),
-            hover_bar::BarEntry::Button(_) => None,
+            hover_bar::BarEntry::Divider | hover_bar::BarEntry::Button(_) => None,
         })
         .collect();
     assert_eq!(
@@ -221,17 +224,17 @@ fn hover_bar_items_and_shift() {
         "the store's first three quick reactions"
     );
 
-    // "Show quick reactions" off: no emoji.
+    // "Show quick reactions" off: no emoji and no divider.
     app.chat.settings.show_message_action_bar_quick_reactions = false;
     assert_eq!(
         bar(&app, ADAS, false),
-        ["Add reaction", "Reply", "Forward", "Create thread", "More"]
+        ["Add reaction", "Reply", "Forward", "More"]
     );
     // "Expand with Shift" off: Shift changes nothing.
     app.chat.settings.show_message_action_bar_shift_expand = false;
     assert_eq!(
         bar(&app, ADAS, true),
-        ["Add reaction", "Reply", "Forward", "Create thread", "More"]
+        ["Add reaction", "Reply", "Forward", "More"]
     );
     // "Only show More": More alone, Shift or not.
     app.chat.settings.show_message_action_bar_only_more = true;
@@ -311,6 +314,92 @@ fn hover_bar_items_and_shift() {
             keep_open: false,
         }]
     );
+}
+
+/// The bar draws no button a permission denies, and Edit in a closed thread disabled with the
+/// reason as its tooltip; the menu has the reason under its disabled Edit.
+#[test]
+fn denied_buttons_hide_and_a_blocked_edit_says_why() {
+    const THREAD: Snowflake = Snowflake(1_554_249_000_000_000_400);
+    const CLOSED: &str = "This thread is closed. Reopen it to edit messages.";
+    let mut app = app();
+    let thread = json!({
+        "t": "THREAD_CREATE",
+        "d": {
+            "id": THREAD.to_string(),
+            "type": 11,
+            "guild_id": GUILD.to_string(),
+            "parent_id": GENERAL.to_string(),
+            "owner_id": ADA,
+            "name": "release notes",
+            // The user may read here, but neither react, pin nor reply.
+            "permission_overwrites": [{
+                "id": ME,
+                "type": 1,
+                "allow": "0",
+                "deny": (Permissions::ADD_REACTIONS
+                    | Permissions::PIN_MESSAGES
+                    | Permissions::SEND_MESSAGES).bits().to_string(),
+            }],
+            "thread_metadata": {
+                "archived": true,
+                "auto_archive_duration": 4320,
+                "archive_timestamp": "2026-11-12T09:00:00.000Z",
+                "locked": false,
+            },
+        },
+    });
+    app.apply(CoreEvent::Gateway(dispatch(&thread.to_string())));
+    app.apply(CoreEvent::User(UserAction::SelectChannel(THREAD)));
+    app.apply(CoreEvent::Api(ApiResult::Messages {
+        channel_id: THREAD,
+        before: None,
+        items: vec![message(
+            MINE,
+            author(ME, "charlie"),
+            "Mine.",
+            &json!({ "channel_id": THREAD.to_string() }),
+        )],
+    }));
+
+    let entries = |shift| hover_bar::model(&app, THREAD, MINE, shift).expect("the bar shows");
+    assert_eq!(labels(&entries(false)), [CLOSED, "Forward", "More"]);
+    assert_eq!(
+        labels(&entries(true)),
+        [
+            "Copy message ID",
+            "Copy message link",
+            "Mark as unread",
+            "Bookmark message",
+            CLOSED,
+            "Forward",
+            "Delete message"
+        ]
+    );
+    for shift in [false, true] {
+        for entry in entries(shift) {
+            let hover_bar::BarEntry::Button(button) = entry else {
+                panic!("no quick reactions without ADD_REACTIONS: {entry:?}");
+            };
+            assert_eq!(button.enabled, button.action != MessageAction::Edit);
+        }
+    }
+
+    let rows: Vec<_> = menu::model(&app, THREAD, MINE)
+        .groups
+        .into_iter()
+        .flatten()
+        .collect();
+    let edit = rows
+        .iter()
+        .find(|row| row.action == MessageAction::Edit)
+        .expect("Edit in the menu");
+    assert_eq!((edit.label, edit.blocked), ("Edit message", Some(CLOSED)));
+    assert!(
+        rows.iter()
+            .all(|row| { row.action == MessageAction::Edit || row.blocked.is_none() })
+    );
+    assert!(!rows.iter().any(|row| row.action == MessageAction::Reply));
 }
 
 #[test]
@@ -777,6 +866,146 @@ fn forward_limit_5() {
     assert!(state.forward.is_none());
     assert_eq!(forward::TITLE, "Forward message");
     assert_eq!(forward::COMMENT_PLACEHOLDER, "Add a comment (optional)");
+}
+
+/// The warning before a reply goes against its author's preference (`ChannelReplyBar.tsx`), in
+/// both directions.
+#[test]
+fn reply_mention_warning_strings_and_answers() {
+    for (flags, body) in [
+        (
+            1,
+            "ada prefers to be @mentioned on replies. Send without the mention anyway?",
+        ),
+        (
+            2,
+            "ada prefers replies without an @mention. Send with the mention anyway?",
+        ),
+    ] {
+        let mut app = app();
+        let mut user = author(ADA, "ada");
+        user["mention_flags"] = json!(flags);
+        let update = json!({
+            "guild_id": GUILD.to_string(),
+            "user": user,
+            "roles": [],
+            "joined_at": "2026-11-11T14:02:07.120Z",
+        });
+        app.apply(CoreEvent::Gateway(
+            GatewayEvent::from_dispatch("GUILD_MEMBER_UPDATE", update).expect("member update"),
+        ));
+        app.apply(CoreEvent::User(UserAction::StartReply {
+            channel_id: GENERAL,
+            message_id: ADAS,
+            mention: true,
+        }));
+        let mut state = State::default();
+        assert_eq!(confirm::model(&app, &state), None);
+        app.apply(CoreEvent::User(UserAction::ToggleReplyMention(GENERAL)));
+
+        let shown = confirm::model(&app, &state).expect("the warning");
+        assert_eq!(shown.title, "Override mention preference?");
+        assert_eq!(shown.body, body);
+        assert_eq!(shown.primary, "Ignore preference");
+        assert!(!shown.danger && !shown.shift_tip && !shown.preview && !shown.alert);
+        for (message, action) in [
+            (confirm::Message::Cancel, UserAction::CloseConfirm),
+            (confirm::Message::Confirm, UserAction::ConfirmReplyMention),
+        ] {
+            let outcome = message_actions::update(&mut state, Message::Confirm(message), &app);
+            assert_actions!(outcome.actions, [action]);
+        }
+    }
+}
+
+/// The token warning (fluxerapp/fluxer#4879) over the forward modal: it never shows the
+/// token, "Cancel" goes back to the modal as it was, "Send anyway" closes both.
+#[test]
+fn token_warning_over_the_forward_modal() {
+    let mut app = app();
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    let mut open = forward::State::new(GENERAL, ADAS);
+    open.toggle(DM_ADA);
+    open.comment = token.clone();
+    let mut state = State {
+        forward: Some(open),
+        ..State::default()
+    };
+    let send = |state: &mut State, app: &mut App| {
+        let outcome = message_actions::update(state, Message::Forward(forward::Message::Send), app);
+        for action in outcome.actions {
+            app.apply(CoreEvent::User(action));
+        }
+    };
+    send(&mut state, &mut app);
+    let shown = confirm::model(&app, &state).expect("the warning");
+    assert_eq!(shown.title, confirm::TOKEN_WARNING_TITLE);
+    assert_eq!(shown.body, confirm::TOKEN_WARNING_BODY);
+    assert_eq!(shown.primary, confirm::SEND_ANYWAY);
+    assert!(!shown.shift_tip && !shown.preview);
+    assert!(!format!("{shown:?}").contains(&token));
+
+    let outcome =
+        message_actions::update(&mut state, Message::Confirm(confirm::Message::Cancel), &app);
+    assert_actions!(outcome.actions, [UserAction::CloseConfirm]);
+    app.apply(CoreEvent::User(UserAction::CloseConfirm));
+    let open = state.forward.as_ref().expect("the modal is still open");
+    assert_eq!(open.selected, [DM_ADA]);
+    assert_eq!(open.comment, token);
+
+    send(&mut state, &mut app);
+    let outcome = message_actions::update(
+        &mut state,
+        Message::Confirm(confirm::Message::Confirm),
+        &app,
+    );
+    assert_actions!(outcome.actions, [UserAction::ConfirmAuthToken]);
+    assert!(state.forward.is_none());
+}
+
+/// The forwarded message's own token asks too, with no comment. When the message changes under
+/// the warning, "Send anyway" sends nothing and goes back to the modal.
+#[test]
+fn token_in_the_message_keeps_the_forward_modal_open() {
+    let mut app = app();
+    let change = |app: &mut App, content: &str| {
+        let update = json!({
+            "id": ADAS.to_string(),
+            "channel_id": GENERAL.to_string(),
+            "content": content,
+        });
+        app.apply(CoreEvent::Gateway(GatewayEvent::MessageUpdate(Box::new(
+            serde_json::from_value(update).expect("update"),
+        ))));
+    };
+    change(&mut app, &format!("flx_{}", "A1b2".repeat(9)));
+    let mut open = forward::State::new(GENERAL, ADAS);
+    open.toggle(DM_ADA);
+    let mut state = State {
+        forward: Some(open),
+        ..State::default()
+    };
+    let outcome =
+        message_actions::update(&mut state, Message::Forward(forward::Message::Send), &app);
+    assert!(state.forward.is_some());
+    for action in outcome.actions {
+        app.apply(CoreEvent::User(action));
+    }
+    let shown = confirm::model(&app, &state).expect("the warning");
+    assert_eq!(shown.title, confirm::TOKEN_WARNING_TITLE);
+
+    change(&mut app, "no token any more");
+    let outcome = message_actions::update(
+        &mut state,
+        Message::Confirm(confirm::Message::Confirm),
+        &app,
+    );
+    assert_actions!(outcome.actions, [UserAction::ConfirmAuthToken]);
+    let effects = app.apply(CoreEvent::User(UserAction::ConfirmAuthToken));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(app.chat.confirm, None);
+    let open = state.forward.as_ref().expect("the modal is still open");
+    assert_eq!(open.selected, [DM_ADA]);
 }
 
 #[test]

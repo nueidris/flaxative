@@ -5,7 +5,8 @@
 //! - Direct input: the stereo microphone switch; push-to-talk does not apply (a warning says
 //!   so when it is on with a key).
 //! - Custom: push-to-talk, auto-set activity threshold (the threshold slider when off),
-//!   noise suppression, stereo microphone, echo cancellation, automatic gain control.
+//!   noise suppression, stereo microphone, echo cancellation (disabled: nothing cancels echo
+//!   yet, #90), automatic gain control.
 //!
 //! Push-to-talk shows, when on, its shortcut recorder and release delay. The recorder
 //! ([`ptt_recorder`]) takes the next key pressed while the window has the focus after it was
@@ -29,7 +30,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, renderer};
 use iced::keyboard::{self, key};
-use iced::widget::{Column, column, container, pick_list, radio, text};
+use iced::widget::{Column, column, container, pick_list, radio, text, toggler};
 use iced::{Border, Event, Fill, Length, Pixels, Rectangle, Size, mouse};
 
 use super::{Message, control_row, percent_slider, section, switch};
@@ -71,6 +72,8 @@ pub const THRESHOLD_KEYWORDS: [&str; 4] = [
 ];
 pub const NOISE_SUPPRESSION: &str = "Noise suppression";
 pub const ECHO_CANCELLATION: &str = "Echo cancellation";
+pub const ECHO_CANCELLATION_UNAVAILABLE: &str =
+    "Not available yet. Use headphones so others don't hear themselves.";
 pub const STEREO_MICROPHONE: &str = "Stereo microphone";
 pub const STEREO_MICROPHONE_DESCRIPTION: &str = "Sends both channels of a stereo microphone. \
      Needs all processing off and a channel at 64 kbps or higher.";
@@ -127,7 +130,6 @@ pub struct CustomModel {
     /// DeepFilterNet while it loads, or DeepFilterNet that could not start (#868).
     pub fallback: Option<String>,
     pub stereo_microphone: bool,
-    pub echo_cancellation: bool,
 }
 
 /// Computes the section from the voice settings and what the audio engine last said about
@@ -154,7 +156,6 @@ pub fn model(settings: &VoiceSettings, status: Option<&DenoiseStatus>) -> Proces
             noise_suppression: backend,
             fallback: fallback(backend, status),
             stereo_microphone: settings.stereo_microphone == Some(true),
-            echo_cancellation: settings.echo_cancellation,
         }
     });
     ProcessingModel {
@@ -252,7 +253,7 @@ pub const fn profile_text(mode: VoiceProcessingMode) -> (&'static str, &'static 
         ),
         VoiceProcessingMode::Custom => (
             "Custom",
-            "Adjust each setting yourself: noise suppression, echo cancellation, and gain.",
+            "Adjust each setting yourself, such as noise suppression and gain.",
         ),
     }
 }
@@ -434,11 +435,10 @@ fn custom_view<'a>(custom: &CustomModel) -> Element<'a, Message> {
             .into(),
         ))
         .push(stereo_switch(custom.stereo_microphone))
-        .push(switch(
+        .push(control_row(
             ECHO_CANCELLATION,
-            None,
-            custom.echo_cancellation,
-            |on| Message::Set(VoiceSettingChange::EchoCancellation(on)),
+            Some(ECHO_CANCELLATION_UNAVAILABLE),
+            toggler(false).size(20).into(),
         ));
     content.into()
 }
