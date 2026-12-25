@@ -20,8 +20,8 @@ use fluxer_proto::{GuildMember, Snowflake, UserProfileResponse};
 
 use super::draft::{self, CommunityRights};
 use super::{
-    COMMUNITY_PROFILE_UPDATED, CommunityDraft, CommunityEdit, CommunityField, CommunityFieldErrors,
-    CommunityLoad, ProfileScope,
+    COMMUNITY_AVATAR_NOT_CHANGED, COMMUNITY_PROFILE_UPDATED, CommunityDraft, CommunityEdit,
+    CommunityField, CommunityFieldErrors, CommunityLoad, ProfileScope,
 };
 use crate::admin::form::Form;
 use crate::effect::{ApiRequest, Effects};
@@ -75,6 +75,7 @@ pub(crate) fn dirty(state: &ProfileEdit) -> bool {
 pub(crate) fn rights(session: &Session, may_change_nickname: bool) -> CommunityRights {
     CommunityRights {
         per_guild: limits::per_guild_profiles(session),
+        avatar: limits::community_avatar(session),
         nickname: may_change_nickname,
         limits: limits::limits(session),
     }
@@ -330,7 +331,9 @@ fn resync(form: &mut Form<CommunityDraft>, server: CommunityDraft) {
 
 /// `OwnMemberProfileSaved`: the answer to this form's save settles it on the member's
 /// nickname, pictures, flags and colour and on the texts just sent (spec §5.6, finding 2),
-/// and toasts. Anything else (another community's, no save out) is not this form's.
+/// and toasts. An avatar the server left as it was goes back in the form too, with
+/// [`COMMUNITY_AVATAR_NOT_CHANGED`]; nothing is sent again. Anything else (another
+/// community's, no save out) is not this form's.
 pub(crate) fn saved(
     state: &mut ProfileEdit,
     guild_id: Snowflake,
@@ -366,7 +369,19 @@ pub(crate) fn saved(
         bio: text(&sent.bio, &form.server.bio),
         ..sent
     };
-    form.saved(draft::with_member(&base, member, global_accent(session)));
+    let server = draft::with_member(&base, member, global_accent(session));
+    if draft::avatar_dropped(
+        &form.server.avatar,
+        &base.avatar,
+        &server.avatar,
+        limits::per_guild_profiles(session),
+    ) {
+        community.errors.avatar = Some(COMMUNITY_AVATAR_NOT_CHANGED.to_owned());
+        *toast = Some(COMMUNITY_AVATAR_NOT_CHANGED.to_owned());
+        // A save that changed nothing has no echo, which would hide a later change.
+        community.echo_due = false;
+    }
+    form.saved(server);
 }
 
 /// The save failed (spec §5.6): the draft stays; a validation refusal naming the form's

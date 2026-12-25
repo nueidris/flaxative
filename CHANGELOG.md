@@ -263,6 +263,7 @@ How lines get their version (nothing to do per release):
 - "Edit community profile" in a community's menu now leads to your profile for that community in Settings → Profile (#1092)
 - Members in a community's member list sit a little further apart, as in the web app, and show at most one line under their name: with both a status and a game, the status stays and a small controller at the end of the row names the game when you point at it (#195)
 - Replies start with the mention off for people who prefer none, and ask before you go against someone's mention preference. Settings → Notifications offers both preferences without that question, on servers that support it, and says when a choice could not be saved
+- A still avatar for one community no longer needs premium, on servers that allow it: pick the community under "Profile type" in Settings → Profile. If the server keeps your old avatar, Flaxative says so
 
 ## 2026.1202.589
 

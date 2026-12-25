@@ -160,8 +160,11 @@ pub const BANNER_MODE_DESCRIPTIONS: [&str; 3] = [
     "Upload a custom banner for this community",
     "Show accent color only, ignoring your global profile",
 ];
-/// The notice without per-community profiles (`MyProfileTab.tsx:902-904`).
+/// The notice without per-community profiles.
 pub const NOT_ENABLED_NOTICE: &str = profile_edit::NOT_ENABLED_NOTICE;
+/// Under the avatar's choices of an account that may not set a new one.
+pub const CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR: &str =
+    profile_edit::CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR;
 
 /// `PROFILE_CUSTOMIZATION_FOR_DESCRIPTOR` (`MyProfileTab.tsx:121-124`): the section's title
 /// in a community scope, "Profile customization" in the global one.
@@ -1754,8 +1757,8 @@ fn community_body<'a>(
 /// nickname" where "Display name" is on the global page, "Pronouns", without per-community
 /// profiles the instance's notice, the avatar's and the banner's three choices, "Accent
 /// color" and "About me". Every control is disabled while the account may not edit its
-/// profile (spec §5.11); without per-community profiles "Use custom image", the colour and
-/// the bio are (spec §5.5).
+/// profile (spec §5.11); without per-community profiles the banner's "Use custom image", the
+/// colour and the bio are (spec §5.5).
 fn community_rows<'a>(form: &CommunityForm) -> Element<'a, Message> {
     let open = form.locked.is_none();
     let per_guild = form.rights.per_guild;
@@ -1810,7 +1813,7 @@ fn community_rows<'a>(form: &CommunityForm) -> Element<'a, Message> {
 /// descriptions, the server's checked; in "Use custom image", "Change …" and, with a
 /// picture, "Remove …" under them. "Use custom image" opens the source picker
 /// ([`Message::Change`]) and is greyed where the account may not have one (still checked if
-/// it is the choice); "Remove" is "Use global profile".
+/// it is the choice); "Remove" is "Use global profile", which an avatar always allows.
 fn mode_row<'a>(slot: ImageSlot, form: &CommunityForm) -> Element<'a, Message> {
     let open = form.locked.is_none();
     let (title, mode, has_picture, custom, descriptions, change, remove, error) = match slot {
@@ -1851,14 +1854,22 @@ fn mode_row<'a>(slot: ImageSlot, form: &CommunityForm) -> Element<'a, Message> {
         other => Message::Mode(slot, other),
     });
     let live = open && custom;
+    let removable = open && (custom || slot == ImageSlot::Avatar);
     let buttons = (mode == AssetMode::Custom).then(|| {
         let mut buttons = vec![small(change, true, live.then_some(Message::Change(slot)))];
         if has_picture {
-            buttons.push(small(remove, false, live.then_some(Message::Remove(slot))));
+            buttons.push(small(
+                remove,
+                false,
+                removable.then_some(Message::Remove(slot)),
+            ));
         }
         iced::widget::Row::with_children(buttons).spacing(BUTTONS_GAP)
     });
+    let unconfirmed = (slot == ImageSlot::Avatar && open && !custom)
+        .then(|| note(CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR));
     column![label(title), radios]
+        .push(unconfirmed)
         .push(buttons)
         .push(error.map(error_text))
         .spacing(LABEL_GAP)

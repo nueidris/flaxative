@@ -1,0 +1,8 @@
+# The community profile scenario with an unconfirmed email (`community_profile_unverified.toml`) on
+# an instance whose interaction tier is enforced: the member profile may be edited, but a new
+# avatar is refused (`403 PROFILE_EMAIL_VERIFICATION_REQUIRED`); removing one is taken.
+
+extends = "community_profile_unverified"
+
+[community_profile]
+interaction_tier_enforced = true
