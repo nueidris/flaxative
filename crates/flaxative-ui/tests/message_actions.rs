@@ -779,6 +779,56 @@ fn forward_limit_5() {
     assert_eq!(forward::COMMENT_PLACEHOLDER, "Add a comment (optional)");
 }
 
+/// The warning before a reply goes against its author's preference (`ChannelReplyBar.tsx`), in
+/// both directions.
+#[test]
+fn reply_mention_warning_strings_and_answers() {
+    for (flags, body) in [
+        (
+            1,
+            "ada prefers to be @mentioned on replies. Send without the mention anyway?",
+        ),
+        (
+            2,
+            "ada prefers replies without an @mention. Send with the mention anyway?",
+        ),
+    ] {
+        let mut app = app();
+        let mut user = author(ADA, "ada");
+        user["mention_flags"] = json!(flags);
+        let update = json!({
+            "guild_id": GUILD.to_string(),
+            "user": user,
+            "roles": [],
+            "joined_at": "2026-11-11T14:02:07.120Z",
+        });
+        app.apply(CoreEvent::Gateway(
+            GatewayEvent::from_dispatch("GUILD_MEMBER_UPDATE", update).expect("member update"),
+        ));
+        app.apply(CoreEvent::User(UserAction::StartReply {
+            channel_id: GENERAL,
+            message_id: ADAS,
+            mention: true,
+        }));
+        let mut state = State::default();
+        assert_eq!(confirm::model(&app, &state), None);
+        app.apply(CoreEvent::User(UserAction::ToggleReplyMention(GENERAL)));
+
+        let shown = confirm::model(&app, &state).expect("the warning");
+        assert_eq!(shown.title, "Override mention preference?");
+        assert_eq!(shown.body, body);
+        assert_eq!(shown.primary, "Ignore preference");
+        assert!(!shown.danger && !shown.shift_tip && !shown.preview && !shown.alert);
+        for (message, action) in [
+            (confirm::Message::Cancel, UserAction::CloseConfirm),
+            (confirm::Message::Confirm, UserAction::ConfirmReplyMention),
+        ] {
+            let outcome = message_actions::update(&mut state, Message::Confirm(message), &app);
+            assert_actions!(outcome.actions, [action]);
+        }
+    }
+}
+
 /// The token warning (fluxerapp/fluxer#4879) over the forward modal: it never shows the
 /// token, "Cancel" goes back to the modal as it was, "Send anyway" closes both.
 #[test]

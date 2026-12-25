@@ -92,7 +92,8 @@ macro_rules! contract {
 const CONTRACTS: &[Contract] = &[
     contract!(UserPartial => "UserPartialResponse",
         fixture: ("message_default.json", "/author"),
-        not_modelled: &[], not_in_spec: &[]),
+        // Newer than the vendored document (fluxerapp/fluxer PR 4643).
+        not_modelled: &[], not_in_spec: &["mention_reply_flags"]),
     // Browser sign-in (#1534).
     contract!(HandoffInitiateResponse => "HandoffInitiateResponse",
         fixture: ("handoff_initiate.json", ""),
@@ -129,7 +130,8 @@ const CONTRACTS: &[Contract] = &[
         not_modelled: &[], not_in_spec: &[]),
     contract!(GuildMember => "GuildMemberResponse",
         fixture: ("member.json", ""),
-        not_modelled: &[], not_in_spec: &[]),
+        // Newer than the vendored document (fluxerapp/fluxer PR 4643).
+        not_modelled: &[], not_in_spec: &["mention_reply_flags"]),
     // Voice (sub-project 2): soundboard, entrance sounds, DM calls.
     contract!(SoundboardSound => "SoundboardSoundResponse",
         fixture: ("soundboard_sound.json", ""),

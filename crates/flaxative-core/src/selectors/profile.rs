@@ -898,6 +898,8 @@ fn unknown_user(id: Snowflake) -> UserPartial {
         bot: false,
         system: false,
         flags: 0,
+        mention_flags: None,
+        mention_reply_flags: None,
         tag: None,
     }
 }

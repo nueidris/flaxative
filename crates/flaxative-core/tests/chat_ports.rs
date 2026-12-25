@@ -153,6 +153,7 @@ fn every_chat_action() -> Vec<UserAction> {
         UserAction::CancelEdit(TEXT),
         UserAction::ConfirmEveryone(true),
         UserAction::ConfirmAuthToken,
+        UserAction::ConfirmReplyMention,
         UserAction::AddFiles {
             channel_id: TEXT,
             files: vec![file("/home/someone/holiday.png")],
@@ -368,6 +369,7 @@ fn stubs_emit_nothing() {
                 | UserAction::CancelEdit(_)
                 | UserAction::ConfirmEveryone(_)
                 | UserAction::ConfirmAuthToken
+                | UserAction::ConfirmReplyMention
                 | UserAction::PickEmoji {
                     target: PickTarget::Composer { .. },
                     ..

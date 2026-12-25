@@ -9896,7 +9896,7 @@ fn notifications_settings(
 
 /// Settings → Notifications (Desktop shell 39; `notifications_tab/*.tsx`): General with the
 /// desktop notifications and unread badge switches and the inactive timeout at 10 minutes,
-/// Mention preference's three radios, the top of Sounds with the master volume at 150 % and
+/// Mention preference's five radios, the top of Sounds with the master volume at 150 % and
 /// its reset button.
 #[test]
 #[ignore = "needs a Vulkan adapter; run by `cargo xtask ci` when FLUXER_SCREENSHOT_TESTS=1"]

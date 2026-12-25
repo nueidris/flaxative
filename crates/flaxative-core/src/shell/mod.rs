@@ -123,10 +123,16 @@ impl Default for ShellState {
 }
 
 /// Reduces an event into the shell's state. A stub: every group is given its behaviour by a
-/// later task of the plan (Tasks 8–16), which adds its arm here.
-pub(crate) fn reduce(shell: &mut ShellState, event: &CoreEvent, effects: &mut Effects<'_>) {
+/// later task of the plan (Tasks 8–16), which adds its arm here. `toast` gets what a failed
+/// write says.
+pub(crate) fn reduce(
+    shell: &mut ShellState,
+    event: &CoreEvent,
+    toast: &mut Option<String>,
+    effects: &mut Effects<'_>,
+) {
     // The mention preference writes (Task 14).
-    notif_prefs::reduce(&mut shell.notif_prefs, event, effects);
+    notif_prefs::reduce(&mut shell.notif_prefs, event, toast, effects);
     match event {
         CoreEvent::Shell(shell_event) => match shell_event {
             // The tray's availability and rows: `tray::reduce`, which `App::apply` calls

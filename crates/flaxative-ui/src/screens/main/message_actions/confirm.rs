@@ -40,6 +40,9 @@
 //! The token warning (fluxerapp/fluxer#4879) says that the text has a token, never which: the
 //! text itself is not shown. Its wording is this client's.
 //!
+//! "Override mention preference?" (`ChannelReplyBar.tsx`) asks before a reply goes against what
+//! its author prefers; it sends nothing.
+//!
 //! [`model`] is the testable half; [`over`] draws the modal over the screen: a 27.5 rem card
 //! on a dimmed backdrop, the title, the question, the preview, the tip, then Cancel and the
 //! primary button. Cancel, Escape and a click on the backdrop close it.
@@ -118,6 +121,8 @@ pub enum Kind {
     RemoveAllReactions,
     /// What is about to be sent has a Fluxer token.
     AuthToken,
+    /// The reply goes against its author's mention preference.
+    ReplyMention,
     /// "Publish this message?" (Text chat 40).
     Crosspost,
     /// A relationship action (Daily use 15).
@@ -221,6 +226,7 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
                 message_id,
             } => (Kind::Crosspost, *channel_id, *message_id),
             Confirm::AuthToken(_)
+            | Confirm::ReplyMention { .. }
             | Confirm::Relationship { .. }
             | Confirm::OpenBlockedDm { .. }
             | Confirm::CloseDm { .. }
@@ -299,6 +305,7 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
             false,
         ),
         Kind::AuthToken
+        | Kind::ReplyMention
         | Kind::Relationship(_)
         | Kind::OpenBlockedDm
         | Kind::CloseDm
@@ -473,6 +480,7 @@ fn admin_error(app: &App) -> Option<ConfirmModel> {
 fn daily_accept(confirm: &Confirm) -> Option<UserAction> {
     match confirm {
         Confirm::AuthToken(_) => Some(UserAction::ConfirmAuthToken),
+        Confirm::ReplyMention { .. } => Some(UserAction::ConfirmReplyMention),
         Confirm::Relationship { .. } => confirm_accept(confirm, false),
         Confirm::CloseDm { channel_id } => Some(UserAction::CloseDm {
             channel_id: *channel_id,
@@ -625,6 +633,30 @@ fn daily_use(app: &App, confirm: &Confirm) -> Option<ConfirmModel> {
             true,
             false,
         ),
+        Confirm::ReplyMention {
+            channel_id,
+            mention,
+            ..
+        } => {
+            let name = flaxative_core::selectors::composer(app, *channel_id)
+                .reply?
+                .author_name;
+            let body = if *mention {
+                format!("{name} prefers replies without an @mention. Send with the mention anyway?")
+            } else {
+                format!(
+                    "{name} prefers to be @mentioned on replies. Send without the mention anyway?"
+                )
+            };
+            plain(
+                Kind::ReplyMention,
+                OVERRIDE_MENTION_PREFERENCE.to_owned(),
+                body,
+                IGNORE_PREFERENCE.to_owned(),
+                false,
+                false,
+            )
+        }
         Confirm::Relationship { action: asked, .. } => {
             let text = confirm_text(app, confirm)?;
             let accept = confirm_accept(confirm, false)?;
@@ -712,6 +744,9 @@ pub const TOKEN_WARNING_TITLE: &str = "This looks like a Fluxer token";
 pub const TOKEN_WARNING_BODY: &str = "What you are sending seems to contain a login, bot or app access token. Anyone who sees it may be able to take over the account or bot it belongs to. Only send it if you are sure.";
 pub const SEND_ANYWAY: &str = "Send anyway";
 
+pub const OVERRIDE_MENTION_PREFERENCE: &str = "Override mention preference?";
+pub const IGNORE_PREFERENCE: &str = "Ignore preference";
+
 /// Applies `message` to the open confirm and says what the store is told.
 pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction> {
     let Some(shown) = model(app, state) else {
@@ -798,6 +833,7 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
             },
             // Answered by `accept` above.
             Kind::AuthToken
+            | Kind::ReplyMention
             | Kind::Relationship(_)
             | Kind::OpenBlockedDm
             | Kind::CloseDm

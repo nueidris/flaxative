@@ -1401,7 +1401,8 @@ fn every_fixture_file_is_covered() {
     let on_disk: BTreeSet<String> = std::fs::read_dir(fixtures_dir())
         .expect("fixtures/rest exists")
         .map(Result::unwrap)
-        // Subdirectories (`account/`) are covered by their own tests (`tests/account_types.rs`).
+        // Subdirectories (`account/`, `mention/`) are covered by their own tests
+        // (`tests/account_types.rs`, `tests/profile.rs`).
         .filter(|entry| entry.file_type().unwrap().is_file())
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect();

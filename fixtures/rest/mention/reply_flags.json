@@ -1,0 +1,13 @@
+[
+  { "wire": {}, "flags": 0 },
+  { "wire": { "mention_flags": 1, "mention_reply_flags": 1 }, "flags": 1 },
+  { "wire": { "mention_flags": 2, "mention_reply_flags": 2 }, "flags": 2 },
+  { "wire": { "mention_flags": 1, "mention_reply_flags": 5 }, "flags": 5 },
+  { "wire": { "mention_flags": 2, "mention_reply_flags": 6 }, "flags": 6 },
+  { "wire": { "mention_flags": 2, "mention_reply_flags": 0 }, "flags": 0 },
+  { "wire": { "mention_flags": 1, "mention_reply_flags": 13 }, "flags": 13 },
+  { "wire": { "mention_flags": 1 }, "flags": 1 },
+  { "wire": { "mention_flags": 2 }, "flags": 2 },
+  { "wire": { "mention_flags": 3 }, "flags": 5 },
+  { "wire": { "mention_flags": 4 }, "flags": 6 }
+]

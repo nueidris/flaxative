@@ -3176,6 +3176,8 @@ fn filler_member(user: Snowflake, n: u64) -> GuildMember {
             bot: false,
             system: false,
             flags: 0,
+            mention_flags: None,
+            mention_reply_flags: None,
             tag: None,
         }),
         nick: None,
@@ -3189,6 +3191,7 @@ fn filler_member(user: Snowflake, n: u64) -> GuildMember {
         communication_disabled_until: None,
         profile_flags: None,
         mention_flags: None,
+        mention_reply_flags: None,
         cosmetics: None,
     }
 }

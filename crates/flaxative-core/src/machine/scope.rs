@@ -265,6 +265,7 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::CancelEdit(..)
         | UserAction::ConfirmEveryone(..)
         | UserAction::ConfirmAuthToken
+        | UserAction::ConfirmReplyMention
         | UserAction::AddFiles { .. }
         | UserAction::OpenFileDialog(..)
         | UserAction::RemoveAttachment { .. }

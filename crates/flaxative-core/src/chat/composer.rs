@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use fluxer_proto::models::{
-    AttachmentPayload, AttachmentPayloadId, MessageReference, MessageReferenceRequest,
-    SendMessageRequest, StickerItem,
+    AttachmentPayload, AttachmentPayloadId, GuildMember, MentionReplyFlags, MessageReference,
+    MessageReferenceRequest, SendMessageRequest, StickerItem,
 };
 use fluxer_proto::{
     AttachmentFlags, Channel, GatewayEvent, Message, MessageFlags, MessageType, Permissions,
@@ -289,6 +289,16 @@ impl Composers {
             }
             _ => {}
         }
+        // The reply mention warning goes with the reply it is about.
+        if let Some(Confirm::ReplyMention {
+            channel_id,
+            message_id,
+            ..
+        }) = *confirm
+            && self.reply_to(channel_id, message_id).is_none()
+        {
+            *confirm = None;
+        }
     }
 
     #[allow(
@@ -412,22 +422,35 @@ impl Composers {
                 else {
                     return;
                 };
-                // On by default, except for the user's own messages and in DMs.
-                let mention = *mention
-                    && record.message.author.id != env.ctx.me.id
-                    && channel.guild_id.is_some();
+                // On by default, except for the user's own messages, in DMs and for an author
+                // who prefers none.
+                let default = record.message.author.id != env.ctx.me.id
+                    && channel.guild_id.is_some()
+                    && reply_preference(env.ctx, channel_id, *message_id)
+                        .default_mention()
+                        .unwrap_or(true);
                 self.draft(channel_id).reply = Some(ReplyTo {
                     message_id: *message_id,
-                    mention,
+                    mention: default,
                 });
+                if default && !*mention {
+                    self.toggle_mention(channel_id, env.ctx, confirm);
+                }
             }
             UserAction::ToggleReplyMention(channel_id) => {
-                if let Some(reply) = self
-                    .by_channel
-                    .get_mut(channel_id)
-                    .and_then(|draft| draft.reply.as_mut())
+                self.toggle_mention(*channel_id, env.ctx, confirm);
+            }
+            UserAction::ConfirmReplyMention => {
+                if let Some(Confirm::ReplyMention {
+                    channel_id,
+                    message_id,
+                    mention,
+                }) = *confirm
                 {
-                    reply.mention = !reply.mention;
+                    *confirm = None;
+                    if let Some(reply) = self.reply_to(channel_id, message_id) {
+                        reply.mention = mention;
+                    }
                 }
             }
             UserAction::CancelReply(channel_id) => {
@@ -547,6 +570,42 @@ impl Composers {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The reply being written in `channel_id`, if it is to this message.
+    fn reply_to(&mut self, channel_id: Snowflake, message_id: Snowflake) -> Option<&mut ReplyTo> {
+        self.by_channel
+            .get_mut(&channel_id)?
+            .reply
+            .as_mut()
+            .filter(|reply| reply.message_id == message_id)
+    }
+
+    /// Turns the reply's mention over, or asks first when its author wants the sender warned.
+    fn toggle_mention(
+        &mut self,
+        channel_id: Snowflake,
+        ctx: &ChatCtx<'_>,
+        confirm: &mut Option<Confirm>,
+    ) {
+        let Some(reply) = self
+            .by_channel
+            .get_mut(&channel_id)
+            .and_then(|draft| draft.reply.as_mut())
+        else {
+            return;
+        };
+        let message_id = reply.message_id;
+        let mention = !reply.mention;
+        if reply_preference(ctx, channel_id, message_id).warns_against(mention) {
+            *confirm = Some(Confirm::ReplyMention {
+                channel_id,
+                message_id,
+                mention,
+            });
+        } else {
+            reply.mention = mention;
         }
     }
 
@@ -1451,6 +1510,32 @@ fn editable<'a>(
             MessageType::Default | MessageType::Reply
         );
     ok.then_some(record.message.content.as_str())
+}
+
+/// What a message's author prefers for replies: their choice for the guild, else for their
+/// account. Nothing for the user's own messages, in DMs and for a message that is not loaded.
+fn reply_preference(
+    ctx: &ChatCtx<'_>,
+    channel_id: Snowflake,
+    message_id: Snowflake,
+) -> MentionReplyFlags {
+    let find = || {
+        let guild_id = ctx.channels.by_id.get(&channel_id)?.guild_id?;
+        let messages = ctx.messages.by_channel.get(&channel_id)?;
+        let author = &messages.items.get(&message_id)?.message.author;
+        if author.id == ctx.me.id {
+            return None;
+        }
+        let member = ctx
+            .guilds
+            .by_id
+            .get(&guild_id)
+            .and_then(|guild| guild.members.get(&author.id))
+            .map(GuildMember::mention_reply)
+            .filter(|flags| flags.default_mention().is_some());
+        Some(member.unwrap_or_else(|| ctx.users.get(author.id).unwrap_or(author).mention_reply()))
+    };
+    find().unwrap_or_default()
 }
 
 /// `+:name:` as the whole text (`REACTION_SHORTHAND_PATTERN`, `ReactionShorthandUtils.ts`):

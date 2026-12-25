@@ -5,7 +5,7 @@
 //! - General (`Notifications.tsx`, `PushSettings.tsx`): "Enable desktop notifications" (the
 //!   machine-local switch, [`super::Message::NotificationsToggled`]), "Enable unread message
 //!   badge" and "Push notification inactive timeout", a dropdown of 1 to 10 minutes.
-//! - Mention preference (`MentionPreferenceTab.tsx`): the three radios.
+//! - Mention preference (`MentionPreferenceTab.tsx`): the five radios.
 //! - Sounds (`NotificationsTabSounds.tsx`): the "Master volume" card (0–200 %, its reset
 //!   button while it is off the default), "Disable all notification sounds", then the list of
 //!   the sounds the client plays, a switch and a "Preview sound" link each; the common ones

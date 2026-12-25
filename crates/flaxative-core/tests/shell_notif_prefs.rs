@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use flaxative_core::MachineSettings;
 use flaxative_core::persist::{LocalSettings, PersistOp, PersistResult};
+use flaxative_core::profile_edit::refusal_text;
 use flaxative_core::shell::ShellAction;
 use flaxative_core::shell::notif_prefs::{
     self, MASTER_VOLUME_MAX, MentionPreference, NotificationPrefs, NotificationPrefsAction,
@@ -407,19 +408,94 @@ fn mention_preference_patch_and_revert() {
     assert_eq!(selected(&app), MentionPreference::PreferMention);
     let (id, patch) = user_patches(&effects).remove(0);
     assert_eq!(patch.mention_flags, Some(1));
+    assert_eq!(app.admin.toast, None, "nothing failed yet");
     app.apply(failed(id));
     assert_eq!(selected(&app), MentionPreference::PreferNoMention);
+    let offline = CoreError::Network("offline".to_owned());
+    assert_eq!(app.admin.toast, Some(refusal_text(&offline)));
 
-    // `mention_flags` the original does not know read as no preference.
-    assert_eq!(
-        MentionPreference::from_flags(7),
-        MentionPreference::NoPreference
-    );
     for preference in MentionPreference::ALL {
         assert_eq!(
             MentionPreference::from_flags(preference.flags()),
             preference
         );
+    }
+}
+
+/// The own user with these mention fields, as `USER_UPDATE` carries it.
+fn me_with(mention_flags: Option<u32>, mention_reply_flags: Option<u32>) -> CoreEvent {
+    let mut me: UserPrivate = serde_json::from_str(USER_ME).expect("user_me fixture");
+    me.mention_flags = mention_flags;
+    me.mention_reply_flags = mention_reply_flags;
+    CoreEvent::Gateway(GatewayEvent::UserUpdate(Box::new(me)))
+}
+
+#[test]
+fn mention_preference_reads_both_fields_and_older_values() {
+    use MentionPreference::{
+        NoPreference, PreferMention, PreferMentionNoWarning, PreferNoMention,
+        PreferNoMentionNoWarning,
+    };
+    let mut app = app();
+    for (older, whole, shown) in [
+        (Some(1), Some(5), PreferMentionNoWarning),
+        (Some(2), Some(6), PreferNoMentionNoWarning),
+        (Some(1), Some(1), PreferMention),
+        // An older server: 3 and 4 are its choices without a warning.
+        (Some(3), None, PreferMentionNoWarning),
+        (Some(4), None, PreferNoMentionNoWarning),
+        (Some(2), None, PreferNoMention),
+        // The whole value decides, 0 included, and both are left out at 0.
+        (Some(2), Some(0), NoPreference),
+        (Some(1), Some(1), PreferMention),
+        (None, None, NoPreference),
+        // Bits this client does not know.
+        (Some(2), Some(2 | 8), PreferNoMention),
+        (None, Some(8), NoPreference),
+        (None, Some(4), NoPreference),
+    ] {
+        let effects = app.apply(me_with(older, whole));
+        assert_eq!(selected(&app), shown, "{older:?} {whole:?}");
+        assert!(
+            user_patches(&effects).is_empty(),
+            "reading writes nothing back"
+        );
+    }
+}
+
+#[test]
+fn choices_without_a_warning_are_written_whole_in_mention_flags() {
+    let mut app = app();
+    app.apply(me_with(Some(2), Some(2)));
+    for (preference, flags) in [
+        (MentionPreference::PreferMentionNoWarning, 5),
+        (MentionPreference::PreferNoMentionNoWarning, 6),
+    ] {
+        let effects = prefs_action(
+            &mut app,
+            NotificationPrefsAction::SetMentionPreference(preference),
+        );
+        let (id, patch) = user_patches(&effects).remove(0);
+        assert_eq!(
+            serde_json::to_value(&patch).expect("serialises"),
+            serde_json::json!({ "mention_flags": flags })
+        );
+        assert_eq!(selected(&app), preference);
+        // A server that refuses it puts its own value back: the user is told, once per
+        // refusal, and nothing is sent again.
+        let toasts = app.admin.toasts;
+        let effects = app.apply(CoreEvent::EffectFailed {
+            id,
+            error: CoreError::Http {
+                status: 400,
+                code: Some("INVALID_FORM_BODY".to_owned()),
+                message: "Invalid mention flags".to_owned(),
+            },
+        });
+        assert_eq!(selected(&app), MentionPreference::PreferNoMention);
+        assert_eq!(app.admin.toast.as_deref(), Some("Invalid mention flags"));
+        assert_eq!(app.admin.toasts, toasts + 1);
+        assert!(user_patches(&effects).is_empty(), "{effects:?}");
     }
 }
 
@@ -495,8 +571,16 @@ fn page_model_strings() {
                 "Default replies to @mention you, and warn the sender if they disable it"
             ),
             (
+                "Prefer @mention, no warning",
+                "Default replies to @mention you, with no warning when the sender disables it"
+            ),
+            (
                 "Prefer no @mention",
                 "Default replies to omit the @mention, and warn the sender if they enable it"
+            ),
+            (
+                "Prefer no @mention, no warning",
+                "Default replies to omit the @mention, with no warning when the sender enables it"
             ),
         ]
     );
@@ -751,7 +835,7 @@ fn all_arrays_are_exhaustive() {
         assert_eq!(NotificationSound::of_chime(sound.chime()), sound);
     }
     let preferences: Vec<u32> = MentionPreference::ALL
-        .map(MentionPreference::flags)
+        .map(|preference| preference.flags().bits())
         .to_vec();
-    assert_eq!(preferences, vec![0, 1, 2]);
+    assert_eq!(preferences, vec![0, 1, 5, 2, 6]);
 }

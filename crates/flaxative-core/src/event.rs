@@ -1309,13 +1309,15 @@ pub enum UserAction {
     ComposerEscape(Snowflake),
     /// Reply to a message of `channel_id`, in that channel's composer: the selected
     /// channel's, or the thread's in the side panel (#621). `mention` is the "@ On" toggle's
-    /// start state (Shift-click turns it off).
+    /// start state (Shift-click turns it off, as the toggle does).
     StartReply {
         channel_id: Snowflake,
         message_id: Snowflake,
         mention: bool,
     },
-    /// The reply bar's "@ On" in this channel's composer.
+    /// The reply bar's "@ On" in this channel's composer; asks first
+    /// ([`Confirm::ReplyMention`](crate::chat::Confirm::ReplyMention)) when the author wants
+    /// the sender warned.
     ToggleReplyMention(Snowflake),
     /// The reply bar's "x" in this channel's composer.
     CancelReply(Snowflake),
@@ -1336,6 +1338,9 @@ pub enum UserAction {
     /// "Send anyway" in the token warning: what it holds goes on, once. `CloseConfirm` goes
     /// back to the draft.
     ConfirmAuthToken,
+    /// "Ignore preference" in the reply mention warning: the reply takes the mention the user
+    /// chose; nothing is sent. `CloseConfirm` leaves the reply as it was.
+    ConfirmReplyMention,
     /// Attach files to a channel's composer (after a drop or a paste).
     AddFiles {
         channel_id: Snowflake,

@@ -60,6 +60,13 @@ pub enum Confirm {
     Everyone { channel_id: Snowflake },
     /// What is about to be sent has a Fluxer token ([`auth_tokens`](super::auth_tokens)).
     AuthToken(Box<Held>),
+    /// "Override mention preference?" (`ChannelReplyBar.tsx`): the user chose `mention` for
+    /// their reply to this message, against what its author prefers.
+    ReplyMention {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        mention: bool,
+    },
     /// "Publish this message?" (Text chat 40, [`announcements`](super::announcements)).
     Crosspost {
         channel_id: Snowflake,
@@ -181,6 +188,11 @@ impl Confirm {
                 message_id,
             }
             | Self::DeleteAttachment {
+                channel_id,
+                message_id,
+                ..
+            }
+            | Self::ReplyMention {
                 channel_id,
                 message_id,
                 ..

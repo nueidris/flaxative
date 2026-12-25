@@ -306,6 +306,336 @@ fn reply_mention_default_rules() {
     );
 }
 
+/// Whether a reply to ada's message starts with the mention on.
+fn reply_to_ada(app: &mut App, mention: bool) -> bool {
+    app.apply(user(UserAction::StartReply {
+        channel_id: TEXT,
+        message_id: ADAS,
+        mention,
+    }));
+    app.chat.composer.by_channel[&TEXT]
+        .reply
+        .expect("replying")
+        .mention
+}
+
+/// `GUILD_MEMBER_UPDATE` for ada, with these mention fields on her user and on the member.
+fn ada_updated(user_fields: &serde_json::Value, member_fields: &serde_json::Value) -> CoreEvent {
+    member_updated(ADA, user_fields, member_fields)
+}
+
+fn member_updated(
+    id: Snowflake,
+    user_fields: &serde_json::Value,
+    member_fields: &serde_json::Value,
+) -> CoreEvent {
+    let username = if id == ME { "charlie" } else { "ada" };
+    let mut user = json!({"id": id.to_string(), "username": username, "discriminator": "0000"});
+    user.as_object_mut()
+        .expect("user")
+        .extend(user_fields.as_object().expect("fields").clone());
+    let mut member = json!({
+        "guild_id": GUILD.to_string(),
+        "user": user,
+        "roles": [],
+        "joined_at": "2026-11-11T14:02:07.120Z"
+    });
+    member
+        .as_object_mut()
+        .expect("member")
+        .extend(member_fields.as_object().expect("fields").clone());
+    CoreEvent::Gateway(
+        GatewayEvent::from_dispatch("GUILD_MEMBER_UPDATE", member).expect("member update"),
+    )
+}
+
+#[test]
+fn reply_mention_follows_the_authors_preference() {
+    let none = json!({});
+    let mut app = guild_app();
+    for (account, member, mention) in [
+        (&none, &none, true),
+        (&json!({"mention_flags": 1}), &none, true),
+        (&json!({"mention_flags": 2}), &none, false),
+        // The warning changes nothing here.
+        (
+            &json!({"mention_flags": 2, "mention_reply_flags": 6}),
+            &none,
+            false,
+        ),
+        (
+            &json!({"mention_flags": 1, "mention_reply_flags": 5}),
+            &none,
+            true,
+        ),
+        // An older server's choices.
+        (&json!({"mention_flags": 4}), &none, false),
+        (&json!({"mention_flags": 3}), &none, true),
+        // The community's own preference wins; 0 or nothing means the account's.
+        (
+            &json!({"mention_flags": 2}),
+            &json!({"mention_flags": 1, "mention_reply_flags": 5}),
+            true,
+        ),
+        (&none, &json!({"mention_flags": 2}), false),
+        (
+            &json!({"mention_flags": 2}),
+            &json!({"mention_reply_flags": 0}),
+            false,
+        ),
+        // The next update without the fields clears both.
+        (&none, &none, true),
+    ] {
+        app.apply(ada_updated(account, member));
+        assert_eq!(
+            reply_to_ada(&mut app, true),
+            mention,
+            "account {account}, member {member}"
+        );
+    }
+}
+
+/// The mention of the reply being written in `channel`.
+fn mention_on(app: &App, channel: Snowflake) -> bool {
+    app.chat.composer.by_channel[&channel]
+        .reply
+        .expect("replying")
+        .mention
+}
+
+/// The warning before the reply to ada's message is sent with (or without) the mention.
+fn asks_about(mention: bool) -> Option<Confirm> {
+    Some(Confirm::ReplyMention {
+        channel_id: TEXT,
+        message_id: ADAS,
+        mention,
+    })
+}
+
+#[test]
+fn going_against_a_strict_reply_preference_asks_first() {
+    let none = json!({});
+    let mut app = guild_app();
+    for (account, member, start, asks) in [
+        (&none, &none, true, false),
+        (&json!({"mention_flags": 1}), &none, true, true),
+        (&json!({"mention_flags": 2}), &none, false, true),
+        (
+            &json!({"mention_flags": 1, "mention_reply_flags": 5}),
+            &none,
+            true,
+            false,
+        ),
+        (
+            &json!({"mention_flags": 2, "mention_reply_flags": 6}),
+            &none,
+            false,
+            false,
+        ),
+        // An older server's choices with no warning.
+        (&json!({"mention_flags": 3}), &none, true, false),
+        (&json!({"mention_flags": 4}), &none, false, false),
+        // The community's preference decides about the warning too; 0 means the account's.
+        (
+            &json!({"mention_flags": 2, "mention_reply_flags": 6}),
+            &json!({"mention_flags": 1}),
+            true,
+            true,
+        ),
+        (
+            &json!({"mention_flags": 2}),
+            &json!({"mention_flags": 1, "mention_reply_flags": 5}),
+            true,
+            false,
+        ),
+        (
+            &json!({"mention_flags": 2}),
+            &json!({"mention_reply_flags": 0}),
+            false,
+            true,
+        ),
+    ] {
+        let case = format!("account {account}, member {member}");
+        app.apply(ada_updated(account, member));
+        assert_eq!(reply_to_ada(&mut app, true), start, "{case}");
+        assert_eq!(app.chat.confirm, None, "{case}");
+
+        if asks {
+            app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+            assert_eq!(app.chat.confirm, asks_about(!start), "{case}");
+            assert_eq!(mention_on(&app, TEXT), start, "{case}");
+            app.apply(user(UserAction::CloseConfirm));
+            assert_eq!(app.chat.confirm, None, "{case}");
+            assert_eq!(mention_on(&app, TEXT), start, "{case}");
+
+            app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+            let effects = app.apply(user(UserAction::ConfirmReplyMention));
+            assert!(requests(&effects).is_empty(), "{case}: {effects:?}");
+        } else {
+            app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+        }
+        assert_eq!(app.chat.confirm, None, "{case}");
+        assert_eq!(mention_on(&app, TEXT), !start, "{case}");
+
+        // Back to what the author prefers: never a question.
+        app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+        assert_eq!(app.chat.confirm, None, "{case}");
+        assert_eq!(mention_on(&app, TEXT), start, "{case}");
+    }
+}
+
+/// Shift on Reply is a choice against an author who prefers the mention, as the switch is.
+#[test]
+fn shift_reply_asks_only_against_a_strict_preference() {
+    let none = json!({});
+    let mut app = guild_app();
+    app.apply(ada_updated(&json!({"mention_flags": 1}), &none));
+    for (answer, mention) in [
+        (UserAction::CloseConfirm, true),
+        (UserAction::ConfirmReplyMention, false),
+    ] {
+        assert!(reply_to_ada(&mut app, false), "on until answered");
+        assert_eq!(app.chat.confirm, asks_about(false));
+        app.apply(user(answer));
+        assert_eq!(app.chat.confirm, None);
+        assert_eq!(mention_on(&app, TEXT), mention);
+    }
+
+    for account in [
+        json!({"mention_flags": 1, "mention_reply_flags": 5}),
+        json!({"mention_flags": 2}),
+        none.clone(),
+    ] {
+        app.apply(ada_updated(&account, &none));
+        assert!(!reply_to_ada(&mut app, false), "{account}");
+        assert_eq!(app.chat.confirm, None, "{account}");
+    }
+}
+
+#[test]
+fn own_messages_and_dms_never_ask() {
+    let none = json!({});
+    for flags in [1, 2] {
+        let strict = json!({ "mention_flags": flags });
+        for (channel, message_id) in [(TEXT, OLD_MINE), (DM, ADAS)] {
+            let mut app = app_in(channel, history(channel));
+            app.apply(member_updated(ME, &strict, &strict));
+            app.apply(ada_updated(&strict, &none));
+            app.apply(user(UserAction::StartReply {
+                channel_id: channel,
+                message_id,
+                mention: true,
+            }));
+            assert!(!mention_on(&app, channel));
+            for on in [true, false] {
+                app.apply(user(UserAction::ToggleReplyMention(channel)));
+                assert_eq!(app.chat.confirm, None);
+                assert_eq!(mention_on(&app, channel), on);
+            }
+        }
+    }
+}
+
+/// The question goes with its reply, and an answer that comes after it changes nothing.
+#[test]
+fn a_stale_reply_mention_answer_changes_nothing() {
+    let deleted = GatewayEvent::from_dispatch(
+        "MESSAGE_DELETE",
+        json!({
+            "id": ADAS.to_string(),
+            "channel_id": TEXT.to_string(),
+            "guild_id": GUILD.to_string()
+        }),
+    )
+    .expect("message delete");
+    for gone in [
+        user(UserAction::CancelReply(TEXT)),
+        user(UserAction::ComposerEscape(TEXT)),
+        user(UserAction::StartReply {
+            channel_id: TEXT,
+            message_id: OLD_MINE,
+            mention: true,
+        }),
+        user(UserAction::SelectChannel(DM)),
+        user(UserAction::SelectGuild(None)),
+        CoreEvent::Gateway(deleted),
+    ] {
+        let case = format!("{gone:?}");
+        let mut app = guild_app();
+        app.apply(ada_updated(&json!({"mention_flags": 2}), &json!({})));
+        edit(&mut app, TEXT, "hello");
+        reply_to_ada(&mut app, true);
+        app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+        assert_eq!(app.chat.confirm, asks_about(true), "{case}");
+
+        app.apply(gone);
+        assert_eq!(app.chat.confirm, None, "{case}");
+        let before = app.chat.composer.by_channel[&TEXT].clone();
+        assert_eq!(before.text, "hello", "{case}");
+        let effects = app.apply(user(UserAction::ConfirmReplyMention));
+        assert!(requests(&effects).is_empty(), "{case}: {effects:?}");
+        assert_eq!(app.chat.composer.by_channel[&TEXT], before, "{case}");
+    }
+
+    // The author's preference changing under the question is not an answer to it.
+    let mut app = guild_app();
+    app.apply(ada_updated(&json!({"mention_flags": 2}), &json!({})));
+    reply_to_ada(&mut app, true);
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    app.apply(ada_updated(&json!({"mention_flags": 1}), &json!({})));
+    assert_eq!(app.chat.confirm, asks_about(true));
+    assert!(!mention_on(&app, TEXT));
+}
+
+/// The warning is about the switch, the token and `@everyone` ones about the send: one at a
+/// time, and the send does not ask about the mention again.
+#[test]
+fn reply_mention_warning_does_not_stack_with_the_send_confirms() {
+    let mut app = guild_app();
+    app.guilds
+        .by_id
+        .get_mut(&GUILD)
+        .expect("guild")
+        .member_count = 120;
+    app.apply(ada_updated(&json!({"mention_flags": 2}), &json!({})));
+    let token = format!("flx_{}", "A1b2".repeat(9));
+    edit(&mut app, TEXT, &format!("@everyone {token}"));
+    reply_to_ada(&mut app, true);
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    assert_eq!(app.chat.confirm, asks_about(true));
+    let effects = app.apply(user(UserAction::ConfirmReplyMention));
+    assert!(sent(&effects).is_none(), "{effects:?}");
+    assert_eq!(app.chat.confirm, None);
+
+    assert!(sent(&send(&mut app, TEXT)).is_none());
+    assert!(matches!(app.chat.confirm, Some(Confirm::AuthToken(_))));
+    assert!(sent(&app.apply(user(UserAction::ConfirmAuthToken))).is_none());
+    let everyone = Some(Confirm::Everyone { channel_id: TEXT });
+    assert_eq!(app.chat.confirm, everyone);
+
+    // The switch turned under the `@everyone` question: that question was about another draft.
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    assert_eq!(app.chat.confirm, asks_about(true));
+    app.apply(user(UserAction::ConfirmReplyMention));
+    let effects = app.apply(user(UserAction::ConfirmEveryone(true)));
+    assert!(sent(&effects).is_none(), "{effects:?}");
+
+    send(&mut app, TEXT);
+    app.apply(user(UserAction::ConfirmAuthToken));
+    assert_eq!(app.chat.confirm, everyone);
+    let effects = app.apply(user(UserAction::ConfirmEveryone(true)));
+    let (_, request) = sent(&effects).expect("sent");
+    assert_eq!(
+        request.allowed_mentions,
+        Some(AllowedMentions {
+            replied_user: true,
+            ..AllowedMentions::default()
+        })
+    );
+    assert_eq!(app.chat.confirm, None);
+}
+
 /// #621: the reply actions and an emoji picked into a composer name their channel, which
 /// need not be the selected one (the thread side panel's composer): they act on that
 /// channel's draft and leave the selected channel's alone.

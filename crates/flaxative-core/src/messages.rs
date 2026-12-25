@@ -29,7 +29,7 @@ use fluxer_proto::gateway::events::MessageUpdate;
 use fluxer_proto::models::{MessageReference, SendMessageRequest, StickerItem};
 use fluxer_proto::{
     Attachment, GatewayEvent, Message, MessageType, Reaction, ReactionEmoji, Snowflake, Timestamp,
-    UserPartial, UserPrivate,
+    UserPrivate,
 };
 
 use crate::channels::Channels;
@@ -992,7 +992,7 @@ impl Messages {
                 message: Message {
                     id: provisional,
                     channel_id,
-                    author: partial_from_private(me),
+                    author: me.partial(),
                     r#type: if reference.is_some() {
                         MessageType::Reply
                     } else {
@@ -1181,21 +1181,5 @@ fn send_request_for(
             content: content.to_owned(),
             nonce: nonce.to_owned(),
         },
-    }
-}
-
-/// The author of a message being sent: the public part of the logged-in user.
-fn partial_from_private(user: &UserPrivate) -> UserPartial {
-    UserPartial {
-        id: user.id,
-        username: user.username.clone(),
-        discriminator: user.discriminator.clone(),
-        global_name: user.global_name.clone(),
-        avatar: user.avatar.clone(),
-        avatar_color: user.avatar_color,
-        bot: user.bot,
-        system: user.system,
-        flags: user.flags,
-        tag: user.tag.clone(),
     }
 }

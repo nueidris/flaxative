@@ -106,7 +106,7 @@ copy in `docs/screenshots/`.
 | Notification settings (55) | "Enable desktop notifications" (`notifications_tab/Notifications.tsx`) | done | Foundation; Settings → Notifications (39); screenshot `settings_notifications` |
 | Notification settings (56) | "Enable unread message badge" (default on) | done | Settings → Notifications (14, 39) |
 | Notification settings (57) | "Push notification inactive timeout" (1–10 min, synced `afkTimeout`) (`PushSettings.tsx`) | done | `core/shell/notif_prefs.rs` (14), Settings → Notifications (39) |
-| Notification settings (58) | Mention preference (synced `mention_flags`) (`MentionPreferenceTab.tsx`) | done | `core/shell/notif_prefs.rs` (14), Settings → Notifications (39) |
+| Notification settings (58) | Mention preference (synced `mention_flags`, read from `mention_reply_flags` first; fluxerapp/fluxer PR 4643) (`MentionPreferenceTab.tsx`) | done | `core/shell/notif_prefs.rs` (14), Settings → Notifications (39); the no-warning choices are two radios of their own, worded by this client |
 | Notification settings (59) | Sounds: "Master volume" 0–200, "Disable all notification sounds" (`NotificationsTabSounds.tsx`, `feat/ui/state/Sound.ts`) | done | `core/shell/notif_prefs.rs` (14), Settings → Notifications (39); screenshot `settings_notifications_sounds_disabled` |
 | Notification settings (60) | Sounds: per-sound switches | done | for the sounds the client plays (`NotificationSound::ALL`, 14, 39) |
 | Notification settings (61) | Sounds: custom uploads, per-sound volume | later (20) | needs the sound upload and trim pipeline of sub-project 10 (Settings spec D15); the parity remainder (Settings spec §4.2, #1243) |

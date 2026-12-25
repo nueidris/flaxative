@@ -3,8 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Channel, GuildEmoji, GuildSticker, MemberCosmetics, MessageNotifications, NameplateFlags,
-    UserRef, is_false, null_to_default, present,
+    Channel, GuildEmoji, GuildSticker, MemberCosmetics, MentionReplyFlags, MessageNotifications,
+    NameplateFlags, UserRef, is_false, null_to_default, present,
 };
 use crate::lenient::{lenient_default, lenient_option, lenient_vec};
 use crate::{
@@ -236,9 +236,22 @@ pub struct GuildMember {
     pub communication_disabled_until: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_flags: Option<u32>,
-    /// Per-guild reply mention preference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The member's own reply mention preference in this guild, as
+    /// [`UserPrivate::mention_flags`](super::UserPrivate::mention_flags); 0 or omitted means
+    /// the account's. Read both with [`GuildMember::mention_reply`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mention_flags: Option<u32>,
+    /// The whole preference ([`MentionReplyFlags`]), omitted at 0 and by older servers.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_reply_flags: Option<u32>,
     /// The banner and name font the member wears in this guild (member cosmetics, the fork's
     /// `feature/member-cosmetics`). The server leaves the key out when neither is set; a value
     /// that does not parse reads as `None` and never costs the member.
@@ -248,6 +261,14 @@ pub struct GuildMember {
         skip_serializing_if = "Option::is_none"
     )]
     pub cosmetics: Option<MemberCosmetics>,
+}
+
+impl GuildMember {
+    /// The member's own reply mention preference in this guild, without the account's.
+    #[must_use]
+    pub const fn mention_reply(&self) -> MentionReplyFlags {
+        MentionReplyFlags::read(self.mention_reply_flags, self.mention_flags)
+    }
 }
 
 /// Body of `POST /guilds` (`GuildCreateRequest`,
