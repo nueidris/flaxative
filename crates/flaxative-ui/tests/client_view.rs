@@ -308,7 +308,7 @@ fn parked_scroll_is_per_account_with_colliding_channel_ids() {
             &mut frame,
             IN_THE_LIST,
             &Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 180.0 },
             }),
         );
         frame = harness.frame_after(booted.daemon.view(), frame.into_tree());

@@ -1408,6 +1408,7 @@ pub fn view_channel<'a>(
     .metrics(message_row::layout_metrics(app))
     .reveal(navigation::reveal(app, channel))
     .to_end(state.to_end)
+    .smooth_wheel(!super::media::reduced_motion(app))
     .on_reach_top(Message::ReachedTop)
     .on_at_bottom(Message::AtBottom)
     .on_visible(Message::VisibleRows);

@@ -38,7 +38,10 @@ mod headless {
     }
 
     impl Harness {
+        /// With motion reduced: a wheel notch moves the list at once (`message_list_glide.rs`
+        /// has the tests of its glide).
         pub fn new() -> Self {
+            flaxative_ui::screens::main::media::set_system_reduced_motion(Some(true));
             {
                 let mut font_system = iced::advanced::graphics::text::font_system()
                     .write()

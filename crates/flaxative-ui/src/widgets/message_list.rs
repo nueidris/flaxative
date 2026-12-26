@@ -35,6 +35,8 @@
 //!   of the list once, when its row is in the list, as the original's `jumpFixTarget`
 //!   (#848); the list then stays there until the user scrolls.
 //! - [`MessageList::to_end`]: a request from the view to go to the end, by ticket (#418).
+//! - [`Glide`]: with [`MessageList::smooth_wheel`], the notches of a mouse wheel move the list
+//!   over the next frames, as Chromium's smooth scrolling does for the original.
 //!
 //! The rows besides messages and day separators, and the bars over the list, are
 //! [`dividers`]; the row of a group of messages from blocked users is [`blocked_group`].
@@ -45,6 +47,7 @@ pub mod dividers;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use flaxative_core::MessageState;
 use flaxative_core::selectors::MessageListItem;
@@ -52,6 +55,7 @@ use fluxer_proto::Snowflake;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
+use iced::time::Instant;
 use iced::widget::{container, text};
 use iced::{Event, Length, Pixels, Point, Rectangle, Size, Vector, border, mouse};
 use time::Date;
@@ -78,6 +82,13 @@ const THUMB_MIN_HEIGHT: f32 = 32.0;
 const OVERSCAN_ROWS: usize = 2;
 /// One notch of a mouse wheel.
 const WHEEL_LINE: f32 = 60.0;
+/// A glide has this many seconds to go to 1/e of what is left of it: a notch takes about
+/// 0.2 s, most of it in the first 0.1 s.
+const GLIDE_TIME: f32 = 0.04;
+/// How long the first frame of a glide counts for, as no frame of it was drawn before.
+const GLIDE_FIRST_FRAME: Duration = Duration::from_micros(16_667);
+/// A glide with less than this left goes there at once.
+const GLIDE_END: f32 = 0.5;
 /// A list this close to its end counts as being at the end.
 const BOTTOM_EPSILON: f32 = 1.0;
 /// Distance between the pill and the bottom of the list.
@@ -377,6 +388,49 @@ impl VisibleRows {
     }
 }
 
+/// What wheel notches still have to move the list, spread over the frames after them.
+///
+/// It is a distance, not a target offset: rows added above or measured meanwhile move the
+/// offset, and the glide goes on from there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glide {
+    /// Pixels left to go, down when positive.
+    left: f32,
+    /// The last frame it moved in; `None` before its first.
+    frame: Option<Instant>,
+}
+
+impl Glide {
+    /// Adds `down` pixels to go; a notch the other way takes from what is left.
+    pub fn push(&mut self, down: f32) {
+        self.left += down;
+    }
+
+    /// Whether it has something left to go.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.left != 0.0
+    }
+
+    /// How far to move for the frame at `now`: the same distance over the same time at any
+    /// frame rate, and nothing when asked again for the same frame.
+    pub fn step(&mut self, now: Instant) -> f32 {
+        let elapsed = self.frame.map_or(GLIDE_FIRST_FRAME, |frame| {
+            now.saturating_duration_since(frame)
+        });
+        let left = self.left * (-elapsed.as_secs_f32() / GLIDE_TIME).exp();
+        if left.abs() < GLIDE_END {
+            return std::mem::take(self).left;
+        }
+        let step = self.left - left;
+        *self = Self {
+            left,
+            frame: Some(now),
+        };
+        step
+    }
+}
+
 /// The messages of `rows` that show in a viewport `viewport` high, `scroll` pixels down.
 #[must_use]
 pub fn visible_ids(rows: &[Row], viewport: f32, scroll: f32) -> Vec<Snowflake> {
@@ -450,6 +504,8 @@ struct State {
     unseen: bool,
     /// The scrollbar's thumb is being dragged: how far below its top it was grabbed.
     thumb_grab: Option<f32>,
+    /// What the wheel still has to move the list ([`MessageList::smooth_wheel`]).
+    glide: Glide,
     /// The last [`MessageList::reveal`] brought into view: it is not brought there again.
     revealed: Option<(Snowflake, u64)>,
     /// The last [`MessageList::to_end`] acted on: it is not acted on again.
@@ -478,6 +534,7 @@ impl State {
             newest: None,
             unseen: false,
             thumb_grab: None,
+            glide: Glide::default(),
             revealed: None,
             to_end: 0,
         }
@@ -500,8 +557,34 @@ impl State {
         clamp_scroll(wanted, &heights, self.viewport)
     }
 
-    /// Moves the list to `scroll` because the user asked for it.
+    /// Moves the list to `scroll` because the user asked for it; a glide stops there.
     fn scroll_to(&mut self, scroll: f32) {
+        self.glide = Glide::default();
+        self.move_to(scroll);
+    }
+
+    /// Moves the list as far as its glide goes in the frame at `now`.
+    fn glide_on(&mut self, now: Instant) {
+        let step = self.glide.step(now);
+        if step == 0.0 {
+            return;
+        }
+        self.move_to(self.scroll + step);
+        let arrived = if step < 0.0 {
+            self.scroll <= 0.0
+        } else {
+            self.stick_bottom
+        };
+        if arrived {
+            self.glide = Glide::default();
+        } else if self.stick_bottom && self.glide.is_active() {
+            // A first step shorter than `BOTTOM_EPSILON` must not leave the list stuck.
+            self.stick_bottom = false;
+            self.anchor = anchor_at(&self.rows, self.scroll);
+        }
+    }
+
+    fn move_to(&mut self, scroll: f32) {
         let heights = self.heights();
         let max = max_scroll(&heights, self.viewport);
         let scroll = clamp_scroll(scroll, &heights, self.viewport);
@@ -604,6 +687,8 @@ pub struct MessageList<'a, Message> {
     metrics: u64,
     /// Where the list's position is kept outside the widget tree ([`MessageList::memory`]).
     memory: Option<ScrollMemory>,
+    /// Wheel notches glide ([`MessageList::smooth_wheel`]).
+    smooth_wheel: bool,
     /// The pill, then the rows built by the last layout. `Tree::children` and the layout's
     /// children are in the same order.
     children: Vec<Element<'a, Message>>,
@@ -630,6 +715,7 @@ impl<'a, Message: Clone + 'a> MessageList<'a, Message> {
             to_end: 0,
             metrics: 0,
             memory: None,
+            smooth_wheel: false,
             children: vec![jump_pill()],
         }
     }
@@ -682,6 +768,15 @@ impl<'a, Message: Clone + 'a> MessageList<'a, Message> {
     #[must_use]
     pub fn to_end(mut self, ticket: u64) -> Self {
         self.to_end = ticket;
+        self
+    }
+
+    /// Whether the notches of a mouse wheel move the list over the next frames ([`Glide`])
+    /// instead of at once: off for reduced motion. A wheel or touchpad that reports pixels
+    /// moves it at once either way (on Windows none does: touchpads report parts of a notch).
+    #[must_use]
+    pub fn smooth_wheel(mut self, smooth: bool) -> Self {
+        self.smooth_wheel = smooth;
         self
     }
 
@@ -771,6 +866,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
             state.stick_bottom = position.stick_bottom;
             state.anchor = position.anchor;
             state.scroll = position.scroll;
+            state.glide = Glide::default();
         }
         if (state.width - row_width).abs() > f32::EPSILON || state.metrics != self.metrics {
             state.width = row_width;
@@ -817,6 +913,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         {
             state.stick_bottom = true;
             state.anchor = None;
+            state.glide = Glide::default();
         }
         // A message jumped to: the list leaves its end for it, when its row is here.
         let revealing = self
@@ -826,12 +923,14 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         if let Some(target) = revealing {
             state.revealed = Some(target);
             state.stick_bottom = false;
+            state.glide = Glide::default();
         }
         // Asked to go to the end: there, and it stays there.
         if state.to_end != self.to_end {
             state.to_end = self.to_end;
             state.stick_bottom = true;
             state.anchor = None;
+            state.glide = Glide::default();
         }
         if state.stick_bottom {
             state.unseen = false;
@@ -1074,14 +1173,22 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
             && let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && cursor.is_over(bounds)
         {
-            let down = match *delta {
-                mouse::ScrollDelta::Lines { y, .. } => -y * WHEEL_LINE,
-                mouse::ScrollDelta::Pixels { y, .. } => -y,
-            };
             let before = state.scroll;
-            state.scroll_to(before + down);
+            match *delta {
+                mouse::ScrollDelta::Lines { y, .. } if self.smooth_wheel => {
+                    state.glide.push(-y * WHEEL_LINE);
+                }
+                mouse::ScrollDelta::Lines { y, .. } => state.scroll_to(before - y * WHEEL_LINE),
+                mouse::ScrollDelta::Pixels { y, .. } => state.scroll_to(before - y),
+            }
             moved = (state.scroll - before).abs() > f32::EPSILON;
             handled = true;
+        }
+        // Before the reports below, so that they are about where this frame shows the list.
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let before = state.scroll;
+            state.glide_on(*now);
+            moved = (state.scroll - before).abs() > f32::EPSILON;
         }
 
         if handled {
@@ -1092,6 +1199,10 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         }
         if moved {
             shell.invalidate_layout();
+        }
+        // Also when a glide did not move: iced sends a frame's `RedrawRequested` again after a
+        // layout change, and only what the last one asked for counts.
+        if moved || state.glide.is_active() {
             shell.request_redraw();
         }
         if let Some(message) = &self.on_reach_top {

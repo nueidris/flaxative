@@ -231,6 +231,7 @@ How lines get their version (nothing to do per release):
 - Settings written by a newer version of Flaxative are no longer lost when an older version saves the settings file (#882)
 - On Windows, opening Flaxative again or opening a fluxer:// link hands it only to your own running Flaxative, never to a program another user of the computer started (#896)
 - Started where there is no display, Flaxative now says so and exits instead of crashing (#98)
+- Turning the mouse wheel over the messages of a channel now scrolls them smoothly, as in the original app, instead of in jumps; with reduced motion on they still move at once
 - A video whose sound ends before its pictures no longer freezes when the sound ends, and no longer loads the rest of the video into memory while it plays (#469)
 - Muting or changing the notifications of a community or channel twice in quick succession no longer briefly undoes the second change when the server confirms the first (#559)
 - Stopped with SIGTERM (kill, systemctl --user stop) while it is shutting down, Flaxative now exits with code 143 as other programs do, not 130, which means Ctrl-C (#754)

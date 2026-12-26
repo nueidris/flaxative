@@ -160,7 +160,7 @@ fn scrolled_up(screen: &mut Screen, app: &App, local: &Local) -> Place {
     );
     for _ in 0..3 {
         let wheel = Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 4.0 },
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 240.0 },
         });
         let _ = screen.frame(app, local, Some(wheel));
     }
