@@ -10,17 +10,24 @@
 //! heading, or none, over its rows), [`row`] (one row: an optional icon, the label, an
 //! optional trailing icon; selected, or a danger row).
 
-use flaxative_core::SettingsTab;
 use flaxative_core::settings_tabs::{GROUPS, TABS};
+use flaxative_core::theme_css::Part;
+use flaxative_core::{App, SettingsTab};
+use iced::advanced::widget::operation::{
+    Operation, Outcome as OperationOutcome, Scrollable, scrollable::AbsoluteOffset,
+};
 use iced::widget::text::Wrapping;
-use iced::widget::{Column, button, container, row as row_of, scrollable, svg, text};
-use iced::{Center, Color, Fill, Padding, Pixels, border};
+use iced::widget::{Column, Id, button, container, row as row_of, scrollable, space, svg, text};
+use iced::{Center, Color, Fill, Padding, Pixels, Rectangle, Task, Vector, border};
 
-use super::Message;
+use super::{Message, SettingsModel, State};
 use crate::Element;
+use crate::images::Images;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
+use crate::widgets::{avatar, key_press};
 
 /// `.desktopSidebar { flex: 0 0 clamp(15.75rem, 24svw, 20rem) }`: the lower bound.
 pub const WIDTH: f32 = 252.0;
@@ -195,6 +202,445 @@ pub fn view_with_account<'a>(
     panel(Some(header), list.into(), footer)
 }
 
+/// The link and anchor for one rendered settings section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SectionLink {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+// The native Themes page has a CSS editor/import section and the same base-theme controls.
+pub(super) const CUSTOM_CSS: SectionLink = SectionLink {
+    id: "custom-css",
+    label: "Custom CSS theme",
+};
+pub(super) const BASE_THEME: SectionLink = SectionLink {
+    id: "base-theme",
+    label: "Base theme",
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectionTree {
+    collapsed: Option<SettingsTab>,
+    selected: Option<(SettingsTab, &'static str)>,
+}
+
+impl SectionTree {
+    pub(super) fn sync(&mut self, active: Option<SettingsTab>) {
+        if self.collapsed != active {
+            self.collapsed = None;
+        }
+        if self.selected.map(|(tab, _)| tab) != active {
+            self.selected = None;
+        }
+    }
+
+    pub(super) fn toggle(&mut self, tab: SettingsTab) {
+        self.collapsed = (self.collapsed != Some(tab)).then_some(tab);
+    }
+
+    pub(super) fn select(&mut self, tab: SettingsTab, id: &'static str) {
+        self.selected = Some((tab, id));
+    }
+
+    fn expanded(&self, tab: SettingsTab) -> bool {
+        self.collapsed != Some(tab)
+    }
+}
+
+/// The account management pages reached through the Account tree. The core tab and search
+/// registries stay unchanged: search/deep links can still open these pages directly.
+const NESTED_ACCOUNT_TABS: [SettingsTab; 3] = [
+    SettingsTab::AuthorizedApps,
+    SettingsTab::BlockedUsers,
+    SettingsTab::Devices,
+];
+
+pub(super) fn account_parent(tab: SettingsTab) -> Option<SettingsTab> {
+    NESTED_ACCOUNT_TABS
+        .contains(&tab)
+        .then_some(SettingsTab::AccountSecurity)
+}
+
+/// The desktop dialog's nav, using the same search, metadata, page messages, and shared rows.
+pub(super) fn settings_view<'a>(
+    groups: &[NavGroup],
+    model: &SettingsModel,
+    state: &State,
+    app: &App,
+    images: Option<&Images>,
+    footer: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let query = state.search.active();
+    let private = flaxative_core::settings::streamer::masks(app).personal_information;
+    let profile = app.session.user().map(|user| {
+        let (name, face, status) = if private {
+            ("Profile", avatar::Source::Placeholder, None)
+        } else {
+            let face = crate::screens::main::media::user_avatar(app, user.id, None);
+            let source = match (&face, images) {
+                (flaxative_core::Avatar::Default(index), _) => avatar::Source::Default(*index),
+                (_, Some(images)) => {
+                    avatar::source(images, &face, false, std::time::Duration::ZERO)
+                }
+                _ => avatar::Source::Placeholder,
+            };
+            let name = user
+                .global_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&user.username);
+            let status = flaxative_core::selectors::members::status_of(app, user.id);
+            (name, source, Some(status))
+        };
+        profile_tile(name, face, status, model.tab == SettingsTab::MyProfile)
+    });
+    let has_profile_tile = profile.is_some();
+    let header: Element<'_, Message> = Column::new()
+        .push(
+            model
+                .header
+                .as_deref()
+                .filter(|_| !private)
+                .map(account_title),
+        )
+        .push(super::search::field(&state.search))
+        .push(profile)
+        .spacing(ITEM_GAP)
+        .into();
+
+    let active = account_parent(model.tab).unwrap_or(model.tab);
+    let links: Vec<_> = if model.tab == SettingsTab::Themes && state.custom_theme.is_some() {
+        vec![CUSTOM_CSS, BASE_THEME]
+    } else {
+        model.section_links.iter().flatten().copied().collect()
+    };
+    let mut list = Column::new();
+    for nav_group in groups {
+        let mut children = Vec::new();
+        for &item in &nav_group.items {
+            if !query
+                && (account_parent(item.tab).is_some()
+                    || (has_profile_tile && item.tab == SettingsTab::MyProfile))
+            {
+                continue;
+            }
+            if query {
+                children.push(primary_item(item, false, false, false));
+                continue;
+            }
+            let selected = item.tab == active;
+            // Inactive tabs can lack a section until the server's data is available.
+            let account_group = item.tab == SettingsTab::AccountSecurity && !private;
+            let expandable = account_group
+                || if selected {
+                    item.tab == model.tab && links.len() > 1
+                } else {
+                    item.tab.sections().len() > 1
+                        || matches!(
+                            item.tab,
+                            SettingsTab::AdvancedSettings | SettingsTab::DesktopSettings
+                        )
+                };
+            let expanded = selected && expandable && state.tree.expanded(model.tab);
+            children.push(primary_item(
+                NavItem { selected, ..item },
+                expandable,
+                expanded,
+                expandable && item.tab == model.tab,
+            ));
+            if expanded {
+                let mut subitems = Vec::new();
+                if item.tab == model.tab {
+                    subitems.extend(links.iter().enumerate().map(|(index, link)| {
+                        let selected = state
+                            .tree
+                            .selected
+                            .filter(|(tab, _)| *tab == model.tab)
+                            .map_or(index == 0, |(_, id)| id == link.id);
+                        subitem(
+                            link.label,
+                            selected,
+                            Message::JumpToSection(model.tab, link.id),
+                            key_press::id(&format!("settings-section-{}", link.id)),
+                        )
+                    }));
+                }
+                if account_group {
+                    for tab in NESTED_ACCOUNT_TABS {
+                        // Account already shows the same Blocked users controls as its own
+                        // section. Don't duplicate the label unless the nested page is active.
+                        if tab == SettingsTab::BlockedUsers && model.tab != tab {
+                            continue;
+                        }
+                        subitems.push(subitem(
+                            tab.label(),
+                            tab == model.tab,
+                            Message::SelectTab(tab),
+                            key_press::id(&format!("settings-tab-{}", tab.id())),
+                        ));
+                    }
+                }
+                children.push(subtree(subitems));
+            }
+        }
+        if !children.is_empty() {
+            list = list.push(group(Some(nav_group.label), children));
+        }
+    }
+    if groups.is_empty() && query {
+        list = list.push(super::search::nav_no_results());
+    }
+    panel_contents(Some(header), list.into(), footer).into()
+}
+
+fn profile_tile<'a>(
+    name: &str,
+    face: avatar::Source,
+    status: Option<fluxer_proto::UserStatus>,
+    selected: bool,
+) -> Element<'a, Message> {
+    let hint = row_of![
+        svg(icons::svg(IconName::PencilSimple))
+            .width(12)
+            .height(12)
+            .style(palette::svg::icon_muted),
+        text("Edit your profile")
+            .size(12)
+            .wrapping(Wrapping::None)
+            .style(palette::text::muted),
+    ]
+    .spacing(4)
+    .align_y(Center);
+    let words = Column::new()
+        .push(
+            text(name.to_owned())
+                .size(15)
+                .font(FONT_SANS_SEMIBOLD)
+                .wrapping(Wrapping::None),
+        )
+        .push(hint)
+        .spacing(2)
+        .width(Fill);
+    let content = row_of![avatar::view(face, 40.0, status), words]
+        .width(Fill)
+        .spacing(10)
+        .align_y(Center);
+    let edit = Message::SelectTab(SettingsTab::MyProfile);
+    let tile = button(content)
+        .width(Fill)
+        .padding([6, 8])
+        .clip(true)
+        .on_press(edit.clone())
+        .style(move |theme, status| item_style(theme, status, selected));
+    container(key_press::key_press(
+        tile,
+        edit,
+        key_press::id("settings-profile"),
+        ITEM_RADIUS,
+        true,
+    ))
+    .padding(Padding {
+        bottom: 8.0,
+        ..Padding::ZERO
+    })
+    .into()
+}
+
+/// Icons from the bundled set; the original uses Phosphor settings tab icons too.
+fn tab_icon(tab: SettingsTab) -> IconName {
+    match tab {
+        SettingsTab::MyProfile => IconName::User,
+        SettingsTab::AccountSecurity => IconName::Shield,
+        SettingsTab::Accounts => IconName::Users,
+        SettingsTab::PrivacySafety => IconName::EyeSlash,
+        SettingsTab::LinkedAccounts => IconName::Link,
+        SettingsTab::AuthorizedApps | SettingsTab::Applications => IconName::AppWindow,
+        SettingsTab::BlockedUsers => IconName::Prohibit,
+        SettingsTab::Devices | SettingsTab::DesktopSettings => IconName::Desktop,
+        SettingsTab::Plutonium => IconName::Atom,
+        SettingsTab::GiftInventory => IconName::StarFill,
+        SettingsTab::Appearance => IconName::ImageSquare,
+        SettingsTab::Themes => IconName::ImagesSquare,
+        SettingsTab::Notifications => IconName::Bell,
+        SettingsTab::ChatSettings => IconName::ChatCircle,
+        SettingsTab::VoiceVideo => IconName::Microphone,
+        SettingsTab::Accessibility => IconName::UserCircle,
+        SettingsTab::Language => IconName::Globe,
+        SettingsTab::Keybinds => IconName::ArrowBendUpLeftBold,
+        SettingsTab::AdvancedSettings => IconName::Gear,
+        SettingsTab::EmbedDebugger => IconName::FileCode,
+        SettingsTab::ComponentGallery => IconName::ImageFill,
+    }
+}
+
+fn primary_item<'a>(
+    item: NavItem,
+    expandable: bool,
+    expanded: bool,
+    toggle_on_click: bool,
+) -> Element<'a, Message> {
+    let action = if toggle_on_click {
+        Message::ToggleSections(item.tab)
+    } else {
+        Message::SelectTab(item.tab)
+    };
+    // An Account ancestor can be highlighted with a nested page selected. Its title opens
+    // Account, rather than sending a collapse action meant for the child.
+    let look = RowLook {
+        selected: item.selected,
+        ..RowLook::default()
+    };
+    let caret = expandable.then_some(if expanded {
+        IconName::CaretDown
+    } else {
+        IconName::CaretRight
+    });
+    let body = item_row(
+        item.label,
+        Some(tab_icon(item.tab)),
+        look,
+        caret,
+        action.clone(),
+    );
+    key_press::key_press(
+        body,
+        action,
+        key_press::id(&format!("settings-tab-{}", item.tab.id())),
+        ITEM_RADIUS,
+        true,
+    )
+}
+
+const SUBITEM_HEIGHT: f32 = 30.0;
+const SUBITEM_GAP: f32 = 2.0;
+const SUBITEM_RADIUS: f32 = 6.0;
+
+fn subitem<'a>(label: &str, selected: bool, action: Message, key: Id) -> Element<'a, Message> {
+    let button = button(
+        text(label.to_owned())
+            .width(Fill)
+            .size(ITEM_SIZE)
+            .line_height(Pixels(ITEM_LINE_HEIGHT))
+            .wrapping(Wrapping::None)
+            .font(if selected {
+                FONT_SANS_SEMIBOLD
+            } else {
+                FONT_SANS_MEDIUM
+            }),
+    )
+    .width(Fill)
+    .height(SUBITEM_HEIGHT)
+    .padding([4, 8])
+    .clip(true)
+    .on_press(action.clone())
+    .style(move |theme: &Theme, status| {
+        let mut style = item_style(theme, status, selected);
+        style.border.radius = SUBITEM_RADIUS.into();
+        if !selected && status == button::Status::Active {
+            style.text_color = theme.colors().text_tertiary;
+        }
+        style
+    });
+    key_press::key_press(button, action, key, SUBITEM_RADIUS, true)
+}
+
+fn subtree<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let height = rows.iter().fold(-SUBITEM_GAP, |height, _| {
+        height + SUBITEM_HEIGHT + SUBITEM_GAP
+    });
+    let line = container(space().width(2).height(height.max(0.0))).style(|theme: &Theme| {
+        container::Style {
+            background: Some(theme.colors().background_modifier_accent.into()),
+            border: border::rounded(1.0),
+            ..container::Style::default()
+        }
+    });
+    container(
+        row_of![
+            line,
+            Column::with_children(rows).spacing(SUBITEM_GAP).width(Fill)
+        ]
+        .spacing(8),
+    )
+    .padding(Padding {
+        left: 19.0,
+        bottom: 4.0,
+        ..Padding::ZERO
+    })
+    .width(Fill)
+    .into()
+}
+
+pub(super) fn section_id(id: &str) -> Id {
+    Id::from(format!("settings-section:{id}"))
+}
+
+/// Scroll the existing page scroller to an anchor. The operation reads content rather than
+/// viewport coordinates, so it works even after scrolling or changing the zoom.
+pub(crate) fn scroll_to_section<M: Send + 'static>(id: &'static str) -> Task<M> {
+    let locate = LocateSection {
+        anchor: section_id(id),
+        page: Id::new(super::search::PAGE_ID),
+        content: None,
+        section: None,
+    };
+    iced::advanced::widget::operate(locate).then(|y| {
+        iced::widget::operation::scroll_to(
+            super::search::PAGE_ID,
+            AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            },
+        )
+    })
+}
+
+struct LocateSection {
+    anchor: Id,
+    page: Id,
+    content: Option<Rectangle>,
+    section: Option<Rectangle>,
+}
+
+impl Operation<f32> for LocateSection {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<f32>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        content: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn Scrollable,
+    ) {
+        if id == Some(&self.page) {
+            self.content = Some(content);
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.anchor)
+            && self
+                .content
+                .is_some_and(|content| content.contains(bounds.center()))
+        {
+            self.section = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> OperationOutcome<f32> {
+        match (self.content, self.section) {
+            (Some(content), Some(section)) => {
+                OperationOutcome::Some((section.y - content.y).max(0.0))
+            }
+            _ => OperationOutcome::None,
+        }
+    }
+}
+
 /// The space around a [`panel`]'s list under its header (`.desktopSidebarInner` without its
 /// top, which is the header's): a list that scrolls itself ([`panel_self_scrolled`]) puts
 /// it inside its scrollable.
@@ -217,7 +663,7 @@ pub fn panel_self_scrolled<'a, M: 'a>(
     )
     .width(WIDTH)
     .height(Fill)
-    .style(palette::container::tertiary)
+    .style(surface(Part::SettingsSidebar, palette::container::tertiary))
     .into()
 }
 
@@ -228,6 +674,22 @@ pub fn panel<'a, M: 'a>(
     list: Element<'a, M>,
     footer: Option<Element<'a, M>>,
 ) -> Element<'a, M> {
+    container(panel_contents(header, list, footer))
+        .width(WIDTH)
+        .height(Fill)
+        .style(surface(
+            Part::SettingsSidebar,
+            palette::container::form_surface,
+        ))
+        .into()
+}
+
+/// Nav contents, without the surface and fixed width of the legacy entity panels.
+fn panel_contents<'a, M: 'a>(
+    header: Option<Element<'a, M>>,
+    list: Element<'a, M>,
+    footer: Option<Element<'a, M>>,
+) -> Column<'a, M, Theme> {
     // `.desktopSidebarInner { padding: 1rem 0.75rem 0 }`: around the header when there is
     // one, else around the list.
     let (header, list_padding) = match header {
@@ -240,18 +702,16 @@ pub fn panel<'a, M: 'a>(
         ),
         None => (None, INNER_PADDING),
     };
-    container(
-        Column::new()
-            .push(header)
-            .push(scrollable(container(list).padding(list_padding)).height(Fill))
-            .push(footer),
-    )
-    .width(WIDTH)
-    .height(Fill)
-    // `--settings-surface-background: var(--form-surface-background)`, which is
-    // `--background-tertiary` in the dark theme; the 1 px `border-inline-end` is left out.
-    .style(palette::container::form_surface)
-    .into()
+    Column::new()
+        .push(header)
+        .push(
+            scrollable(container(list).padding(list_padding))
+                .width(Fill)
+                .height(Fill),
+        )
+        .push(footer)
+        .width(Fill)
+        .height(Fill)
 }
 
 /// A group of rows (`.sidebarCategory`): its heading when it has one, then `rows`.
@@ -320,6 +780,16 @@ pub fn row<'a, M: Clone + 'a>(
     look: RowLook,
     on_press: M,
 ) -> Element<'a, M> {
+    item_row(label, icon, look, None, on_press)
+}
+
+fn item_row<'a, M: Clone + 'a>(
+    label: &str,
+    icon: Option<IconName>,
+    look: RowLook,
+    caret: Option<IconName>,
+    on_press: M,
+) -> Element<'a, M> {
     let label = text(label.to_owned())
         .size(ITEM_SIZE)
         .line_height(Pixels(ITEM_LINE_HEIGHT))
@@ -327,7 +797,7 @@ pub fn row<'a, M: Clone + 'a>(
         .wrapping(Wrapping::None)
         .align_y(Center)
         .height(Fill);
-    let content: Element<'a, M> = if icon.is_none() && !look.external {
+    let content: Element<'a, M> = if icon.is_none() && !look.external && caret.is_none() {
         label.into()
     } else {
         let glyph = move |name: IconName, size: f32| {
@@ -353,6 +823,7 @@ pub fn row<'a, M: Clone + 'a>(
                     ..Padding::ZERO
                 })
             }))
+            .push(caret.map(|name| glyph(name, 14.0)))
             .spacing(ICON_GAP)
             .align_y(Center)
             .height(Fill)

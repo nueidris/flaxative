@@ -24,6 +24,7 @@ use flaxative::overlay_rt::{FrameRenderer, RendererFactory};
 use flaxative::shell_rt::{InstanceStart, ShellPlatform, start_instance, window_host};
 use flaxative::shortcuts_rt::ShortcutsPlatform;
 use flaxative::sound_edit_rt::AppSoundFiles;
+use flaxative::wallpaper_rt::WallpaperRuntime;
 use flaxative::{Config, ConfigError, Desktop, Runtime, debug_info, logging};
 use flaxative_core::shell::{ShellAction, TrayAction};
 use flaxative_core::{ClientEvent, CoreEvent, UserAction};
@@ -117,6 +118,11 @@ fn main() -> ExitCode {
     let migration = (config.devserver.is_none() && !cfg!(feature = "preview"))
         .then(|| flaxative_platform::paths::migrate_legacy(&Paths::new(LEGACY_APP_NAME), &paths));
 
+    let fresh_theme_profile = config.devserver.is_none()
+        && migration.as_ref().is_none_or(|migration| migration.is_empty())
+        && matches!(paths.config_dir.try_exists(), Ok(false))
+        && matches!(paths.data_dir.try_exists(), Ok(false));
+
     // The fixture server's images go to a scratch directory, so `--devserver` leaves the real
     // cache alone; its single instance is scoped to it, so it never meets a real session.
     let scratch = config
@@ -188,6 +194,8 @@ fn main() -> ExitCode {
     // files alone.
     if config.devserver.is_none() {
         let _ = flaxative::storage_rt::upgrade(&paths);
+        #[cfg(windows)]
+        flaxative_ui::widgets::message_row::set_clock_reader(regional_clock);
     }
     let instance = match instance {
         Ok(listener) => Some(listener),
@@ -224,6 +232,11 @@ fn main() -> ExitCode {
     // fixture server's images go to a scratch directory, so `--devserver` leaves the real
     // cache alone.
     let image_dir = scratch.clone().unwrap_or_else(|| paths.cache_dir.clone());
+    // The user's own CSS theme; the fixture server's is a scratch one too.
+    let themes_dir = scratch
+        .as_ref()
+        .map_or_else(|| paths.themes_dir(), |scratch| scratch.join("themes"));
+    let no_custom_theme = config.no_custom_theme;
     // Text the runtime copies goes to the window, which writes it with iced's clipboard.
     let (copy_text, copied) = window_clipboard();
     // A notification click raises the window: the runtime asks, the window does it.
@@ -277,7 +290,7 @@ fn main() -> ExitCode {
             flaxative::appearance_rt::source_for(&config),
         );
         let shortcuts = ShortcutsPlatform::for_config(&config);
-        let mut runtime = Runtime::new(config, paths)
+        let mut runtime = Runtime::new(config, paths.clone())
             .with_shell(shell)
             .with_shortcuts(shortcuts)
             .with_window_host(host_events);
@@ -295,7 +308,13 @@ fn main() -> ExitCode {
             .start();
         // Reads, outlines and trims the sound files picked in the soundboard and entrance
         // dialogs on this runtime's blocking pool.
-        let files: Arc<dyn flaxative_ui::files::SoundFileReader> = Arc::new(AppSoundFiles::new());
+        let files: Arc<dyn flaxative_ui::files::SoundFileReader> = Arc::new(
+            if scratch.is_some() {
+                AppSoundFiles::new()
+            } else {
+                AppSoundFiles::with_paths(paths.clone())
+            },
+        );
         (
             events,
             applied,
@@ -338,7 +357,29 @@ fn main() -> ExitCode {
 
     // Blocks the main thread until the store asks to quit (a close request without a tray)
     // or the runtime has stopped.
+    let wallpaper = WallpaperRuntime::new(frames.clone());
     let mut services = flaxative_ui::Services::new(files, frames);
+    let (theme_files, theme_downloads) = {
+        let _context = runtime.enter();
+        (
+            flaxative_platform::ThemeFiles::new(themes_dir),
+            flaxative_platform::ThemeDownloads::new(fluxer_api::USER_AGENT),
+        )
+    };
+    services.custom_theme = Some(flaxative_ui::user_theme::CustomTheme {
+        // Read before the window opens, so that it opens in the theme.
+        start: theme_files.start_with_default(no_custom_theme, fresh_theme_profile),
+        store: Arc::new(theme_files.clone()),
+        downloads: Some(Arc::new(theme_downloads)),
+        player: Some(Arc::new(wallpaper)),
+    });
+    runtime.spawn({
+        let theme_files = theme_files.clone();
+        async move {
+            tokio::time::sleep(THEME_PROVEN).await;
+            let _ = tokio::task::spawn_blocking(move || theme_files.works()).await;
+        }
+    });
     services.dialogs = Some(dialogs);
     // Kept to clear the sentinel once the window has closed.
     let fonts_sentinel = Arc::clone(&images);
@@ -346,7 +387,11 @@ fn main() -> ExitCode {
     // the window; it is not a crash either (cosmetics re-check, finding 3).
     flaxative_platform::session_end::watch({
         let images = Arc::clone(&images);
-        move || images.end_run_cleanly()
+        let theme_files = theme_files.clone();
+        move || {
+            images.end_run_cleanly();
+            theme_files.works();
+        }
     });
     services.images = Some(images);
     services.clipboard = Some(clipboard);
@@ -379,22 +424,31 @@ fn main() -> ExitCode {
     let _ = appearance.wait_read(std::time::Duration::from_millis(500));
     flaxative::appearance_rt::hand_to(&appearance, &mut services);
     let window = flaxative_ui::run(snapshots, client_events, services);
+    let mut quit_timing = flaxative::runtime::QuitTiming::after_window();
     appearance.stop();
+    quit_timing.phase("appearance_reader");
     flaxative::runtime::end_name_fonts_run(fonts_sentinel.as_ref(), window.is_ok());
+    if window.is_ok() {
+        theme_files.works();
+    }
     if let Err(error) = &window {
         output_to_terminal();
         tracing::error!(%error, "cannot run the user interface");
     }
+    quit_timing.phase("font_and_theme_sentinels");
     // An error means the supervisor is already shutting down (Ctrl-C).
     let _ = window_closed.send(());
     if let Some(scratch) = &scratch {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
+    quit_timing.phase("window_signal_and_scratch");
     let supervised = runtime.block_on(supervisor);
+    quit_timing.phase("supervisor_join");
     // Every write and the install are done by now (the supervisor waited for the runtime
     // task); a blocking task still running (a Velopack download) must not keep the process.
     flaxative::runtime::shut_down_runtime(runtime, flaxative::runtime::RUNTIME_SHUTDOWN_LIMIT);
+    quit_timing.phase("tokio_shutdown");
     // A quit right after the start: the voice room's thread may still be loading the GPU
     // drivers (#1367), or a video player's thread still closing its hardware decoder (#1389),
     // and exiting under either crashes. The room and the players wait for their threads when
@@ -402,6 +456,8 @@ fn main() -> ExitCode {
     // thread left blocked on the network. Bounded well below the room's own wait: a hung
     // driver is left behind rather than holding an update install.
     flaxative::runtime::wait_for_gpu_threads(flaxative::runtime::EXIT_WARM_UP_WAIT);
+    quit_timing.phase("gpu_threads");
+    quit_timing.ready_to_exit();
     match supervised {
         Ok(clean) if clean && window.is_ok() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -411,6 +467,10 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// How long the client has to run with the custom theme before a crash is no longer taken for
+/// the theme's fault.
+const THEME_PROVEN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long the window waits for the settings before it opens.
 const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -531,5 +591,29 @@ fn set_app_user_model_id() {
         unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(&id) }
     {
         tracing::warn!(%error, "cannot set the AppUserModelID");
+    }
+}
+
+/// Windows' preferred hour cycle for the requested locale, including
+/// device overrides when there is no account regional format.
+#[cfg(windows)]
+fn regional_clock(locale: Option<&str>) -> Option<flaxative_core::time::format::Clock> {
+    use flaxative_core::time::format::Clock;
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
+    use windows::core::{HSTRING, PCWSTR};
+    let name = locale
+        .filter(|name| name.len() <= 85 && !name.contains('\0'))
+        .map(HSTRING::from);
+    let locale = name.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
+    let mut digits = [0u16; 2];
+    // SAFETY: null asks for the user's locale. Otherwise the terminated
+    // HSTRING lives through the call. The binding passes the slice length.
+    if unsafe { GetLocaleInfoEx(locale, LOCALE_ITIME, Some(&mut digits)) } != 2 {
+        return None;
+    }
+    match digits[0] {
+        48 => Some(Clock::TwelveHour),
+        49 => Some(Clock::TwentyFourHour),
+        _ => None,
     }
 }

@@ -27,6 +27,9 @@
 //!   too, which binds no underline key (#642), and Ctrl+I the inbox's from a composer with
 //!   nothing but white space in it, which then binds no italic (#641); with text, Ctrl+I is
 //!   the composer's italic. [`route`] adds where an unused key goes.
+//! - "Disable built-ins" of Settings → Keybinds turns the whole table off
+//!   (`KeybindManager.ts:267-280`). What is no keybind there stays: the open quick switcher's
+//!   keys, the settings' Ctrl+F and what Escape closes.
 //!
 //! Escape alone is not routed here: it keeps the shell's ladder (menus, popouts and modals
 //! close first) and marks the channel read last ([`escape_last`]); Shift+Escape, once
@@ -171,6 +174,14 @@ pub enum Command {
     ToggleSettings,
     /// Ctrl+F: the keyboard focus goes into the header's search bar.
     FocusSearch,
+    /// Ctrl+T: open the tab target in the quick switcher.
+    NewDesktopTab,
+    /// Ctrl+W: close the active desktop location tab.
+    CloseDesktopTab,
+    /// Shift+1 through Shift+9: select a tab by position.
+    DesktopTabSlot(u8),
+    /// Ctrl+Shift+Backslash: toggle split view for the active tab and a nearby eligible tab.
+    ToggleDesktopSplit,
     /// PageUp / PageDown: the message list scrolls one page.
     ScrollPage(Dir),
     /// Tab: the composer takes the focus when no widget has it.
@@ -406,6 +417,14 @@ pub fn table() -> Vec<Keybind> {
             DEFAULT,
         ),
     ];
+    for slot in 1u8..=9 {
+        table.push(bind(
+            ch(char::from(b'0' + slot)).shift(),
+            Command::DesktopTabSlot(slot),
+            "Switch to tab",
+            DEFAULT,
+        ));
+    }
     for (slot, label) in (1u8..=9).zip(SLOT_LABELS) {
         table.push(bind(
             ch(char::from(b'0' + slot)).ctrl(),
@@ -519,6 +538,24 @@ pub fn table() -> Vec<Keybind> {
             DEFAULT,
         ),
         bind(
+            ch('t').ctrl(),
+            Command::NewDesktopTab,
+            "Open a new tab",
+            DEFAULT,
+        ),
+        bind(
+            ch('w').ctrl(),
+            Command::CloseDesktopTab,
+            "Close tab",
+            DEFAULT,
+        ),
+        bind(
+            ch('\\').ctrl().shift(),
+            Command::ToggleDesktopSplit,
+            "Toggle split view",
+            DEFAULT,
+        ),
+        bind(
             ch(',').ctrl(),
             Command::ToggleSettings,
             "Open your settings",
@@ -609,6 +646,8 @@ pub struct Context {
     pub composer_empty: bool,
     /// The settings search holds a query: its results are the page (#1279).
     pub settings_search: bool,
+    /// "Disable built-ins" of Settings → Keybinds is on.
+    pub builtins_disabled: bool,
 }
 
 /// What `chord` does in `ctx`; `None` when it does nothing there (the key then goes on as
@@ -641,13 +680,14 @@ pub fn resolve(chord: Chord, ctx: &Context) -> Option<Command> {
     let keybind = lookup(chord)?;
     // Ctrl+F there is their search field's (`SettingsSearch.tsx:50-60`, #1252).
     if ctx.settings_open {
-        return matches!(
-            keybind.command,
-            Command::ToggleSettings | Command::OpenKeybinds | Command::FocusSearch
-        )
-        .then_some(keybind.command);
+        let works = match keybind.command {
+            Command::FocusSearch => true,
+            Command::ToggleSettings | Command::OpenKeybinds => !ctx.builtins_disabled,
+            _ => false,
+        };
+        return works.then_some(keybind.command);
     }
-    if ctx.modal.is_some() {
+    if ctx.builtins_disabled || ctx.modal.is_some() {
         return None;
     }
     let with_modifier = (chord.ctrl || chord.alt) && !keybind.typing.ignore_while_typing;
@@ -749,6 +789,7 @@ pub fn context(app: &App, local: &Local, focus: Focus, captured: bool) -> Contex
         .trim()
         .is_empty(),
         settings_search: local.settings.search.active(),
+        builtins_disabled: app.machine.shell.keybinds.builtins_disabled,
     }
 }
 
@@ -758,7 +799,27 @@ pub fn context(app: &App, local: &Local, focus: Focus, captured: bool) -> Contex
 /// none behind a composer barrier, Daily use 37b).
 #[must_use]
 pub fn composer_editor(app: &App, local: &Local) -> Option<&'static str> {
+    if let Some((tab_id, _channel)) = split_focused_channel(app)
+        && local.split_messages.contains_key(&tab_id)
+    {
+        return Some("desktop-split-right-composer");
+    }
     crate::screens::main::typing_target(app, local).map(crate::screens::main::ComposerAt::editor_id)
+}
+
+/// The right-hand conversation when that split pane owns keyboard focus.
+#[must_use]
+pub fn split_focused_channel(app: &App) -> Option<(u64, fluxer_proto::Snowflake)> {
+    let settings = app.machine.settings.as_ref()?;
+    if !settings.desktop_tabs.enabled {
+        return None;
+    }
+    if settings.desktop_tabs.split_focus != flaxative_core::desktop_tabs::DesktopTabSide::Right {
+        return None;
+    }
+    let split = settings.desktop_tabs.split?;
+    let tab = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == split.right)?;
+    (app.machine.front == Some(tab.account)).then_some((tab.id, tab.channel))
 }
 
 /// Ctrl+Shift+U ("Upload a file"): the file picker of the composer in use (the thread side
@@ -767,6 +828,12 @@ pub fn composer_editor(app: &App, local: &Local) -> Option<&'static str> {
 #[must_use]
 pub fn upload(app: &App, local: &Local) -> Option<UserAction> {
     use crate::screens::main::composer;
+    if let Some((_, channel_id)) = split_focused_channel(app) {
+        let view = composer::model(app, channel_id, &composer::options(app, channel_id));
+        return (view.can_attach && view.can_send).then_some(UserAction::OpenFileDialog(
+            flaxative_core::chat::FileDialog::Attach { channel_id },
+        ));
+    }
     crate::screens::main::typing_target(app, local)?;
     let channel_id = crate::screens::main::drop_target(app, local)?;
     let view = composer::model(app, channel_id, &composer::options(app, channel_id));
@@ -782,6 +849,16 @@ pub fn upload(app: &App, local: &Local) -> Option<UserAction> {
 #[must_use]
 pub fn send_voice_message(app: &App, local: &Local) -> Option<UserAction> {
     use crate::screens::main::composer;
+    if let Some((_, channel)) = split_focused_channel(app) {
+        let view = composer::model(app, channel, &composer::options(app, channel));
+        return (view.can_attach
+            && view.can_send
+            && !view.draft
+            && flaxative_core::selectors::voice_note::voice_message_allowed(app, channel))
+        .then_some(UserAction::VoiceNote(
+            flaxative_core::chat::voice_note::VoiceNoteAction::OpenModal { channel },
+        ));
+    }
     crate::screens::main::typing_target(app, local)?;
     let channel = crate::screens::main::drop_target(app, local)?;
     let view = composer::model(app, channel, &composer::options(app, channel));
@@ -797,10 +874,13 @@ pub fn send_voice_message(app: &App, local: &Local) -> Option<UserAction> {
 /// The end of the shell's Escape ladder, once nothing above the screen took the key: the
 /// soundboard closes when it is open, else the channel is marked read (the store does it only
 /// when the channel is unread, `chat_mark_channel_read`), or with Shift the guild
-/// (`chat_mark_guild_read`).
+/// (`chat_mark_guild_read`). Marking read is a keybind: "Disable built-ins" turns it off.
 pub fn escape_last(local: &mut Local, app: &App, guild: bool) -> Vec<UserAction> {
     if local.soundboard.open {
         return local.soundboard.escape();
+    }
+    if app.machine.shell.keybinds.builtins_disabled {
+        return Vec::new();
     }
     if guild {
         return if app.ui.selected_guild.is_some() {
@@ -808,6 +888,9 @@ pub fn escape_last(local: &mut Local, app: &App, guild: bool) -> Vec<UserAction>
         } else {
             Vec::new()
         };
+    }
+    if let Some((_, channel)) = split_focused_channel(app) {
+        return vec![UserAction::MarkRead(channel)];
     }
     if app.ui.selected_channel.is_some() {
         vec![UserAction::Navigate(NavAction::MarkChannelRead)]
@@ -821,8 +904,14 @@ pub fn escape_last(local: &mut Local, app: &App, guild: bool) -> Vec<UserAction>
 /// `SCROLL_PAGE_DOWN`): by the height of its viewport.
 #[must_use]
 pub fn scroll_page<T: 'static>(dir: Dir) -> impl Operation<T> {
+    scroll_page_in(dir, crate::widgets::message_list::ID)
+}
+
+/// The same operation for a particular message-list surface (the split pane has its own id).
+#[must_use]
+pub fn scroll_page_in<T: 'static>(dir: Dir, id: &'static str) -> impl Operation<T> {
     struct Page {
-        target: iced::widget::Id,
+        target: &'static str,
         dir: Dir,
     }
 
@@ -839,7 +928,7 @@ pub fn scroll_page<T: 'static>(dir: Dir) -> impl Operation<T> {
             _translation: Vector,
             state: &mut dyn Scrollable,
         ) {
-            if id == Some(&self.target) {
+            if id.is_some_and(|id| id == &iced::widget::Id::new(self.target)) {
                 let y = match self.dir {
                     Dir::Previous => -bounds.height,
                     Dir::Next => bounds.height,
@@ -854,7 +943,7 @@ pub fn scroll_page<T: 'static>(dir: Dir) -> impl Operation<T> {
     }
 
     Page {
-        target: iced::widget::Id::new(crate::widgets::message_list::ID),
+        target: id,
         dir,
     }
 }
@@ -1342,10 +1431,37 @@ pub fn voice_actions(app: &App, local: &mut Local, event: ShortcutEvent) -> Vec<
                 crate::screens::main::call::model(app),
                 Some(crate::screens::main::call::CallViewModel::Call(_))
             ) {
-                local.call.chat_open = !local.call.chat_open;
+                let server_voice = crate::screens::main::voice_chat::selected_kind(app)
+                    == Some(fluxer_proto::ChannelType::GuildVoice);
+                local.call.toggle_chat(server_voice);
             }
             return Vec::new();
         }
     };
     vec![CoreEvent::User(user)]
+}
+
+#[cfg(test)]
+mod desktop_tab_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_tab_shortcuts_match_the_desktop_strip() {
+        assert_eq!(
+            lookup(ch('t').ctrl()).map(|binding| binding.command),
+            Some(Command::NewDesktopTab)
+        );
+        assert_eq!(
+            lookup(ch('w').ctrl()).map(|binding| binding.command),
+            Some(Command::CloseDesktopTab)
+        );
+        assert_eq!(
+            lookup(ch('1').shift()).map(|binding| binding.command),
+            Some(Command::DesktopTabSlot(1))
+        );
+        assert_eq!(
+            lookup(ch('\\').ctrl().shift()).map(|binding| binding.command),
+            Some(Command::ToggleDesktopSplit)
+        );
+    }
 }

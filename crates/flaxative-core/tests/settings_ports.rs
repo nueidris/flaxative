@@ -180,11 +180,11 @@ fn local_tables_default_and_clamp() {
     assert_eq!(ChatLocal::TABLE, "chat");
     assert_eq!(StreamerLocal::TABLE, "streamer");
     // The fourth, `system_title_bar` (#1500), is written only once chosen.
-    assert_eq!(AppearanceKey::ALL.len(), 4);
+    assert_eq!(AppearanceKey::ALL.len(), 5);
     // The sixth, `show_member_name_styles` (member cosmetics plan Task 23), is written only
     // while it is off, so the defaults list the five above; so is the seventh,
     // `show_community_tags` (#1530).
-    assert_eq!(AccessibilityKey::ALL.len(), 7);
+    assert_eq!(AccessibilityKey::ALL.len(), 8);
     // The six popout sizes (#414, #395) are written only once a popout is resized.
     assert_eq!(ChatLocalKey::ALL.len(), 7);
     assert_eq!(StreamerKey::ALL.len(), 6);

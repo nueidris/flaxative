@@ -9,14 +9,16 @@
 //! the `message_hover_bar`, `message_context_menu`, `delete_confirm` and `forward_modal`
 //! screenshot tests.
 
-use flaxative_core::chat::{CopyWhat, MessageAction, PickTarget};
+use flaxative_core::chat::{CopyWhat, EmojiRef, MessageAction, PickTarget};
 use flaxative_core::selectors::message_actions;
 use flaxative_core::{ApiResult, App, Auth, CoreConfig, CoreEvent, UserAction};
-use flaxative_ui::screens::main::expressions;
+use flaxative_ui::Local;
 use flaxative_ui::screens::main::message_actions::{
     self, Message, State, confirm, forward, hover_bar, menu,
 };
+use flaxative_ui::screens::main::{self, expressions, messages};
 use fluxer_proto::{GatewayEvent, Message as ProtoMessage, Permissions, Snowflake};
+use iced::keyboard::Modifiers;
 use iced::{Point, Rectangle, Size};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -129,6 +131,58 @@ fn bar(app: &App, message: Snowflake, shift: bool) -> Vec<&'static str> {
     labels(&hover_bar::model(app, GENERAL, message, shift).expect("the bar shows"))
 }
 
+/// What opening a menu or an expanded bar with a bookmark item sends.
+fn refresh(message_id: Snowflake) -> UserAction {
+    UserAction::RefreshBookmark {
+        channel_id: GENERAL,
+        message_id,
+    }
+}
+
+/// The bookmark state is asked for when the bar that shows it is on screen: Shift over a
+/// hovered row, or a row hovered with Shift held. A plain hover asks nothing.
+#[test]
+fn only_the_expanded_bar_asks_for_the_bookmark() {
+    let mut app = app();
+    let mut local = Local::default();
+    local.account.messages.sync(&app);
+    let hover = |local: &mut Local, app: &App, message, entered| {
+        let hovered = messages::Message::Hovered { message, entered };
+        bookmark_actions(main::update(local, main::Message::Messages(hovered), app))
+    };
+    let modifiers = |local: &mut Local, app: &App, held| {
+        let modifiers = expressions::Message::Modifiers(held);
+        bookmark_actions(main::update(
+            local,
+            main::Message::Expressions(modifiers),
+            app,
+        ))
+    };
+    let none: [UserAction; 0] = [];
+
+    assert_actions!(hover(&mut local, &app, ADAS, true), none);
+    assert_actions!(
+        modifiers(&mut local, &app, Modifiers::SHIFT),
+        [refresh(ADAS)]
+    );
+    assert_actions!(hover(&mut local, &app, ADAS, false), none);
+    assert_actions!(hover(&mut local, &app, MINE, true), [refresh(MINE)]);
+    assert_actions!(modifiers(&mut local, &app, Modifiers::empty()), none);
+    // No row hovered: Shift alone asks nothing.
+    assert_actions!(hover(&mut local, &app, MINE, false), none);
+    assert_actions!(modifiers(&mut local, &app, Modifiers::SHIFT), none);
+    // The bar does not expand: it has no bookmark button.
+    app.chat.settings.show_message_action_bar_shift_expand = false;
+    assert_actions!(hover(&mut local, &app, ADAS, true), none);
+}
+
+fn bookmark_actions(actions: Vec<UserAction>) -> Vec<UserAction> {
+    actions
+        .into_iter()
+        .filter(|action| matches!(action, UserAction::RefreshBookmark { .. }))
+        .collect()
+}
+
 #[test]
 fn hover_bar_items_and_shift() {
     let mut app = app();
@@ -220,8 +274,20 @@ fn hover_bar_items_and_shift() {
         .collect();
     assert_eq!(
         reactions,
-        flaxative_core::selectors::quick_reactions(&app, 3),
+        flaxative_core::selectors::quick_reactions(&app, Some(GENERAL), 3),
         "the store's first three quick reactions"
+    );
+    assert_eq!(
+        hover_bar::quick_reaction_tooltip(&EmojiRef::Unicode("👍".into())),
+        "👍 · Click to react"
+    );
+    assert_eq!(
+        hover_bar::quick_reaction_tooltip(&EmojiRef::Custom {
+            id: Snowflake(999),
+            name: "parrot".into(),
+            animated: false,
+        }),
+        ":parrot: · Click to react"
     );
 
     // "Show quick reactions" off: no emoji and no divider.
@@ -262,7 +328,7 @@ fn hover_bar_items_and_shift() {
         },
         &app,
     );
-    assert!(outcome.actions.is_empty());
+    assert_actions!(outcome.actions, [refresh(ADAS)]);
     let open = state.menu.as_ref().expect("More opens the menu");
     assert_eq!((open.channel_id, open.message_id), (GENERAL, ADAS));
     assert!(
@@ -291,7 +357,7 @@ fn hover_bar_items_and_shift() {
         })
     );
     // A quick reaction reacts with that emoji.
-    let thumbs = flaxative_core::selectors::quick_reactions(&app, 1)
+    let thumbs = flaxative_core::selectors::quick_reactions(&app, Some(GENERAL), 1)
         .pop()
         .expect("a quick reaction");
     let outcome = message_actions::update(
@@ -463,7 +529,7 @@ fn menu_matches_actions_model() {
     assert!(matches!(&quick.kind, menu::RowKind::QuickReactions(emoji) if emoji.len() == 4));
     let add = &model.groups[0][1];
     assert!(
-        matches!(&add.kind, menu::RowKind::AddReaction(emoji) if *emoji == flaxative_core::selectors::quick_reactions(&app, 16))
+        matches!(&add.kind, menu::RowKind::AddReaction(emoji) if *emoji == flaxative_core::selectors::quick_reactions(&app, Some(GENERAL), 16))
     );
     assert_eq!(menu::ADD_REACTION_COUNT, 16);
     assert_eq!(menu::OTHER_REACTION, "Other reaction…");
@@ -475,7 +541,7 @@ fn menu_matches_actions_model() {
 
     // A right click opens the menu where the cursor is; Escape or a click outside closes it.
     let mut state = State::default();
-    let _ = message_actions::update(
+    let outcome = message_actions::update(
         &mut state,
         Message::OpenMenu {
             channel_id: GENERAL,
@@ -484,6 +550,7 @@ fn menu_matches_actions_model() {
         },
         &app,
     );
+    assert_actions!(outcome.actions, [refresh(ADAS)]);
     assert_eq!(
         state.menu.as_ref().map(|menu| menu.position),
         Some(Point::new(400.0, 200.0))
@@ -1363,7 +1430,7 @@ fn animated_quick_reactions_play() {
         keep_open: false,
     }));
     assert!(
-        flaxative_core::selectors::quick_reactions(&app, 3).contains(&parrot),
+        flaxative_core::selectors::quick_reactions(&app, Some(GENERAL), 3).contains(&parrot),
         "a used emoji is a quick reaction"
     );
     let Auth::LoggedIn { endpoints, .. } = &app.session.auth else {

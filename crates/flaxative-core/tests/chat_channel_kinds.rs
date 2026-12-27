@@ -70,6 +70,12 @@ fn local_settings() -> LocalSettings {
 
 /// Logged in (after loading `settings`, when given) and `READY` received.
 fn app_with(settings: Option<LocalSettings>, ready: Value) -> App {
+    let well_known = serde_json::from_str(WELL_KNOWN).expect("well_known fixture");
+    app_on(well_known, settings, ready)
+}
+
+/// As [`app_with`], on the instance `well_known` describes.
+fn app_on(well_known: WellKnown, settings: Option<LocalSettings>, ready: Value) -> App {
     let mut app = App::new(CoreConfig::new(
         Url::parse("https://fluxer.forked.io").expect("instance URL"),
     ));
@@ -80,7 +86,6 @@ fn app_with(settings: Option<LocalSettings>, ready: Value) -> App {
             cached_ready: None,
         }));
     }
-    let well_known: WellKnown = serde_json::from_str(WELL_KNOWN).expect("well_known fixture");
     let login: LoginResponse = serde_json::from_str(LOGIN_OK).expect("login_ok fixture");
     app.apply(user(UserAction::SubmitLogin {
         login: "charles@example.com".to_owned(),
@@ -531,11 +536,16 @@ fn row_click_link_opens_url_voice_joins_category_toggles() {
 
 #[test]
 fn personal_notes_first_and_not_in_dm_list() {
+    // A READY that lists only DMs: the row is there all the same.
     let app = app();
-    assert_eq!(personal_notes(&app), None, "only when the server sends it");
+    let notes = personal_notes(&app).expect("the account's own notes channel");
+    assert_eq!(notes.id, ME);
+    assert_eq!(notes.r#type, ChannelType::DmPersonalNotes);
+    assert!(dm_list(&app).iter().all(|channel| channel.id != ME));
 
     let mut ready = ready_d();
-    let notes: Value = serde_json::from_str(CHANNEL_NOTES).expect("notes fixture");
+    let mut notes: Value = serde_json::from_str(CHANNEL_NOTES).expect("notes fixture");
+    notes["id"] = json!(ME.to_string());
     ready["private_channels"]
         .as_array_mut()
         .expect("private channels")
@@ -547,6 +557,158 @@ fn personal_notes_first_and_not_in_dm_list() {
     assert_eq!(listed, vec![DM]);
     assert!(!listed.contains(&notes.id));
     assert_eq!(row_icon(&app, &notes), ChannelIcon::Notes);
+}
+
+/// The discovery fixture with this `community.personal_notes_enabled`.
+fn notes_policy(enabled: bool) -> WellKnown {
+    let mut document: Value = serde_json::from_str(WELL_KNOWN).expect("well_known fixture");
+    document["community"]["personal_notes_enabled"] = json!(enabled);
+    serde_json::from_value(document).expect("discovery document")
+}
+
+/// The Personal Notes channel of `user_id`, as a server lists it.
+fn notes_of(user_id: Snowflake) -> Value {
+    let mut notes: Value = serde_json::from_str(CHANNEL_NOTES).expect("notes fixture");
+    notes["id"] = json!(user_id.to_string());
+    notes
+}
+
+#[test]
+fn notes_the_server_never_listed_open_and_send() {
+    let mut app = app();
+    let effects = app.apply(user(UserAction::SelectChannel(ME)));
+    assert_eq!(app.ui.selected_channel, Some(ME));
+    assert_eq!(fetched_messages_of(&effects), vec![ME]);
+    assert!(
+        fetch_channel_id(&effects).is_none(),
+        "the channel is known to the store"
+    );
+
+    app.ui.drafts.insert(ME, "remember the milk".to_owned());
+    let effects = app.apply(user(UserAction::SendDraft(ME)));
+    assert!(
+        api_requests(&effects).iter().any(|req| matches!(
+            req,
+            ApiRequest::SendMessage { channel_id, content, .. }
+                if *channel_id == ME && content == "remember the milk"
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn notes_follow_the_instance_policy() {
+    let app = app_on(notes_policy(true), None, ready_d());
+    assert!(personal_notes(&app).is_some());
+
+    // Off: no row, also when READY lists the channel.
+    let mut listed = ready_d();
+    listed["private_channels"]
+        .as_array_mut()
+        .expect("private channels")
+        .push(notes_of(ME));
+    for ready in [ready_d(), listed] {
+        let app = app_on(notes_policy(false), None, ready);
+        assert_eq!(personal_notes(&app), None);
+        let listed: Vec<Snowflake> = dm_list(&app).iter().map(|channel| channel.id).collect();
+        assert_eq!(listed, vec![DM]);
+    }
+}
+
+#[test]
+fn cached_notes_leave_when_discovery_turns_them_off() {
+    for enabled in [true, false] {
+        let mut app = App::new(CoreConfig::new(
+            Url::parse("https://fluxer.forked.io").expect("instance URL"),
+        ));
+        app.apply(CoreEvent::Persisted(PersistResult::Loaded {
+            token: Some(SecretString::from("flx_FIXTUREfixtureFIXTUREfixtureFIXTURE0")),
+            settings: local_settings(),
+            cached_ready: Some(Box::new(
+                serde_json::from_value(ready_d()).expect("READY payload"),
+            )),
+        }));
+        assert!(app.stale);
+        assert!(personal_notes(&app).is_some(), "shown from the cache");
+        app.apply(CoreEvent::Api(ApiResult::Discover(notes_policy(enabled))));
+        assert_eq!(personal_notes(&app).is_some(), enabled);
+    }
+}
+
+#[test]
+fn notes_belong_to_the_account_that_is_logged_in() {
+    let mut app = app();
+    app.apply(user(UserAction::Logout));
+    assert_eq!(personal_notes(&app), None);
+    app.apply(gateway("CHANNEL_CREATE", notes_of(ME)));
+    assert!(
+        !app.channels.by_id.contains_key(&ME),
+        "a late dispatch after the logout"
+    );
+
+    app.apply(user(UserAction::SubmitLogin {
+        login: "ada@example.com".to_owned(),
+        password: SecretString::from("correct horse"),
+    }));
+    app.apply(CoreEvent::Api(ApiResult::Login(
+        serde_json::from_str(LOGIN_OK).expect("login_ok fixture"),
+    )));
+    let mut ready = ready_d();
+    ready["user"]["id"] = json!(ADA.to_string());
+    app.apply(gateway("READY", ready));
+    app.apply(gateway("CHANNEL_CREATE", notes_of(ME)));
+    let notes: Vec<Snowflake> = app
+        .channels
+        .by_id
+        .values()
+        .filter(|channel| channel.r#type == ChannelType::DmPersonalNotes)
+        .map(|channel| channel.id)
+        .collect();
+    assert_eq!(notes, vec![ADA], "one row, the second account's own");
+}
+
+#[test]
+fn notes_keep_what_the_server_said_across_a_reconnect() {
+    let server = typed_channel(notes_of(ME));
+    assert!(server.last_message_id.is_some());
+    let mut ready = ready_d();
+    ready["private_channels"]
+        .as_array_mut()
+        .expect("private channels")
+        .push(notes_of(ME));
+    let mut app = app_with(None, ready);
+    assert_eq!(personal_notes(&app), Some(server.clone()));
+
+    app.apply(CoreEvent::GatewayState(GatewayState::Reconnecting));
+    app.apply(gateway("READY", ready_d()));
+    assert_eq!(personal_notes(&app), Some(server));
+}
+
+#[test]
+fn notes_ignore_duplicate_and_malformed_channel_events() {
+    let mut app = app();
+    app.apply(gateway("CHANNEL_CREATE", notes_of(ME)));
+    app.apply(gateway("CHANNEL_CREATE", notes_of(ME)));
+    assert_eq!(
+        app.channels
+            .by_id
+            .values()
+            .filter(|channel| channel.r#type == ChannelType::DmPersonalNotes)
+            .count(),
+        1,
+        "duplicate channel events are idempotent"
+    );
+    let mut invalid_update = notes_of(ME);
+    invalid_update["guild_id"] = json!(GUILD.to_string());
+    app.apply(gateway("CHANNEL_UPDATE", invalid_update.clone()));
+    app.apply(gateway(
+        "CHANNEL_UPDATE_BULK",
+        json!({"channels": [invalid_update]}),
+    ));
+    assert!(
+        personal_notes(&app).is_some_and(|channel| channel.guild_id.is_none()),
+        "invalid updates cannot replace the account's canonical notes channel"
+    );
 }
 
 #[test]

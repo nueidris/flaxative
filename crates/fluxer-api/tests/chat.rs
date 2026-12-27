@@ -24,10 +24,12 @@ use wiremock::matchers::{
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const REACTION_USERS: &str = include_str!("../../../fixtures/rest/reaction_users.json");
+const MESSAGE_POLL: &str = include_str!("../../../fixtures/rest/message_poll.json");
 const PINS_PAGE: &str = include_str!("../../../fixtures/rest/pins_page.json");
 const SEARCH_RESULTS: &str = include_str!("../../../fixtures/rest/search_results.json");
 const SEARCH_INDEXING: &str = include_str!("../../../fixtures/rest/search_indexing.json");
 const SAVED_MESSAGES: &str = include_str!("../../../fixtures/rest/saved_messages.json");
+const MESSAGE_WITH_SAVED: &str = include_str!("../../../fixtures/rest/message_with_saved.json");
 const MENTIONS: &str = include_str!("../../../fixtures/rest/mentions.json");
 const RELATIONSHIPS: &str = include_str!("../../../fixtures/rest/relationships.json");
 const GROUP_DM: &str = include_str!("../../../fixtures/rest/group_dm.json");
@@ -163,6 +165,117 @@ async fn reaction_users_paging() {
         .await
         .expect("last page");
     assert!(last.items.is_empty() && !last.has_more && last.next_after.is_none());
+}
+
+const POLL: &str = "/api/v1/channels/1533494601355112451/polls/1569823346768498692";
+
+#[tokio::test]
+async fn poll_vote_replaces_the_whole_choice() {
+    let server = MockServer::start().await;
+    for answers in [json!([1, 3]), json!([])] {
+        Mock::given(method("PUT"))
+            .and(path(format!("{POLL}/answers/@me").as_str()))
+            .and(query_param_is_missing("session_id"))
+            .and(body_json(json!({ "answer_ids": answers })))
+            .respond_with(no_content())
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let api = client(&server);
+    api.vote_poll(CHANNEL, MESSAGE, vec![1, 3])
+        .await
+        .expect("vote");
+    api.vote_poll(CHANNEL, MESSAGE, Vec::new())
+        .await
+        .expect("retract");
+}
+
+#[tokio::test]
+async fn poll_voters_page_by_the_last_user() {
+    let server = MockServer::start().await;
+    let route = format!("{POLL}/answers/2");
+    Mock::given(method("GET"))
+        .and(path(route.as_str()))
+        .and(query_param("limit", "25"))
+        .and(query_param_is_missing("after"))
+        .respond_with(json_body(
+            200,
+            r#"{"users": [{"id": "1554240000000000003", "username": "bob",
+                "discriminator": "0001", "avatar": null}]}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(route.as_str()))
+        .and(query_param("limit", "100"))
+        .and(query_param("after", "1554240000000000003"))
+        .respond_with(json_body(200, r#"{"users": []}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = client(&server);
+    let first = api
+        .poll_voters(CHANNEL, MESSAGE, 2, None, 25)
+        .await
+        .expect("first page");
+    assert_eq!(first.users.iter().map(|u| u.id).collect::<Vec<_>>(), [BOB]);
+    let last = api
+        .poll_voters(CHANNEL, MESSAGE, 2, Some(BOB), 100)
+        .await
+        .expect("last page");
+    assert!(last.users.is_empty());
+}
+
+#[tokio::test]
+async fn poll_end_and_refresh_return_the_message() {
+    let server = MockServer::start().await;
+    for (verb, route) in [
+        ("POST", format!("{POLL}/expire")),
+        (
+            "GET",
+            "/api/v1/channels/1533494601355112451/messages/1569823346768498692".to_owned(),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route.as_str()))
+            .respond_with(json_body(200, MESSAGE_POLL))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let api = client(&server);
+    let expected: Message = serde_json::from_str(MESSAGE_POLL).expect("fixture");
+    assert!(expected.poll.is_some());
+    assert_eq!(api.end_poll(CHANNEL, MESSAGE).await.expect("end"), expected);
+    assert_eq!(
+        api.message(CHANNEL, MESSAGE).await.expect("refresh"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn poll_vote_error_keeps_the_servers_code() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{POLL}/answers/@me").as_str()))
+        .respond_with(json_body(
+            400,
+            r#"{"code": "POLL_EXPIRED", "message": "This poll has ended."}"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .vote_poll(CHANNEL, MESSAGE, vec![1])
+        .await
+        .expect_err("expired");
+    assert_eq!(error.code(), Some("POLL_EXPIRED"));
 }
 
 #[tokio::test]
@@ -311,6 +424,33 @@ async fn saved_messages_and_mentions() {
         .expect("mentions");
     let expected: Vec<Message> = serde_json::from_str(MENTIONS).expect("fixture");
     assert_eq!(mentions, expected);
+}
+
+/// One message with the user's bookmark; a server that leaves `saved` out does not fail it.
+#[tokio::test]
+async fn saved_state_of_one_message() {
+    let server = MockServer::start().await;
+    let route = "/api/v1/channels/1533494601355112451/messages/1569823346768498692";
+    for body in [
+        MESSAGE_WITH_SAVED,
+        r#"{"id": "1569823346768498692", "content": "words"}"#,
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(query_param("with_saved", "true"))
+            .and(header("authorization", TOKEN))
+            .respond_with(json_body(200, body))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let api = client(&server);
+    let state = api.saved_state(CHANNEL, MESSAGE).await.expect("state");
+    assert_eq!(state.saved, Some(true));
+    let state = api.saved_state(CHANNEL, MESSAGE).await.expect("no state");
+    assert_eq!(state.saved, None);
 }
 
 /// `DELETE /users/@me/mentions/{id}` (204) removes a recent mention (#362); a refusal is the

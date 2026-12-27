@@ -18,7 +18,7 @@ use super::auth_tokens::{self, Held};
 use super::known::{self, Listed};
 use super::navigation::Navigation;
 use super::port::{ClipboardWrite, CopyWhat};
-use super::{ChatCtx, Effects, thread_admin};
+use super::{ChatCtx, Effects, polls, thread_admin};
 use crate::app::App;
 use crate::effect::{ApiRequest, Effect};
 use crate::event::{ApiResult, CoreEvent, UserAction};
@@ -53,6 +53,11 @@ pub enum Confirm {
     },
     /// "Suppress embeds".
     SuppressEmbeds {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
+    /// "End poll now?" ([`polls`](super::polls)).
+    EndPoll {
         channel_id: Snowflake,
         message_id: Snowflake,
     },
@@ -180,6 +185,10 @@ impl Confirm {
                 message_id,
             }
             | Self::SuppressEmbeds {
+                channel_id,
+                message_id,
+            }
+            | Self::EndPoll {
                 channel_id,
                 message_id,
             }
@@ -352,6 +361,8 @@ pub enum MessageAction {
     /// "View reactions".
     ViewReactions,
     Edit,
+    /// "End poll now".
+    EndPoll,
     Reply,
     Forward,
     CreateThread,
@@ -481,6 +492,8 @@ struct Rights {
     can_react: bool,
     can_delete: bool,
     can_pin: bool,
+    /// The message is one that can be forwarded: not a poll, nor a forward of a poll's result.
+    forwardable: bool,
     can_forward: bool,
     can_suppress: bool,
     can_manage: bool,
@@ -505,6 +518,12 @@ impl Rights {
             can_react: has(Permissions::ADD_REACTIONS),
             can_delete,
             can_pin: has(Permissions::PIN_MESSAGES),
+            forwardable: user_message
+                && message.poll.is_none()
+                && message
+                    .message_snapshots
+                    .first()
+                    .is_none_or(|snapshot| snapshot.r#type != MessageType::PollResult),
             can_forward: has(Permissions::VIEW_CHANNEL),
             can_suppress: user_message && (is_author || (!is_dm && can_delete)),
             can_manage,
@@ -617,8 +636,10 @@ pub fn message_actions(
             }
             let rights = Rights::new(&app.guilds, me.id, channel, message);
             let threads = thread_item(app, channel, message);
-            let editable =
-                rights.user_message && rights.is_author && message.message_snapshots.is_empty();
+            let editable = rights.user_message
+                && rights.is_author
+                && message.message_snapshots.is_empty()
+                && message.poll.is_none();
             let edit = editable.then(|| {
                 let block = thread_admin::edit_block(
                     &app.chat.threads,
@@ -629,13 +650,9 @@ pub fn message_actions(
                 );
                 (block.is_none(), block)
             });
-            let saved = app
-                .chat
-                .inbox
-                .bookmarks
-                .iter()
-                .any(|entry| entry.message_id == message_id);
+            let saved = app.chat.inbox.is_saved(message_id);
             let report = reportable(&state, message, me.id);
+            let end_poll = polls::can_end(message, me.id, app.notif_settings.now());
             // "Speak message" / "Stop speaking" (read aloud): only for text that is not blank.
             let speak = (!effective_content(message).trim().is_empty())
                 .then(|| app.machine.read_aloud.is_busy());
@@ -645,7 +662,9 @@ pub fn message_actions(
                 } else {
                     compact_bar(&rights, edit)
                 },
-                menu: menu(message, &rights, threads, saved, edit, report, speak),
+                menu: menu(
+                    message, &rights, threads, saved, edit, end_poll, report, speak,
+                ),
             };
             // A card of a message the channel has not loaded (a pin, a search result, an
             // inbox entry, #863): what needs the loaded message (the composer's reply and
@@ -673,6 +692,7 @@ const fn needs_loaded(action: MessageAction) -> bool {
         action,
         MessageAction::Reply
             | MessageAction::Edit
+            | MessageAction::EndPoll
             | MessageAction::QuickReactions(_)
             | MessageAction::AddReaction
             | MessageAction::MarkUnread
@@ -764,6 +784,8 @@ fn compact_bar(rights: &Rights, edit: Option<Gate>) -> Vec<BarItem> {
                 gate(rights.can_send, Permissions::SEND_MESSAGES),
             ),
         });
+    }
+    if rights.forwardable {
         items.push(bar_item(
             MessageAction::Forward,
             gate(rights.can_forward, Permissions::VIEW_CHANNEL),
@@ -812,7 +834,7 @@ fn expanded_bar(
     if let Some(edit) = edit {
         items.push(bar_item(MessageAction::Edit, edit));
     }
-    if rights.user_message {
+    if rights.forwardable {
         items.push(bar_item(
             MessageAction::Forward,
             gate(rights.can_forward, Permissions::VIEW_CHANNEL),
@@ -827,12 +849,18 @@ fn expanded_bar(
     items
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "what each group of the menu depends on"
+)]
 fn menu(
     message: &Message,
     rights: &Rights,
     threads: bool,
     saved: bool,
     edit: Option<Gate>,
+    end_poll: bool,
     report: bool,
     speak: Option<bool>,
 ) -> Vec<MenuGroup> {
@@ -861,10 +889,15 @@ fn menu(
         if let Some(edit) = edit {
             interaction.push(item(MessageAction::Edit, edit));
         }
+        if end_poll {
+            interaction.push(item(MessageAction::EndPoll, OPEN));
+        }
         interaction.push(item(
             MessageAction::Reply,
             gate(rights.can_send, Permissions::SEND_MESSAGES),
         ));
+    }
+    if rights.forwardable {
         interaction.push(item(
             MessageAction::Forward,
             gate(rights.can_forward, Permissions::VIEW_CHANNEL),
@@ -1323,7 +1356,7 @@ pub(super) fn forward(
     let Some((channel, message, rights)) = sent(ctx, listed, channel_id, message_id) else {
         return;
     };
-    if !rights.user_message || !rights.can_forward {
+    if !rights.forwardable || !rights.can_forward {
         tracing::debug!(%channel_id, %message_id, "not forwarding this message");
         return;
     }

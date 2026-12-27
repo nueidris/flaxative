@@ -67,8 +67,8 @@ $declared
 EOF
   if [ -n "$missing" ]; then
     cat >&2 <<EOF
-Flaxative needs these libraries, which are not installed: $missing
-Install them, then start Flaxative again:
+Aurora needs these libraries, which are not installed: $missing
+Install them, then start Aurora again:
   Debian 12:              sudo apt install $debian
   Ubuntu 24.04 or newer:  sudo apt install $ubuntu
   Fedora:                 sudo dnf install $fedora

@@ -48,6 +48,7 @@ use url::{Origin, Url};
 use crate::app::{App, CoreConfig};
 use crate::client::health::listed_health;
 use crate::client::{Account, AccountKey, Client, ClientAction};
+use crate::desktop_tabs::{DesktopTabAction, DesktopTabSide};
 use crate::effect::{ApiRequest, Effect};
 use crate::event::{ApiResult, CoreEvent, PersistResult, UserAction};
 use crate::machine::settings::{AccountLocal, AccountRecord};
@@ -59,6 +60,108 @@ use crate::selectors::accounts::group_label;
 type Out = Vec<(Option<AccountKey>, Effect)>;
 
 impl Client {
+    fn desktop_tabs_enabled(&self) -> bool {
+        self.machine
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.desktop_tabs.enabled)
+    }
+
+    /// Makes the selected location visible in the active native tab after the account's
+    /// existing reducer has accepted the selection.
+    pub(super) fn follow_selected_tab(
+        &mut self,
+        key: AccountKey,
+        channel: Snowflake,
+        out: &mut Out,
+    ) {
+        if self.front != Some(key) || !self.desktop_tabs_enabled() {
+            return;
+        }
+        let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else {
+            return;
+        };
+        let before = settings.desktop_tabs.clone();
+        if settings.desktop_tabs.pending_new_tab {
+            if settings.desktop_tabs.open_new(key, channel).is_none() {
+                settings.desktop_tabs.navigate(key, channel);
+            }
+            settings.desktop_tabs.pending_new_tab = false;
+        } else {
+            settings.desktop_tabs.navigate(key, channel);
+        }
+        if before == settings.desktop_tabs {
+            return;
+        }
+        out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(
+            settings.clone(),
+        )))));
+        self.share_machine(None, out);
+    }
+
+    pub(super) fn cancel_new_tab(&mut self, key: AccountKey) {
+        if self.front == Some(key)
+            && let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+        {
+            settings.desktop_tabs.pending_new_tab = false;
+        }
+    }
+
+    pub(super) fn activate_account_tab(&mut self, key: AccountKey, out: &mut Out) {
+        if !self.desktop_tabs_enabled() {
+            return;
+        }
+        let Some(account) = self.accounts.iter().find(|account| account.key == key) else {
+            return;
+        };
+        let channel = account.app.ui.selected_channel;
+        let (selected, changed) = {
+            let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else {
+                return;
+            };
+            let before = settings.desktop_tabs.clone();
+            let selected = if settings.desktop_tabs.pending_new_tab {
+                channel
+                    .and_then(|channel| settings.desktop_tabs.open_new(key, channel).map(|id| (id, channel)))
+                    .or_else(|| {
+                        settings
+                            .desktop_tabs
+                            .tabs
+                            .iter()
+                            .rev()
+                            .find(|tab| tab.account == key)
+                            .map(|tab| (tab.id, tab.channel))
+                    })
+            } else {
+                settings
+                    .desktop_tabs
+                    .tabs
+                    .iter()
+                    .rev()
+                    .find(|tab| tab.account == key)
+                    .map(|tab| (tab.id, tab.channel))
+                    .or_else(|| {
+                        channel.and_then(|channel| {
+                            settings
+                                .desktop_tabs
+                                .navigate(key, channel)
+                                .map(|id| (id, channel))
+                        })
+                    })
+            };
+            settings.desktop_tabs.pending_new_tab = false;
+            let Some((id, selected_channel)) = selected else { return };
+            settings.desktop_tabs.select(id);
+            (Some((id, selected_channel)), (before != settings.desktop_tabs).then(|| settings.clone()))
+        };
+        let Some((id, channel)) = selected else { return };
+        if let Some(settings) = changed {
+            out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(settings)))));
+            self.share_machine(None, out);
+        }
+        self.route(key, CoreEvent::User(UserAction::SelectChannel(channel)), out);
+    }
+
     /// The account being added, if one is.
     #[must_use]
     pub fn adding(&self) -> Option<&Account> {
@@ -81,7 +184,11 @@ impl Client {
     pub(super) fn act(&mut self, action: &ClientAction) -> Out {
         let mut out = Vec::new();
         match action {
-            ClientAction::BringToFront(key) => self.bring_to_front(*key, &mut out),
+            ClientAction::DesktopTab(action) => self.desktop_tab_action(action, &mut out),
+            ClientAction::BringToFront(key) => {
+                self.bring_to_front(*key, &mut out);
+                self.activate_account_tab(*key, &mut out);
+            }
             ClientAction::StartAdding { instance } => {
                 let instance = instance.clone().unwrap_or_else(|| self.adding_instance());
                 self.start_adding(instance, &mut out);
@@ -107,6 +214,334 @@ impl Client {
             } => self.notification_clicked(*key, *channel_id, *message_id, &mut out),
         }
         out
+    }
+
+    /// Applies a native tab-strip action, saves the machine settings, and routes selected
+    /// locations through the account's existing channel-selection reducer.
+    pub(super) fn desktop_tab_action(&mut self, action: &DesktopTabAction, out: &mut Out) {
+        let mut selected = None;
+        let mut begin_new = false;
+        let before = self.machine.settings.as_ref().map(|settings| settings.desktop_tabs.clone());
+        match action {
+            DesktopTabAction::SetEnabled(enabled) => {
+                let current = self.front.and_then(|key| {
+                    self.account(key).and_then(|account| account.app.ui.selected_channel.map(|channel| (key, channel)))
+                });
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.enabled = *enabled;
+                    if !enabled {
+                        settings.desktop_tabs.pending_new_tab = false;
+                    } else if settings.desktop_tabs.tabs.is_empty()
+                        && let Some((key, channel)) = current
+                    {
+                        settings.desktop_tabs.open(key, channel);
+                    }
+                }
+            }
+            DesktopTabAction::BeginNew => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    begin_new = settings.desktop_tabs.tabs.len() < crate::desktop_tabs::MAX_DESKTOP_TABS;
+                    settings.desktop_tabs.pending_new_tab = begin_new;
+                }
+            }
+            DesktopTabAction::CancelNew => {
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.pending_new_tab = false;
+                }
+            }
+            DesktopTabAction::OpenCurrent => {
+                if !self.desktop_tabs_enabled() { return; }
+                let Some(key) = self.front else { return };
+                let Some(account) = self.accounts.iter().find(|account| account.key == key) else {
+                    return;
+                };
+                let Some(channel) = account.app.ui.selected_channel else { return };
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.duplicate_active();
+                    if settings.desktop_tabs.active.is_none() {
+                        settings.desktop_tabs.open(key, channel);
+                    }
+                }
+            }
+            DesktopTabAction::Select(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else { return };
+                let Some(tab) = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == *id).cloned() else {
+                    return;
+                };
+                settings.desktop_tabs.select(*id);
+                let location = settings
+                    .desktop_tabs
+                    .active
+                    .and_then(|active| settings.desktop_tabs.tabs.iter().find(|tab| tab.id == active))
+                    .unwrap_or(&tab);
+                selected = Some((location.account, location.channel, location.id));
+            }
+            DesktopTabAction::Close(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else { return };
+                if settings.desktop_tabs.close(*id) {
+                    selected = settings
+                        .desktop_tabs
+                        .active
+                        .and_then(|active| settings.desktop_tabs.tabs.iter().find(|tab| tab.id == active))
+                        .map(|tab| (tab.account, tab.channel, tab.id));
+                }
+            }
+            DesktopTabAction::Move { id, right } => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.move_one(*id, *right);
+                }
+            }
+            DesktopTabAction::CreateGroup => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    let number = settings.desktop_tabs.groups.len() + 1;
+                    if let Some(group) = settings
+                        .desktop_tabs
+                        .add_group(format!("Group {number}"), "blue".to_owned())
+                    {
+                        if let Some(active) = settings.desktop_tabs.active {
+                            settings.desktop_tabs.set_group(active, Some(group));
+                        }
+                    }
+                }
+            }
+            DesktopTabAction::ToggleGroup(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && let Some(group) = settings.desktop_tabs.groups.iter_mut().find(|group| group.id == *id)
+                {
+                    group.collapsed = !group.collapsed;
+                }
+            }
+            DesktopTabAction::Ungroup(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.ungroup(*id);
+                }
+            }
+            DesktopTabAction::CloseGroup(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && settings.desktop_tabs.close_group(*id)
+                {
+                    selected = settings
+                        .desktop_tabs
+                        .active
+                        .and_then(|active| settings.desktop_tabs.tabs.iter().find(|tab| tab.id == active))
+                        .map(|tab| (tab.account, tab.channel, tab.id));
+                }
+            }
+            DesktopTabAction::TogglePin(id) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.toggle_pin(*id);
+                }
+            }
+            DesktopTabAction::AssignActive(group) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && let Some(active) = settings.desktop_tabs.active
+                {
+                    settings.desktop_tabs.set_group(active, *group);
+                }
+            }
+            DesktopTabAction::OpenSplit { left, right } => {
+                if !self.desktop_tabs_enabled() { return; }
+                let initially_narrow = self.split_initially_narrow();
+                if self.split_tabs_eligible(*left, *right)
+                    && let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && settings.desktop_tabs.open_split(*left, *right)
+                    && let Some(tab) = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == *left)
+                {
+                    settings.desktop_tabs.split_is_narrow = initially_narrow;
+                    settings.desktop_tabs.split_narrow_right = initially_narrow;
+                    selected = Some((tab.account, tab.channel, *left));
+                }
+            }
+            DesktopTabAction::ToggleSplit => {
+                if !self.desktop_tabs_enabled() { return; }
+                let initially_narrow = self.split_initially_narrow();
+                let Some(settings) = self.machine.settings.as_ref() else { return };
+                if settings.desktop_tabs.split.is_some()
+                    && settings.desktop_tabs.active == settings.desktop_tabs.split.map(|split| split.left)
+                {
+                    if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                        settings.desktop_tabs.exit_split();
+                    }
+                } else if let Some((left, right)) = self.split_partner() {
+                    let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else { return };
+                    if settings.desktop_tabs.open_split(left, right) {
+                        settings.desktop_tabs.split_is_narrow = initially_narrow;
+                        settings.desktop_tabs.split_narrow_right = initially_narrow;
+                        if let Some(tab) = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == left) {
+                            selected = Some((tab.account, tab.channel, left));
+                        }
+                    }
+                }
+            }
+            DesktopTabAction::ExitSplit => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.exit_split();
+                }
+            }
+            DesktopTabAction::ReverseSplit => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && settings.desktop_tabs.reverse_split()
+                    && let Some(split) = settings.desktop_tabs.split
+                    && let Some(tab) = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == split.left)
+                {
+                    selected = Some((tab.account, tab.channel, split.left));
+                }
+            }
+            DesktopTabAction::FocusSplit(side) => {
+                if !self.desktop_tabs_enabled() { return; }
+                let read_target = if *side == DesktopTabSide::Right {
+                    self.machine.settings.as_ref().and_then(|settings| {
+                        let split = settings.desktop_tabs.split?;
+                        let tab = settings
+                            .desktop_tabs
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == split.right)?;
+                        let account = self.accounts.iter().find(|account| account.key == tab.account)?;
+                        let at_bottom = account
+                            .app
+                            .chat
+                            .nav
+                            .at_bottom
+                            .get(&tab.channel)
+                            == Some(&true);
+                        let at_present = account
+                            .app
+                            .messages
+                            .by_channel
+                            .get(&tab.channel)
+                            .is_some_and(|history| {
+                                history.is_loaded()
+                                    && !history.away_from_present
+                                    && history.loading_around.is_none()
+                            });
+                        (at_bottom
+                            && at_present
+                            && crate::read_state::unread(&account.app, tab.channel))
+                            .then_some((tab.account, tab.channel))
+                    })
+                } else {
+                    None
+                };
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.split_focus = *side;
+                    settings.desktop_tabs.split_narrow_right = settings.desktop_tabs.split_is_narrow
+                        && *side == DesktopTabSide::Right;
+                }
+                if let Some((key, channel)) = read_target {
+                    self.route(key, CoreEvent::User(UserAction::MarkRead(channel)), out);
+                }
+            }
+            DesktopTabAction::SetSplitRatio(ratio) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+                    settings.desktop_tabs.set_split_ratio(*ratio);
+                }
+            }
+            DesktopTabAction::SetSplitNarrow(narrow) => {
+                if !self.desktop_tabs_enabled() { return; }
+                if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut()
+                    && settings.desktop_tabs.split.is_some()
+                {
+                    settings.desktop_tabs.split_is_narrow = *narrow;
+                    settings.desktop_tabs.split_narrow_right = *narrow
+                        && settings.desktop_tabs.split_focus == DesktopTabSide::Right;
+                }
+            }
+        }
+        if let (Some(before), Some(settings)) = (before, self.machine.settings.as_ref())
+            && before != settings.desktop_tabs
+        {
+            out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(
+                settings.clone(),
+            )))));
+        }
+        self.share_machine(None, out);
+        if let Some((key, channel, _)) = selected {
+            if self.accounts.iter().any(|account| account.key == key) {
+                self.bring_to_front(key, out);
+                self.route(key, CoreEvent::User(UserAction::SelectChannel(channel)), out);
+            }
+        }
+        if begin_new
+            && let Some(key) = self.front
+        {
+            self.route(
+                key,
+                CoreEvent::User(UserAction::Switcher(crate::SwitcherAction::Open)),
+                out,
+            );
+        }
+    }
+
+    fn split_tabs_eligible(&self, left: u64, right: u64) -> bool {
+        let Some(settings) = self.machine.settings.as_ref() else {
+            return false;
+        };
+        let (Some(left), Some(right)) = (
+            settings.desktop_tabs.tabs.iter().find(|tab| tab.id == left),
+            settings.desktop_tabs.tabs.iter().find(|tab| tab.id == right),
+        ) else {
+            return false;
+        };
+        if left.account != right.account || left.channel == right.channel {
+            return false;
+        }
+        let Some(account) = self.account(left.account) else {
+            return false;
+        };
+        [left.channel, right.channel].into_iter().all(|channel_id| {
+            account.app.channels.by_id.get(&channel_id).is_some_and(|channel| {
+                matches!(
+                    channel.r#type,
+                    fluxer_proto::ChannelType::GuildText
+                        | fluxer_proto::ChannelType::GuildAnnouncement
+                        | fluxer_proto::ChannelType::AnnouncementThread
+                        | fluxer_proto::ChannelType::PublicThread
+                        | fluxer_proto::ChannelType::PrivateThread
+                        | fluxer_proto::ChannelType::Dm
+                        | fluxer_proto::ChannelType::GroupDm
+                        | fluxer_proto::ChannelType::DmPersonalNotes
+                )
+            })
+        })
+    }
+
+    fn split_partner(&self) -> Option<(u64, u64)> {
+        let settings = self.machine.settings.as_ref()?;
+        let active = settings.desktop_tabs.active?;
+        let index = settings.desktop_tabs.tabs.iter().position(|tab| tab.id == active)?;
+        settings
+            .desktop_tabs
+            .tabs
+            .iter()
+            .skip(index + 1)
+            .chain(settings.desktop_tabs.tabs[..index].iter().rev())
+            .find(|tab| self.split_tabs_eligible(active, tab.id))
+            .map(|tab| (active, tab.id))
+    }
+
+    fn split_initially_narrow(&self) -> bool {
+        self.machine.settings.as_ref().is_some_and(|settings| {
+            settings
+                .window
+                .w
+                .saturating_sub(u32::from(settings.sidebar_width))
+                .saturating_sub(120)
+                < 560
+        })
     }
 
     /// The instance an account being added starts on when nothing names one: the front
@@ -387,6 +822,39 @@ impl Client {
             if stored.accounts.is_empty() {
                 stored.last_instance = Some(instance.clone());
             }
+        }
+        let mut tabs_changed = false;
+        if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
+            let before = settings.desktop_tabs.clone();
+            settings.desktop_tabs.remove_account(key);
+            tabs_changed = before != settings.desktop_tabs;
+            if tabs_changed {
+                out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(
+                    settings.clone(),
+                )))));
+            }
+        }
+        if let Some((active_key, channel)) = self
+            .machine
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.desktop_tabs.active.and_then(|active| {
+                settings
+                    .desktop_tabs
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == active)
+                    .map(|tab| (tab.account, tab.channel))
+            }))
+            && self.accounts.iter().any(|account| account.key == active_key)
+        {
+            self.front = Some(active_key);
+            Arc::make_mut(&mut self.machine).front = Some(active_key);
+            self.route(
+                active_key,
+                CoreEvent::User(UserAction::SelectChannel(channel)),
+                out,
+            );
         }
         self.share_machine(None, out);
         self.save_accounts(out);

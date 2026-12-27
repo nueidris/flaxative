@@ -16,6 +16,7 @@ use iced::{Fill, Padding, Rectangle};
 use super::{State, browser, crumb, members, menu, notices, settings, welcome};
 use crate::Element;
 use crate::screens::main::media;
+use crate::screens::main::spaces::Spaces;
 use crate::theme::DARK;
 
 /// What the full view of the selected thread shows, as plain data.
@@ -58,19 +59,23 @@ pub fn model(app: &App) -> Option<FullViewModel> {
 
 /// Where a popout opened from `anchor` (window coordinates) goes in a window of `window`:
 /// under it, right edges aligned (`position="bottom-end"`, 8 px away), kept inside the
-/// window.
+/// window. `spaces` are those of the screen.
 fn bottom_end<'a, M: 'a>(
     content: Element<'a, M>,
     anchor: Option<Rectangle>,
     window: iced::Size,
+    spaces: Spaces,
 ) -> Element<'a, M> {
     let (top, right) = match anchor {
         Some(anchor) => (
             anchor.y + anchor.height + 8.0,
             (window.width - anchor.x - anchor.width).max(8.0),
         ),
-        // "See all threads": under the header, at the window's right.
-        None => (DARK.layout.header_height + 8.0, 16.0),
+        // "See all threads": under the header, at its right end.
+        None => (
+            spaces.over_content() + DARK.layout.header_height + 8.0,
+            spaces.after_content() + 16.0,
+        ),
     };
     // The card takes the clicks on it; the rest reaches the backdrop under it.
     container(iced::widget::opaque(content))
@@ -92,6 +97,7 @@ pub fn over<'a, M: Clone + 'a>(
     state: &'a State,
     media: &'a media::State,
     now_unix: i64,
+    spaces: Spaces,
     wrap: impl Fn(super::Message) -> M + Clone + 'a,
 ) -> Element<'a, M> {
     use crate::widgets::covered::alone;
@@ -107,7 +113,7 @@ pub fn over<'a, M: Clone + 'a>(
                 let on = on.clone();
                 move |message| on(super::Message::Browser(message))
             });
-            bottom_end(card, anchor, size)
+            bottom_end(card, anchor, size, spaces)
         });
         screen = backdrop(
             screen,
@@ -127,7 +133,7 @@ pub fn over<'a, M: Clone + 'a>(
                 let on = on.clone();
                 move |message| on(super::Message::Members(message))
             });
-            bottom_end(card, anchor, size)
+            bottom_end(card, anchor, size, spaces)
         });
         screen = backdrop(
             screen,

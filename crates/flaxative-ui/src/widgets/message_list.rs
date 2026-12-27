@@ -35,6 +35,8 @@
 //!   of the list once, when its row is in the list, as the original's `jumpFixTarget`
 //!   (#848); the list then stays there until the user scrolls.
 //! - [`MessageList::to_end`]: a request from the view to go to the end, by ticket (#418).
+//! - [`Glide`]: with [`MessageList::smooth_wheel`], the notches of a mouse wheel move the list
+//!   over the next frames, as Chromium's smooth scrolling does for the original.
 //!
 //! The rows besides messages and day separators, and the bars over the list, are
 //! [`dividers`]; the row of a group of messages from blocked users is [`blocked_group`].
@@ -52,7 +54,9 @@ use fluxer_proto::Snowflake;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
-use iced::widget::{container, text};
+use iced::time::Instant;
+pub use iced::widget::scrollable::wheel::Glide;
+use iced::widget::{container, scrollable::wheel, text};
 use iced::{Event, Length, Pixels, Point, Rectangle, Size, Vector, border, mouse};
 use time::Date;
 
@@ -76,8 +80,6 @@ const THUMB_WIDTH: f32 = 6.0;
 const THUMB_MIN_HEIGHT: f32 = 32.0;
 /// Rows built beyond each end of the viewport, so that a small scroll needs no new row.
 const OVERSCAN_ROWS: usize = 2;
-/// One notch of a mouse wheel.
-const WHEEL_LINE: f32 = 60.0;
 /// A list this close to its end counts as being at the end.
 const BOTTOM_EPSILON: f32 = 1.0;
 /// Distance between the pill and the bottom of the list.
@@ -93,7 +95,7 @@ const REVEAL_PADDING: f32 = 16.0;
 /// A row as the layout rules see it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row {
-    /// The message of the row; `None` for a day separator.
+    /// The message of the row; `None` for a day separator and the space at the list's end.
     pub id: Option<Snowflake>,
     /// Height in logical pixels.
     pub height: f32,
@@ -450,6 +452,8 @@ struct State {
     unseen: bool,
     /// The scrollbar's thumb is being dragged: how far below its top it was grabbed.
     thumb_grab: Option<f32>,
+    /// What the wheel still has to move the list ([`MessageList::smooth_wheel`]).
+    glide: Glide,
     /// The last [`MessageList::reveal`] brought into view: it is not brought there again.
     revealed: Option<(Snowflake, u64)>,
     /// The last [`MessageList::to_end`] acted on: it is not acted on again.
@@ -478,6 +482,7 @@ impl State {
             newest: None,
             unseen: false,
             thumb_grab: None,
+            glide: Glide::default(),
             revealed: None,
             to_end: 0,
         }
@@ -500,8 +505,34 @@ impl State {
         clamp_scroll(wanted, &heights, self.viewport)
     }
 
-    /// Moves the list to `scroll` because the user asked for it.
+    /// Moves the list to `scroll` because the user asked for it; a glide stops there.
     fn scroll_to(&mut self, scroll: f32) {
+        self.glide = Glide::default();
+        self.move_to(scroll);
+    }
+
+    /// Moves the list as far as its glide goes in the frame at `now`.
+    fn glide_on(&mut self, now: Instant) {
+        let step = self.glide.step(now);
+        if step == 0.0 {
+            return;
+        }
+        self.move_to(self.scroll + step);
+        let arrived = if step < 0.0 {
+            self.scroll <= 0.0
+        } else {
+            self.stick_bottom
+        };
+        if arrived {
+            self.glide = Glide::default();
+        } else if self.stick_bottom && self.glide.is_active() {
+            // A first step shorter than `BOTTOM_EPSILON` must not leave the list stuck.
+            self.stick_bottom = false;
+            self.anchor = anchor_at(&self.rows, self.scroll);
+        }
+    }
+
+    fn move_to(&mut self, scroll: f32) {
         let heights = self.heights();
         let max = max_scroll(&heights, self.viewport);
         let scroll = clamp_scroll(scroll, &heights, self.viewport);
@@ -589,6 +620,7 @@ type OnVisible<'a, Message> = Box<dyn Fn(Vec<Snowflake>) -> Message + 'a>;
 
 /// See the module documentation.
 pub struct MessageList<'a, Message> {
+    id: &'static str,
     items: Vec<MessageListItem<'a>>,
     measure: Measure<'a>,
     render: Render<'a, Message>,
@@ -602,8 +634,12 @@ pub struct MessageList<'a, Message> {
     to_end: u64,
     /// What the rows' heights depend on besides the width ([`MessageList::metrics`]).
     metrics: u64,
+    /// The space under the last row ([`MessageList::end_space`]).
+    end_space: f32,
     /// Where the list's position is kept outside the widget tree ([`MessageList::memory`]).
     memory: Option<ScrollMemory>,
+    /// Wheel notches glide ([`MessageList::smooth_wheel`]).
+    smooth_wheel: bool,
     /// The pill, then the rows built by the last layout. `Tree::children` and the layout's
     /// children are in the same order.
     children: Vec<Element<'a, Message>>,
@@ -619,6 +655,7 @@ impl<'a, Message: Clone + 'a> MessageList<'a, Message> {
         render: impl Fn(&MessageListItem<'a>) -> Element<'a, Message> + 'a,
     ) -> Self {
         Self {
+            id: ID,
             items,
             measure: Box::new(measure),
             render: Box::new(render),
@@ -629,9 +666,18 @@ impl<'a, Message: Clone + 'a> MessageList<'a, Message> {
             reveal: None,
             to_end: 0,
             metrics: 0,
+            end_space: 0.0,
             memory: None,
+            smooth_wheel: false,
             children: vec![jump_pill()],
         }
+    }
+
+    /// Sets a distinct operation id for another simultaneous message list.
+    #[must_use]
+    pub fn id(mut self, id: &'static str) -> Self {
+        self.id = id;
+        self
     }
 
     /// What the list shows (the channel). A list with another key starts at its end again.
@@ -685,12 +731,28 @@ impl<'a, Message: Clone + 'a> MessageList<'a, Message> {
         self
     }
 
+    /// Whether the notches of a mouse wheel move the list over the next frames ([`Glide`])
+    /// instead of at once. Reduced motion and fine touchpad deltas move directly.
+    #[must_use]
+    pub fn smooth_wheel(mut self, smooth: bool) -> Self {
+        self.smooth_wheel = smooth;
+        self
+    }
+
     /// What the rows' heights depend on besides the width and their content: the display
     /// settings (`message_row::layout_metrics`). When it changes, every row is measured
     /// again, once; the heights are kept from one frame to the next otherwise.
     #[must_use]
     pub fn metrics(mut self, metrics: u64) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Leaves `height` free under the last row. It scrolls with the rows: a list at its end
+    /// shows it, one scrolled up has messages there.
+    #[must_use]
+    pub fn end_space(mut self, height: f32) -> Self {
+        self.end_space = length(height);
         self
     }
 
@@ -771,6 +833,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
             state.stick_bottom = position.stick_bottom;
             state.anchor = position.anchor;
             state.scroll = position.scroll;
+            state.glide = Glide::default();
         }
         if (state.width - row_width).abs() > f32::EPSILON || state.metrics != self.metrics {
             state.width = row_width;
@@ -800,6 +863,13 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
                 Row { id, height }
             })
             .collect();
+        // No item is behind this row, so nothing is built for it.
+        if self.end_space > 0.0 {
+            state.rows.push(Row {
+                id: None,
+                height: self.end_space,
+            });
+        }
 
         let newest = state.rows.iter().rev().find_map(|row| row.id);
         let newest_changed = newest != state.newest;
@@ -817,6 +887,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         {
             state.stick_bottom = true;
             state.anchor = None;
+            state.glide = Glide::default();
         }
         // A message jumped to: the list leaves its end for it, when its row is here.
         let revealing = self
@@ -826,12 +897,14 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         if let Some(target) = revealing {
             state.revealed = Some(target);
             state.stick_bottom = false;
+            state.glide = Glide::default();
         }
         // Asked to go to the end: there, and it stays there.
         if state.to_end != self.to_end {
             state.to_end = self.to_end;
             state.stick_bottom = true;
             state.anchor = None;
+            state.glide = Glide::default();
         }
         if state.stick_bottom {
             state.unseen = false;
@@ -929,7 +1002,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
                 let pill_size = node.size();
                 node.move_to(Point::new(
                     ((row_width - pill_size.width) / 2.0).max(0.0),
-                    (state.viewport - pill_size.height - PILL_MARGIN).max(0.0),
+                    (state.viewport - self.end_space - pill_size.height - PILL_MARGIN).max(0.0),
                 ))
             }
             _ => layout::Node::new(Size::ZERO),
@@ -967,7 +1040,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         };
         let translation = Vector::new(0.0, state.scroll);
         operation.scrollable(
-            Some(&iced::widget::Id::new(ID)),
+            Some(&iced::widget::Id::new(self.id)),
             bounds,
             content,
             translation,
@@ -1074,14 +1147,32 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
             && let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && cursor.is_over(bounds)
         {
-            let down = match *delta {
-                mouse::ScrollDelta::Lines { y, .. } => -y * WHEEL_LINE,
-                mouse::ScrollDelta::Pixels { y, .. } => -y,
-            };
             let before = state.scroll;
-            state.scroll_to(before + down);
+            let (delta, discrete) = wheel::motion(*delta, false);
+            let down = delta.y;
+            if !down.is_finite() || down == 0.0 {
+                return;
+            }
+            let extent = max_scroll(&state.heights(), state.viewport);
+            if wheel::can_scroll(down, before, extent, &state.glide) {
+                if self.smooth_wheel && discrete && state.thumb_grab.is_none() {
+                    state.glide.push(down);
+                } else {
+                    state.scroll_to(before + down);
+                }
+                moved = (state.scroll - before).abs() > f32::EPSILON;
+                handled = true;
+            }
+        }
+        // Before the reports below, so that they are about where this frame shows the list.
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let before = state.scroll;
+            if self.smooth_wheel {
+                state.glide_on(*now);
+            } else if state.glide.is_active() {
+                state.scroll_to(before + state.glide.pending());
+            }
             moved = (state.scroll - before).abs() > f32::EPSILON;
-            handled = true;
         }
 
         if handled {
@@ -1092,6 +1183,10 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for MessageList<'_, 
         }
         if moved {
             shell.invalidate_layout();
+        }
+        // Also when a glide did not move: iced sends a frame's `RedrawRequested` again after a
+        // layout change, and only what the last one asked for counts.
+        if moved || state.glide.is_active() {
             shell.request_redraw();
         }
         if let Some(message) = &self.on_reach_top {

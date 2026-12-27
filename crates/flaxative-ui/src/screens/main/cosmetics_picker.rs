@@ -1259,7 +1259,7 @@ fn tile<'a>(cx: Context<'_>, item: &PickerItem, selected: bool) -> Element<'a, M
             .width(TILE_WIDTH)
             .height(TILE_HEIGHT)
             .content_fit(iced::ContentFit::Cover)
-            .border_radius(TILE_RADIUS)
+            .border_radius(crate::theme::view_corner(TILE_RADIUS))
             .into(),
         // "None", and a banner whose picture has not loaded: the empty tile.
         None => container(text(String::new()))

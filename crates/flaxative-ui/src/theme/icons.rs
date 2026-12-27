@@ -465,6 +465,8 @@ icons! {
     /// `NativeWindowControls.tsx`); its other buttons are [`IconName::MinusBold`],
     /// [`IconName::CopySimpleBold`] and [`IconName::X`].
     SquareBold => "square-bold",
+    /// Everything about polls (`ChartBarHorizontalIcon`), drawn for this client.
+    Poll => "poll",
 }
 
 /// The icon of a channel row, header or chip (`getIcon`,

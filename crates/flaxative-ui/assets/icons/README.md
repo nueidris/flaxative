@@ -33,3 +33,5 @@ from Google's Material icons), its path unchanged, scaled from its 24×24 grid o
 (`fluxer_app/src/features/ui/components/icons/BlueskyIcon.tsx`, AGPL-3.0-or-later, as the rest of
 the fork), its 600×530 path scaled by 256/600 and centred onto the 256×256 grid, in its own
 colour (`#1185fe`, not `currentColor`): draw it without an svg colour style.
+`poll.svg` is not a Phosphor icon either: it is a horizontal bar chart drawn for this client, in
+the place of Phosphor's `ChartBarHorizontal`.

@@ -2538,6 +2538,23 @@ impl World {
         Value::Array(entries)
     }
 
+    /// `GET /channels/{c}/messages/{m}`, with the user's bookmark when `with_saved`.
+    pub(crate) fn message(
+        &self,
+        channel: Snowflake,
+        id: Snowflake,
+        with_saved: bool,
+    ) -> Result<Value> {
+        let mut mutable = self.lock();
+        let mut message = Self::find_mut(&mut mutable, channel, id)
+            .ok_or_else(unknown_message)?
+            .clone();
+        if with_saved {
+            message["saved"] = json!(mutable.chat.saved.contains(&id));
+        }
+        Ok(message)
+    }
+
     /// `POST /users/@me/saved-messages` (204; `SAVED_MESSAGE_CREATE` carries the message).
     pub(crate) fn save_message(&self, body: &Value) -> Result<()> {
         let id = snowflake(&body["message_id"]).ok_or_else(unknown_message)?;

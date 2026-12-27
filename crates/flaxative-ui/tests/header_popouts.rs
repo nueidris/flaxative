@@ -156,7 +156,7 @@ fn pins_and_inbox_open_under_their_buttons() {
         let mut inbox = app.clone();
         inbox.apply(CoreEvent::User(UserAction::OpenInbox(InboxTab::Bookmarks)));
         inbox.apply(CoreEvent::Api(ApiResult::SavedMessages {
-            before: None,
+            id: inbox.chat.inbox.loading.expect("a request"),
             items: Vec::new(),
         }));
         let local = local_for(&inbox);
@@ -269,4 +269,20 @@ fn header_beside_the_thread_panel_keeps_the_name() {
             "{window:?}: the name is drawn whole: {name:?}"
         );
     }
+}
+
+#[test]
+fn compact_header_search_popout_is_aligned_with_collapsed_control() {
+    let app = channel_app(false);
+    let mut local = local_for(&app);
+    local.account.search.suggesting = true;
+    let size = Size::new(900.0,600.0);
+    let mut harness = Harness::sized(size);
+    let model = main::model_with(&app, &local.member_list);
+    let mut frame = harness.frame(main::view(&model, &main::RailModel::solo(&app), &local, &app));
+    let filter = harness.placed(&mut frame).into_iter()
+        .find(|(label, _)| label == "from:").expect("search suggestions").1;
+    let right = size.width - EDGE - TOOL - 12.0;
+    assert!(filter.x < right && filter.x > right - search::suggestions::WIDTH - EDGE, "{filter:?}");
+    assert!(filter.x + filter.width <= right, "suggestion lies under the actual compact search, not the inbox");
 }

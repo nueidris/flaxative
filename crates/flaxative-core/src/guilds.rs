@@ -162,6 +162,7 @@ impl GuildRecord {
                 joined_at: None,
                 unavailable: true,
                 roles: Vec::new(),
+                self_assignable_role_sections: Vec::new(),
                 channels: Vec::new(),
                 emojis: Vec::new(),
                 stickers: Vec::new(),

@@ -29,12 +29,18 @@
 //! - [`color_field`]: the role editor's colour field and its picker (`ColorPickerField`).
 //! - [`game_icon`]: a game's square icon, or a controller glyph tile of the same size (the
 //!   member list's Activity cards and the profile card).
+//! - [`glass`]: what is behind a popup, blurred, where a CSS theme asks for it.
 //! - [`form`]: the rows of a settings form (section, labelled value, switch, radios,
 //!   dropdown, searchable select), shared by the user and the community settings.
 //! - [`context_menu`]: the right-click menu (`features/ui/action_menu/ContextMenu.module.css`).
+//! - [`panel`]: a large area of the client that a CSS theme can restyle.
 //! - [`qr`]: a QR code drawn as quads, never an image (the two-factor set-up).
 //! - [`modal`]: a card over a dimmed backdrop, closed by the backdrop and Escape
 //!   (`features/app/components/dialogs/Modal.module.css`).
+//! - [`settings_shell`]: the settings dialog without its content: the sizes of the original's
+//!   card, its opaque sidebar and page, and the page's centred column
+//!   (`features/app/components/dialogs/shared/SettingsModalLayout.module.css`).
+//! - [`sideways`]: a mouse wheel that scrolls a row (the community rail across the screen).
 //! - [`skeleton`]: the static placeholder of a member row the client does not hold yet (a
 //!   circle and two bars of seeded widths; member list ranges, #195).
 //! - [`slider`]: the mini percent slider with its 100 % detent (`features/ui/components/Slider.tsx`),
@@ -51,11 +57,13 @@
 //! - [`tooltip`]: the web app's tooltip card (`features/ui/tooltip/Tooltip.module.css`).
 //! - [`tri_state`]: a permission's Deny / Neutral / Allow buttons (`PermissionStateButtons`).
 //! - [`speaking_ring`]: the green ring around the avatar of somebody who is speaking.
+//! - [`user_tag`]: the "BOT" badge after a name, in messages and in the member list.
 //! - [`video`]: the latest frame of a `FrameBus` key, drawn by a wgpu shader (screen share).
 //! - [`video_player`]: the video player of attachments, embeds, the lightbox and
 //!   fullscreen, and GIFVs (Text chat 67).
 //! - [`voice_state_icons`]: camera, muted, deafened and live, at the end of a voice
 //!   participant's row.
+//! - [`wallpaper`]: the pictures a CSS theme puts behind the client.
 //! - [`width_switch`]: one of two layouts by the width it is given (a container query).
 //! - [`window_corners`]: the window's rounded outer corners under the client's title bar,
 //!   cut by a mask drawn last (#1500).
@@ -81,6 +89,7 @@ pub mod focus_ring;
 pub mod form;
 // Game icons (client plan Task 6): the member row's and the profile card's game icon tile.
 pub mod game_icon;
+pub mod glass;
 pub mod group_avatar;
 pub mod inline_flow;
 pub mod key_press;
@@ -92,6 +101,7 @@ pub mod message_list;
 pub mod message_row;
 pub mod modal;
 pub mod nameplate;
+pub mod panel;
 pub mod popout;
 // The two-factor set-up's QR code (Settings plan Task 16).
 pub mod qr;
@@ -99,6 +109,8 @@ pub mod reorder;
 pub mod resizable_split;
 pub mod rich_text;
 pub mod round_image;
+pub mod settings_shell;
+pub mod sideways;
 // Member list ranges 7 (#195): the placeholder of a member row not loaded yet.
 pub mod skeleton;
 pub mod slider;
@@ -107,12 +119,15 @@ pub mod stateful;
 pub mod tag_chip;
 pub mod text_input;
 pub mod text_selection;
+mod texture;
 pub mod title_bar;
 pub mod tooltip;
 pub mod tri_state;
 pub mod trim_waveform;
+pub mod user_tag;
 pub mod video;
 pub mod video_player;
 pub mod voice_state_icons;
+pub mod wallpaper;
 pub mod width_switch;
 pub mod window_corners;

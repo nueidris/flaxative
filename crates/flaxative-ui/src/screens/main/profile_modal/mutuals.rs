@@ -96,7 +96,7 @@ pub fn places<'a>(model: &ProfileModalModel, media: &media::State) -> Element<'a
                     Some(handle) => image(handle)
                         .width(ICON)
                         .height(ICON)
-                        .border_radius(ICON / 2.0)
+                        .border_radius(crate::theme::view_corner(ICON / 2.0))
                         .into(),
                     None => acronym_disc(name, 0),
                 };

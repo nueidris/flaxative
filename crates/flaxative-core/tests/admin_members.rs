@@ -22,7 +22,10 @@ use flaxative_core::{
     ApiRequest, ApiResult, App, Auth, CoreConfig, CoreError, CoreEvent, Effect, EffectId,
     UserAction,
 };
-use fluxer_proto::models::{BanCreateRequest, MemberUpdateRequest, UserProfileResponse};
+use fluxer_proto::models::{
+    BanCreateRequest, MemberUpdateRequest, SelfAssignableRole, SelfAssignableRoleSection,
+    UserProfileResponse, guild_features,
+};
 use fluxer_proto::{
     GatewayEvent, GuildMember, GuildReadyData, LoginResponse, Permissions, ReadyPayload, Snowflake,
     Timestamp, WellKnown,
@@ -359,6 +362,146 @@ fn toggle_role_reverts_on_failure() {
         AdminAction::DismissError,
     )));
     assert!(app.admin.error.is_none());
+}
+
+#[test]
+fn self_assignable_role_picker_obeys_feature_and_required_role_gate() {
+    let mut app = app_as(Actor::Member);
+    let record = app.guilds.by_id.get_mut(&GUILD).expect("guild");
+    record
+        .guild
+        .features
+        .push(guild_features::SELF_ASSIGNABLE_ROLES_ENABLED.to_owned());
+    record.guild.self_assignable_role_sections = vec![SelfAssignableRoleSection {
+        id: Snowflake(1_533_500_000_000_000_010),
+        content: "Choose access".to_owned(),
+        roles: vec![SelfAssignableRole {
+            id: BELOW,
+            description: "Read updates".to_owned(),
+        }],
+        max_roles: Some(1),
+        required_role_ids: vec![ACTOR_ROLE],
+    }];
+
+    let choices = members::self_assignable_roles_menu(&app, GUILD, ME);
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0][0].enabled);
+    assert!(!choices[0][0].checked);
+    let (id, request) = only_api(&member_action(
+        &mut app,
+        MemberAction::ToggleSelfAssignableRole {
+            guild_id: GUILD,
+            role_id: BELOW,
+        },
+    ));
+    assert!(matches!(
+        request,
+        ApiRequest::AddOwnMemberRole {
+            guild_id: GUILD,
+            user_id: ME,
+            role_id: BELOW
+        }
+    ));
+    assert!(members::self_assignable_roles_menu(&app, GUILD, ME)[0][0].checked);
+    app.apply(CoreEvent::Api(ApiResult::MemberRoleAdded {
+        guild_id: GUILD,
+        user_id: ME,
+        role_id: BELOW,
+    }));
+    let mut updated = member(&app, ME);
+    updated.roles.push(BELOW);
+    member_update(&mut app, &updated);
+    assert!(members::self_assignable_roles_menu(&app, GUILD, ME)[0][0].checked);
+
+    let record = app.guilds.by_id.get_mut(&GUILD).expect("guild");
+    record
+        .members
+        .get_mut(&ME)
+        .expect("own member")
+        .roles
+        .clear();
+    assert!(!members::self_assignable_roles_menu(&app, GUILD, ME)[0][0].enabled);
+    no_api(&member_action(
+        &mut app,
+        MemberAction::ToggleSelfAssignableRole {
+            guild_id: GUILD,
+            role_id: BELOW,
+        },
+    ));
+    let _ = id;
+}
+
+#[test]
+fn single_role_section_keeps_alternative_choices_enabled_for_server_replacement() {
+    let mut app = app_as(Actor::Member);
+    let record = app.guilds.by_id.get_mut(&GUILD).expect("guild");
+    record
+        .guild
+        .features
+        .push(guild_features::SELF_ASSIGNABLE_ROLES_ENABLED.to_owned());
+    record.guild.self_assignable_role_sections = vec![SelfAssignableRoleSection {
+        id: Snowflake(1_533_500_000_000_000_011),
+        content: "Choose one".to_owned(),
+        roles: vec![
+            SelfAssignableRole { id: BELOW, description: String::new() },
+            SelfAssignableRole { id: EQUAL_HIGHER_ID, description: String::new() },
+        ],
+        max_roles: Some(1),
+        required_role_ids: Vec::new(),
+    }];
+    record.members.get_mut(&ME).expect("own member").roles.push(BELOW);
+
+    let choices = members::self_assignable_roles_menu(&app, GUILD, ME);
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0][0].checked);
+    assert!(choices[0][1].enabled, "the API replaces the previously selected role");
+    let (id, request) = only_api(&member_action(
+        &mut app,
+        MemberAction::ToggleSelfAssignableRole {
+            guild_id: GUILD,
+            role_id: EQUAL_HIGHER_ID,
+        },
+    ));
+    assert!(matches!(request, ApiRequest::AddOwnMemberRole { role_id: EQUAL_HIGHER_ID, .. }));
+
+    let pending = members::self_assignable_roles_menu(&app, GUILD, ME);
+    assert!(!pending[0][0].checked, "the pending replacement clears the previous choice");
+    assert!(pending[0][1].checked, "the pending addition is the optimistic selection");
+    assert!(!pending[0][0].enabled && !pending[0][1].enabled);
+
+    no_api(&member_action(
+        &mut app,
+        MemberAction::ToggleSelfAssignableRole {
+            guild_id: GUILD,
+            role_id: BELOW,
+        },
+    ));
+    assert_eq!(
+        members::self_assignable_roles_menu(&app, GUILD, ME)[0]
+            .iter()
+            .filter(|choice| choice.enabled)
+            .count(),
+        0,
+        "a stale action cannot start another request in the pending section",
+    );
+    app.apply(failed(id, None, "rejected"));
+    let restored = members::self_assignable_roles_menu(&app, GUILD, ME);
+    assert!(restored[0][0].checked && !restored[0][1].checked);
+    assert!(restored[0][1].enabled);
+    let (_, request) = only_api(&member_action(&mut app, MemberAction::ToggleSelfAssignableRole {
+        guild_id: GUILD, role_id: EQUAL_HIGHER_ID,
+    }));
+    assert!(matches!(request, ApiRequest::AddOwnMemberRole { .. }));
+    app.apply(CoreEvent::Api(ApiResult::MemberRoleAdded {
+        guild_id: GUILD, user_id: ME, role_id: EQUAL_HIGHER_ID,
+    }));
+    let mut updated = member(&app, ME);
+    updated.roles.retain(|role| *role != BELOW);
+    updated.roles.push(EQUAL_HIGHER_ID);
+    member_update(&mut app, &updated);
+    let accepted = members::self_assignable_roles_menu(&app, GUILD, ME);
+    assert!(!accepted[0][0].checked && accepted[0][1].checked);
+    assert!(accepted[0][0].enabled && accepted[0][1].enabled);
 }
 
 #[test]

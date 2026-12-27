@@ -25,7 +25,7 @@ const HEADER_FEATURES: &str = "X-Fluxer-Features";
 const HEADER_CAPABILITIES: &str = "X-Fluxer-Capabilities";
 const HEADER_INSTALLATION_ID: &str = "X-Fluxer-Client-Installation-ID";
 /// Feature flags the Electron client announces; the server shapes payloads by them.
-const FEATURES: &str = "view_channel_members_permission,channel_threads";
+const FEATURES: &str = "view_channel_members_permission,channel_threads,polls";
 const CAPABILITIES: &str = "guild_visits";
 
 /// The identity check's token: sent on the sudo-capable requests, and set by the server on the
@@ -376,6 +376,7 @@ impl ApiClient {
     ) -> Result<(Vec<u8>, HeaderMap)> {
         self.execute_failure(request, retry, None)
             .await
+            .map(|(body, headers, _)| (body, headers))
             .map_err(|failure| failure.error)
     }
 
@@ -388,6 +389,7 @@ impl ApiClient {
     ) -> Result<(Vec<u8>, HeaderMap)> {
         self.execute_failure(request, retry, None)
             .await
+            .map(|(body, headers, _)| (body, headers))
             .map_err(|failure| failure.error.with_sudo_fields(&failure.fields))
     }
 
@@ -399,11 +401,23 @@ impl ApiClient {
         retry: Retry,
         max: usize,
     ) -> Result<T> {
-        let (body, _) = self
+        self.execute_json_limited_with_status(request, retry, max)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`ApiClient::execute_json_limited`], also returning the successful HTTP status.
+    pub(crate) async fn execute_json_limited_with_status<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        retry: Retry,
+        max: usize,
+    ) -> Result<(T, u16)> {
+        let (body, _, status) = self
             .execute_failure(request, retry, Some(max))
             .await
             .map_err(|failure| failure.error)?;
-        Ok(serde_json::from_slice(&body)?)
+        Ok((serde_json::from_slice(&body)?, status))
     }
 
     /// [`ApiClient::execute_json`] for a form whose refusals are shown field by field: a 400
@@ -415,7 +429,7 @@ impl ApiClient {
         retry: Retry,
     ) -> Result<Result<T, Vec<ApiFieldError>>> {
         match self.execute_failure(request, retry, None).await {
-            Ok((body, _)) => Ok(Ok(serde_json::from_slice(&body)?)),
+            Ok((body, _, _)) => Ok(Ok(serde_json::from_slice(&body)?)),
             Err(Failure { fields, .. }) if !fields.is_empty() => Ok(Err(fields)),
             Err(failure) => Err(failure.error),
         }
@@ -430,7 +444,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
     ) -> Result<T> {
-        let (body, _) = self
+        let (body, _, _) = self
             .execute_failure(request, retry, None)
             .await
             .map_err(|failure| failure.error.with_fields(failure.fields))?;
@@ -457,7 +471,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         // A copy for each captcha retry; `None` for a body that cannot be cloned (a stream),
         // which no endpoint here sends.
         let template = request.try_clone();
@@ -491,7 +505,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         let second = match retry {
             Retry::Once => request.try_clone(),
             Retry::Never => None,
@@ -519,7 +533,7 @@ impl ApiClient {
         &self,
         request: RequestBuilder,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         // A copy of the request for the observer; only made when there is one.
         let observed = match &self.observer {
             Some(_) => request.try_clone().and_then(|copy| copy.build().ok()),
@@ -549,7 +563,7 @@ impl ApiClient {
             });
         }
         if status.is_success() {
-            Ok((body.to_vec(), headers))
+            Ok((body.to_vec(), headers, status.as_u16()))
         } else if status.is_redirection() {
             // Only a redirect the policy refused gets here (the client sends no conditional
             // requests). Not a 401: the session is not expired and the token is kept.
@@ -611,7 +625,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
     ) -> Result<Sudo<T>> {
-        let (body, headers) =
+        let (body, headers, _) =
             self.execute_failure(request, retry, None)
                 .await
                 .map_err(|failure| {

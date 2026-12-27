@@ -99,7 +99,7 @@ pub const KEYWORDS: &[(&str, &[&str])] = &[
     // `client-developer-mode`
     ("Developer mode", &["Developer", "Debug", "Copy identifier"]),
     // `advanced-autostart`
-    ("Launch Flaxative at login", &["Automatic start", "Launch at login", "Startup", "Desktop startup", "Run at login", "Start with computer", "Boot"]),
+    (flaxative_core::product_text!("Launch ", " at login"), &["Automatic start", "Launch at login", "Startup", "Desktop startup", "Run at login", "Start with computer", "Boot"]),
     // `advanced-start-minimized`
     ("Start minimized", &["Minimize", "Startup", "Launch at login", "Tray", "Hide window", "Background"]),
     // `advanced-remember-window-state`

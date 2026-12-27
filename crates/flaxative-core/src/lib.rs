@@ -9,12 +9,17 @@
 
 pub mod admin;
 pub mod app;
+pub mod branding;
+
+/// The product name shown to people (not an application identifier).
+pub const APP_DISPLAY_NAME: &str = branding::name(cfg!(feature = "preview"));
 pub mod browser_signin;
 pub mod channel_create;
 pub mod channels;
 pub mod chat;
 pub mod client;
 pub mod cosmetics;
+pub mod desktop_tabs;
 pub mod effect;
 pub mod error;
 pub mod event;
@@ -54,6 +59,7 @@ pub mod social;
 mod start_place;
 pub mod switcher;
 pub mod template_import;
+pub mod theme_css;
 pub mod time;
 pub mod typing;
 pub mod ui;
@@ -106,7 +112,7 @@ pub use profiles::{OpenProfile, ProfileAnchor, ProfileEntry, ProfileKey, Profile
 pub use read_state::{ReadStates, has_unread_messages, mention_count, unread};
 pub use recovery::{Recovery, RecoveryAction};
 pub use registration::{Registration, RegistrationError, RegistrationForm};
-pub use session::{Auth, Session, SoundboardSupport};
+pub use session::{Auth, SelfAssignableRolesEligibility, Session, SoundboardSupport};
 pub use shell::{ShellAction, ShellCommand, ShellEvent, ShellSettings, ShellState};
 pub use typing::{TypingState, typing_users};
 pub use ui::{MainArea, UiState};

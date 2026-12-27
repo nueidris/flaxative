@@ -19,7 +19,7 @@ use flaxative_core::{
 use fluxer_proto::models::{ReadStatesAck, UserGuildSettings, UserGuildSettingsPatch};
 use fluxer_proto::{
     Channel, GatewayEvent, GuildReadyData, LoginResponse, ReadyPayload, Snowflake, Timestamp,
-    WellKnown,
+    UserSettings, WellKnown,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -254,32 +254,32 @@ fn channel_menu_items() {
     let table: [(Snowflake, &str); 7] = [
         (
             GENERAL,
-            "mark-read | invite-people copy-channel-link | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "mark-read | invite-people copy-channel-link favorite-channel | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         (
             STAFF,
-            "invite-people copy-channel-link | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "invite-people copy-channel-link favorite-channel | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         (
             NEWS,
-            "invite-people follow-channel copy-channel-link | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "invite-people follow-channel copy-channel-link favorite-channel | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         (
             HANGOUT,
-            "open-chat | invite-people copy-channel-link | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "open-chat | invite-people copy-channel-link favorite-channel | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         (
             DOCS,
-            "invite-people open-link copy-link copy-channel-link | notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "invite-people open-link copy-link copy-channel-link favorite-channel | notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         // A forum: no "Invite people" (`!channel.isThreadOnly()`).
         (
             FORUM,
-            "copy-channel-link | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
+            "copy-channel-link favorite-channel | mute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel",
         ),
         (
             LOUNGE,
-            "copy-channel-link | mute notification-settings | copy-channel-id",
+            "copy-channel-link favorite-channel | mute notification-settings | copy-channel-id",
         ),
     ];
     for (channel, expected) in table {
@@ -376,6 +376,47 @@ fn channel_menu_items() {
             assert!(!matches!(item.kind, MenuItemKind::Disabled));
         }
     }
+}
+
+#[test]
+fn favorite_channel_context_action_uses_synced_preferences_and_toggles() {
+    let mut app = app();
+    app.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(UserSettings::from(
+        json!({"synced_preferences": ""}),
+    ))));
+
+    let menu = menus::channel(&app, GENERAL);
+    assert_eq!(label(&menu, "favorite-channel"), "Add to Favorite channels");
+    let UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteChannel(added)) =
+        action(&menu, "favorite-channel").clone()
+    else {
+        panic!("favorite item writes account preferences");
+    };
+    assert!(added.favorite);
+    assert_eq!(added.channel_id, GENERAL.to_string());
+    assert_eq!(added.guild_id, GUILD.to_string());
+
+    app.apply(CoreEvent::User(UserAction::Settings(
+        flaxative_core::settings::SettingsAction::EditFavoriteChannel(added),
+    )));
+    let menu = menus::channel(&app, GENERAL);
+    assert_eq!(label(&menu, "favorite-channel"), "Remove from Favorite channels");
+    let UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteChannel(removed)) =
+        action(&menu, "favorite-channel").clone()
+    else {
+        panic!("favorite item writes account preferences");
+    };
+    assert!(!removed.favorite);
+    let mut wrong_guild = removed.clone();
+    wrong_guild.guild_id = "42".to_owned();
+    app.apply(CoreEvent::User(UserAction::Settings(
+        flaxative_core::settings::SettingsAction::EditFavoriteChannel(wrong_guild),
+    )));
+    assert_eq!(app.user_settings.queue.prefs().expect("snapshot").favorites.channels.len(), 1);
+    app.apply(CoreEvent::User(UserAction::Settings(
+        flaxative_core::settings::SettingsAction::EditFavoriteChannel(removed),
+    )));
+    assert!(app.user_settings.queue.prefs().expect("snapshot").favorites.channels.is_empty());
 }
 
 #[test]
@@ -662,7 +703,7 @@ fn mute_row_submenu_and_unmute_hint() {
     assert_eq!(
         ids(&menu),
         row(
-            "mark-read | invite-people copy-channel-link | unmute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel"
+            "mark-read | invite-people copy-channel-link favorite-channel | unmute notification-settings | edit-channel duplicate-channel | copy-channel-id | delete-channel"
         )
     );
     user(

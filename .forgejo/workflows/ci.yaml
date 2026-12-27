@@ -751,6 +751,7 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
     steps:
       - name: Dispatch release.yaml
+        if: ${{ false }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

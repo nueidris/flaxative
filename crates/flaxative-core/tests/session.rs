@@ -9,6 +9,7 @@ use flaxative_core::{
     EffectId, GatewayState, PersistOp, UserAction,
 };
 use fluxer_proto::{GatewayEvent, LoginResponse, ReadyPayload, WellKnown};
+use fluxer_proto::Snowflake;
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
@@ -16,6 +17,8 @@ const WELL_KNOWN: &str = include_str!("../../../fixtures/rest/well_known.json");
 const LOGIN_OK: &str = include_str!("../../../fixtures/rest/login_ok.json");
 const LOGIN_MFA: &str = include_str!("../../../fixtures/rest/login_mfa.json");
 const READY: &str = include_str!("../../../fixtures/gateway/ready.json");
+const EXPERIMENT_ASSIGNMENTS: &str =
+    include_str!("../../../fixtures/rest/experiment_assignments.json");
 
 const FIXTURE_TOKEN: &str = "flx_FIXTUREfixtureFIXTUREfixtureFIXTURE0";
 const FIXTURE_TICKET: &str = "fixture-mfa-ticket-0001";
@@ -84,6 +87,33 @@ fn logged_in_app() -> App {
     app.apply(CoreEvent::Api(ApiResult::Login(login_ok())));
     assert!(matches!(app.session.auth, Auth::LoggedIn { .. }));
     app
+}
+
+fn ready_fixture() -> ReadyPayload {
+    let frame: serde_json::Value = serde_json::from_str(READY).expect("ready frame");
+    serde_json::from_value(frame["d"].clone()).expect("READY fixture payload")
+}
+
+fn request_experiment_assignments(app: &mut App, ready: ReadyPayload) -> (EffectId, Snowflake) {
+    let owner_id = ready.user.id;
+    let effects = app.apply(CoreEvent::Gateway(GatewayEvent::Ready(Box::new(ready))));
+    let Some((id, req_owner)) = effects.iter().find_map(|effect| match effect {
+        Effect::Api {
+            id,
+            req: ApiRequest::FetchExperimentAssignments { owner_id },
+        } => Some((*id, *owner_id)),
+        _ => None,
+    }) else {
+        panic!("READY should ask for experiment assignments: {effects:?}");
+    };
+    assert_eq!(req_owner, owner_id);
+    (id, owner_id)
+}
+
+fn assignment_response(enabled: bool) -> fluxer_proto::models::ExperimentAssignmentsResponse {
+    let mut value: serde_json::Value = serde_json::from_str(EXPERIMENT_ASSIGNMENTS).expect("fixture");
+    value["assignments"]["self_assignable_roles"]["enabled"] = enabled.into();
+    serde_json::from_value(value).expect("experiment assignment response")
 }
 
 #[test]
@@ -448,4 +478,100 @@ fn effects_get_unique_ids() {
 
     assert_eq!(count, 5, "Discover, Login, LoginTotp, Logout, Login");
     assert_eq!(ids.len(), count, "every Api effect has its own id");
+}
+
+#[test]
+fn self_assignable_admin_gate_uses_assignment_or_guild_feature() {
+    let mut app = logged_in_app();
+    let ready = ready_fixture();
+    let (request_id, owner_id) = request_experiment_assignments(&mut app, ready);
+    assert!(!app.session.self_assignable_roles_admin_active(true));
+
+    app.apply(CoreEvent::Api(ApiResult::ExperimentAssignments {
+        request_id,
+        owner_id,
+        response: Box::new(assignment_response(true)),
+    }));
+    assert!(app.session.self_assignable_roles_admin_active(false));
+
+    app.apply(CoreEvent::User(UserAction::Logout));
+    assert!(!app.session.self_assignable_roles_admin_active(true));
+}
+
+#[test]
+fn self_assignable_gate_ignores_old_account_response_and_fails_closed() {
+    let mut app = logged_in_app();
+    let ready = ready_fixture();
+    let (old_request, old_owner) = request_experiment_assignments(&mut app, ready.clone());
+
+    let mut next_account_ready = ready.clone();
+    next_account_ready.user.id = Snowflake(old_owner.0 + 100);
+    let (new_request, new_owner) = request_experiment_assignments(&mut app, next_account_ready);
+    assert_ne!(old_request, new_request);
+    assert_ne!(old_owner, new_owner);
+
+    app.apply(CoreEvent::EffectFailed {
+        id: old_request,
+        error: CoreError::Unauthorized,
+    });
+    assert!(matches!(app.session.auth, Auth::LoggedIn { .. }));
+    assert_eq!(app.session.user().map(|user| user.id), Some(new_owner));
+
+    app.apply(CoreEvent::Api(ApiResult::ExperimentAssignments {
+        request_id: old_request,
+        owner_id: old_owner,
+        response: Box::new(assignment_response(true)),
+    }));
+    assert!(!app.session.self_assignable_roles_admin_active(true));
+
+    app.apply(CoreEvent::Api(ApiResult::ExperimentAssignments {
+        request_id: new_request,
+        owner_id: new_owner,
+        response: Box::new(assignment_response(false)),
+    }));
+    assert!(!app.session.self_assignable_roles_admin_active(false));
+    assert!(app.session.self_assignable_roles_admin_active(true));
+
+    let mut disabled_ready = ready;
+    disabled_ready.user.id = Snowflake(new_owner.0 + 100);
+    let (disabled_request, disabled_owner) = request_experiment_assignments(&mut app, disabled_ready);
+    let mut disabled = assignment_response(false);
+    disabled.assignments.self_assignable_roles.as_mut().expect("assignment").experiment_enabled = false;
+    app.apply(CoreEvent::Api(ApiResult::ExperimentAssignments {
+        request_id: disabled_request,
+        owner_id: disabled_owner,
+        response: Box::new(disabled),
+    }));
+    assert!(!app.session.self_assignable_roles_admin_active(true));
+}
+
+#[test]
+fn failed_experiment_fetch_does_not_enable_feature_guilds() {
+    let mut app = logged_in_app();
+    let ready = ready_fixture();
+    let (request_id, _) = request_experiment_assignments(&mut app, ready);
+    app.apply(CoreEvent::EffectFailed {
+        id: request_id,
+        error: CoreError::Http {
+            status: 503,
+            code: None,
+            message: "offline fixture".to_owned(),
+        },
+    });
+    assert!(!app.session.self_assignable_roles_admin_active(true));
+}
+
+#[test]
+fn missing_experiment_assignment_stays_closed_even_for_feature_guilds() {
+    let mut app = logged_in_app();
+    let ready = ready_fixture();
+    let (request_id, owner_id) = request_experiment_assignments(&mut app, ready);
+    let mut missing = assignment_response(false);
+    missing.assignments.self_assignable_roles = None;
+    app.apply(CoreEvent::Api(ApiResult::ExperimentAssignments {
+        request_id,
+        owner_id,
+        response: Box::new(missing),
+    }));
+    assert!(!app.session.self_assignable_roles_admin_active(true));
 }

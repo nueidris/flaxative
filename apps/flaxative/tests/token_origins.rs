@@ -17,7 +17,7 @@
 //!
 //! The players of a full session are opened one at a time across the whole binary and closed
 //! before the next one opens ([`Rig::play`]): `flaxative-media-playback` admits at most
-//! `MAX_PLAYERS` (8) players per process and refuses the next with `Unsupported("too many
+//! `MAX_PLAYERS` (10) players per process and refuses the next with `Unsupported("too many
 //! players")`, and this binary runs seven full sessions of three players in parallel.
 //!
 //! The worlds are the devserver's `multi_presigned` (`multi` with presigned uploads on the

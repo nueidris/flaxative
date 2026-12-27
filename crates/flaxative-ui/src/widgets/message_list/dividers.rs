@@ -15,6 +15,7 @@
 //! The texts are the desktop ones of the original (`NewMessagesBar` uses the shorter "{n}
 //! new since {time}" and "Mark read" only in its mobile layout).
 
+use flaxative_core::theme_css::Part;
 use flaxative_core::time::{TimeSettings, format};
 use iced::widget::{button, container, row, space, text};
 use iced::{Border, Center, Fill, Padding, Pixels, border};
@@ -24,6 +25,8 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::palette;
+use crate::theme::skin::surface;
+use crate::widgets::glass::OnGlass as _;
 
 /// The badge of the new-messages divider.
 pub const NEW: &str = "NEW";
@@ -233,7 +236,7 @@ pub fn jump_to_present_bar<'a, Message: Clone + 'a>(on_jump: Message) -> Element
     .padding(PILL_PADDING)
     .height(iced::Length::Shrink)
     .center_y(PILL_MIN_HEIGHT)
-    .style(|theme: &Theme| {
+    .style(surface(Part::JumpToPresent, |theme: &Theme| {
         let colors = theme.colors();
         container::Style {
             text_color: Some(colors.text_primary),
@@ -248,8 +251,11 @@ pub fn jump_to_present_bar<'a, Message: Clone + 'a>(on_jump: Message) -> Element
             },
             ..container::Style::default()
         }
-    })
-    .into()
+    }))
+    .on_glass(
+        Part::JumpToPresent,
+        crate::theme::view_theme().tokens().radii.full,
+    )
 }
 
 #[cfg(test)]

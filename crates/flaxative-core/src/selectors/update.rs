@@ -264,6 +264,9 @@ pub fn update_settings(app: &App) -> UpdateSettingsModel {
         UpdateStatus::Disabled(DisabledReason::NoPlatform) => {
             Some("Updates are not available on this platform.".to_owned())
         }
+        UpdateStatus::Disabled(DisabledReason::NoFeed) => {
+            Some("Aurora updates are not available yet.".to_owned())
+        }
         UpdateStatus::Checking { .. } => Some("Checking for updates…".to_owned()),
         UpdateStatus::UpToDate { latest, .. } => match (latest, current) {
             (Some(latest), Some(current)) if *latest < current => Some(format!(

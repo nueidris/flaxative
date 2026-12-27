@@ -74,31 +74,31 @@ pub(crate) const AVATAR_SIZE: f32 = 24.0;
 pub(crate) const ROW_GAP: f32 = 6.0;
 /// `.participantRow { border-radius: 0.375rem }`.
 pub(crate) const ROW_RADIUS: f32 = 6.0;
-/// `.participantRow { padding: 0.25rem 0.5rem }`.
+/// As in VoiceParticipantItem and GroupedVoiceParticipant, indent the content
+/// inside the hover surface. Keep the native avatar at 32 px from the panel edge.
 pub(crate) const ROW_PADDING: Padding = Padding {
     top: 4.0,
     right: 8.0,
     bottom: 4.0,
-    left: 8.0,
+    left: 24.0,
 };
 /// `.participantName { font-size: 0.875rem; line-height: 1.25rem }`.
 pub(crate) const NAME_SIZE: f32 = 14.0;
 pub(crate) const NAME_LINE_HEIGHT: f32 = 20.0;
-/// `VoiceParticipantsList .container { margin-top: 0.25rem; margin-inline-start: 1.5rem;
-/// gap: 0.125rem }`; on the right the list ends where the channel rows do.
+/// Both edges line up with the channel rows, including their pointer targets.
 const LIST_PADDING: Padding = Padding {
     top: 4.0,
     right: 8.0,
     bottom: 0.0,
-    left: 24.0,
+    left: 8.0,
 };
 const LIST_GAP: f32 = 2.0;
-/// `.devicesContainer { margin-top: 0.125rem; margin-inline-start: 1rem; gap: 0.125rem }`.
+/// Device rows have the same surface as their parent and an extra 1rem inside.
 const DEVICES_PADDING: Padding = Padding {
     top: 2.0,
     right: 0.0,
     bottom: 0.0,
-    left: 16.0,
+    left: 0.0,
 };
 /// `.iconContainer { height: 1.25rem; width: 1.25rem }`: the device icon.
 const DEVICE_ICON_SIZE: f32 = 20.0;
@@ -729,6 +729,7 @@ fn participant_view<'a>(
     streaming(
         surface(
             content,
+            ROW_PADDING,
             // `.participantRowCurrentConnection`: this client's own row, as when speaking.
             participant.speaking || current,
             participant.speaking || participant.current_user,
@@ -849,6 +850,7 @@ fn group_view<'a>(
     let head = streaming(
         surface(
             content,
+            ROW_PADDING,
             participant.speaking,
             participant.speaking || participant.current_user,
             // The user as a whole: no connection.
@@ -907,6 +909,10 @@ fn device_view<'a>(
                 .push(icons)
                 .spacing(ROW_GAP)
                 .align_y(Center),
+            Padding {
+                left: ROW_PADDING.left + 16.0,
+                ..ROW_PADDING
+            },
             speaking || current,
             speaking || current,
             move |position| Message::OpenParticipantMenu {
@@ -1498,12 +1504,13 @@ impl Widget<Message, Theme, iced::Renderer> for WithTile<'_> {
 /// `bright`, and asking for the participant menu on a right-click.
 fn surface<'a>(
     content: impl Into<Element<'a, Message>>,
+    padding: Padding,
     highlighted: bool,
     bright: bool,
     menu: impl Fn(Point) -> Message + 'a,
 ) -> Element<'a, Message> {
     Element::new(Surface {
-        content: container(content).width(Fill).padding(ROW_PADDING).into(),
+        content: container(content).width(Fill).padding(padding).into(),
         highlighted,
         bright,
         menu: Box::new(menu),

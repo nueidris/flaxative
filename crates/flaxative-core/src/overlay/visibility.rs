@@ -75,7 +75,7 @@ impl HiddenBecause {
             Self::NotInCall => "not in call",
             Self::Toggled => "hidden by the toggle shortcut",
             Self::Locked => "locked",
-            Self::Focused => "Flaxative focused",
+            Self::Focused => crate::product_text!("", " focused"),
             Self::SharingScreen => "sharing the screen",
             Self::NoGame => "no game running",
             Self::Streaming => "streaming privacy",

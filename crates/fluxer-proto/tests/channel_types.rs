@@ -1003,3 +1003,19 @@ proptest! {
         prop_assert_eq!(again.available_tags, parsed.available_tags);
     }
 }
+
+#[test]
+fn moderator_anonymous_poll_setting_is_read_leniently_and_defaults_off() {
+    let mut value = json!({"id": "42", "type": 0});
+    let missing: Channel = serde_json::from_value(value.clone()).expect("old channel");
+    assert!(!missing.moderators_see_anonymous_votes);
+
+    value["moderators_see_anonymous_votes"] = json!(true);
+    let channel: Channel = serde_json::from_value(value).expect("setting");
+    assert!(channel.moderators_see_anonymous_votes);
+    let roundtrip: Channel = serde_json::from_value(
+        serde_json::to_value(&channel).expect("write setting"),
+    )
+    .expect("read setting");
+    assert!(roundtrip.moderators_see_anonymous_votes);
+}

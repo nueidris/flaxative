@@ -5,8 +5,8 @@
 //!   ([`UpdateEvent::Started`]): the build from `debug_info::RELEASE`, `GIT_SHA` and
 //!   [`PlatformKey::current`], the capability from `flaxative_platform::update::detect_install`.
 //!   Leftover staging folders of an AppImage are swept once.
-//! - `Check`: the channel's manifest through [`UpdateHttp`] from the [`FeedBase`] (the
-//!   compiled-in `FEED_BASE`, `FLUXER_UPDATE_FEED_BASE`, or the devserver's fake feed).
+//! - `Check`: the channel's manifest through [`UpdateHttp`] from the explicit environment
+//!   override or devserver fake feed; with neither, the updater is disabled without a request.
 //! - `Download`: on a task, through the [`Installer`] the install target calls for
 //!   ([`choose_installer`]), or the manual one into Downloads; progress at most 4 times a
 //!   second; `CancelDownload` stops it and its result is dropped.
@@ -69,12 +69,12 @@ pub const DEVSERVER_BUILD_VERSION: &str = "2026.0101.1";
 /// Where the feed base came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedSource {
-    /// The compiled-in `FEED_BASE`.
-    Default,
     /// [`ENV_FEED_BASE`].
     Environment,
     /// The devserver's fake feed (`--devserver`).
     Devserver,
+    /// No Aurora feed is configured; the loopback sentinel must never be requested.
+    Unavailable,
 }
 
 /// The base URL of the channel feeds (`<base>/<channel>.json`; Velopack's
@@ -86,8 +86,8 @@ pub struct FeedBase {
 }
 
 impl FeedBase {
-    /// The devserver's feed wins (`--devserver`), then the environment's override, then
-    /// `FEED_BASE`.
+    /// The devserver's feed wins (`--devserver`), then the environment's override. No
+    /// inherited upstream feed is used for an Aurora default build.
     #[must_use]
     pub fn resolve(environment: Option<&Url>, devserver: Option<&Url>) -> FeedBase {
         match (devserver, environment) {
@@ -100,9 +100,8 @@ impl FeedBase {
                 source: FeedSource::Environment,
             },
             (None, None) => FeedBase {
-                // A constant; `feed_base_default_is_a_url` tests it.
                 url: Url::parse(FEED_BASE).expect("FEED_BASE is a URL"),
-                source: FeedSource::Default,
+                source: FeedSource::Unavailable,
             },
         }
     }
@@ -774,6 +773,9 @@ impl UpdateRuntime {
                 build_info()
             }
         });
+        let no_feed = feed.source == FeedSource::Unavailable
+            && build.version.is_some()
+            && build.platform.is_some();
         let (target, detected) = if devserver {
             (InstallTarget::Unsupported, InstallCapability::Restart)
         } else {
@@ -781,6 +783,11 @@ impl UpdateRuntime {
         };
         let (installer, capability): (Arc<dyn Installer>, _) = match installer {
             Some(chosen) => chosen,
+            // Never hand the unavailable-feed sentinel to a managed installer.
+            None if feed.source == FeedSource::Unavailable => (
+                Arc::new(ManualInstaller::new(http.clone())),
+                detected,
+            ),
             None => (
                 make_installer(
                     choose_installer(&target, detected, devserver),
@@ -798,7 +805,8 @@ impl UpdateRuntime {
             "updater ready"
         );
         let mut lock = None;
-        if let Some(running) = build.version
+        if feed.source != FeedSource::Unavailable
+            && let Some(running) = build.version
             && !devserver
             && take_lock(installer.as_ref(), &mut lock)
         {
@@ -816,6 +824,9 @@ impl UpdateRuntime {
             install_location: install_dir.as_ref().map(|dir| dir.display().to_string()),
             now_ms: now_ms(),
         }));
+        if no_feed {
+            sink(CoreEvent::Update(UpdateEvent::FeedUnavailable));
+        }
         Self {
             manual: Arc::new(ManualInstaller::new(http.clone())),
             http,
@@ -838,7 +849,11 @@ impl UpdateRuntime {
             UpdateCommand::Apply { .. } => {
                 tracing::debug!("an install is carried out by the runtime, not here");
             }
-            UpdateCommand::Keep { version } => self.installer.keep(version.as_ref()),
+            UpdateCommand::Keep { version } => {
+                if self.feed.source != FeedSource::Unavailable {
+                    self.installer.keep(version.as_ref());
+                }
+            }
             UpdateCommand::RevealDownload => match self.manual.last() {
                 Some(path) => reveal(&path),
                 None => tracing::debug!("no manual download to show"),
@@ -865,6 +880,9 @@ impl UpdateRuntime {
         version: &ReleaseVersion,
         relaunch: bool,
     ) -> Result<Prepared, UpdateError> {
+        if self.feed.source == FeedSource::Unavailable {
+            return Err(UpdateError::Feed("Aurora updates are not available yet".to_owned()));
+        }
         if !take_lock(self.installer.as_ref(), &mut self.lock) {
             return Err(UpdateError::Busy);
         }
@@ -885,6 +903,9 @@ impl UpdateRuntime {
     }
 
     fn check(&self, channel: Channel) {
+        if self.feed.source == FeedSource::Unavailable {
+            return;
+        }
         let http = self.http.clone();
         let base = self.feed.url.clone();
         let sink = Arc::clone(&self.sink);
@@ -906,6 +927,12 @@ impl UpdateRuntime {
     }
 
     fn download(&mut self, release: OfferedRelease, to: DownloadTo) {
+        if self.feed.source == FeedSource::Unavailable {
+            (self.sink)(CoreEvent::Update(UpdateEvent::Downloaded(Err(UpdateError::Feed(
+                "Aurora updates are not available yet".to_owned(),
+            )))));
+            return;
+        }
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -1120,6 +1147,58 @@ pub fn capability_words(capability: InstallCapability) -> String {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct InstallerCalls {
+        pending: std::sync::atomic::AtomicUsize,
+        download: std::sync::atomic::AtomicUsize,
+        prepare: std::sync::atomic::AtomicUsize,
+        apply: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Installer for InstallerCalls {
+        fn kind(&self) -> InstallerKind {
+            InstallerKind::Manual
+        }
+
+        fn download(
+            self: Arc<Self>,
+            _release: OfferedRelease,
+            _progress: Progress,
+            _cancel: CancelToken,
+        ) -> BoxFuture<'static, Result<DownloadedFile, UpdateError>> {
+            Box::pin(async move {
+                self.download.fetch_add(1, Ordering::SeqCst);
+                Err(UpdateError::Download("unexpected call".to_owned()))
+            })
+        }
+
+        fn pending(self: Arc<Self>) -> BoxFuture<'static, Option<DownloadedFile>> {
+            Box::pin(async move {
+                self.pending.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+        }
+
+        fn prepare(
+            &self,
+            _version: &ReleaseVersion,
+            _relaunch: bool,
+        ) -> Result<Prepared, UpdateError> {
+            self.prepare.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::Apply("unexpected call".to_owned()))
+        }
+
+        fn apply(
+            &self,
+            _version: &ReleaseVersion,
+            _relaunch: bool,
+            _args: &[OsString],
+        ) -> Result<(), UpdateError> {
+            self.apply.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::Apply("unexpected call".to_owned()))
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn openers_are_reaped() {
@@ -1132,10 +1211,10 @@ mod tests {
     }
 
     #[test]
-    fn feed_base_default_is_a_url() {
+    fn no_feed_default_is_unavailable_and_explicit_feeds_win() {
         let base = FeedBase::resolve(None, None);
         assert_eq!(base.url.as_str(), FEED_BASE);
-        assert_eq!(base.source, FeedSource::Default);
+        assert_eq!(base.source, FeedSource::Unavailable);
         let devserver = Url::parse("http://127.0.0.1:1/_update/feed").expect("url");
         let env = Url::parse("http://127.0.0.1:2/feed").expect("url");
         assert_eq!(
@@ -1145,6 +1224,98 @@ mod tests {
                 source: FeedSource::Devserver
             }
         );
+        assert_eq!(
+            FeedBase::resolve(Some(&env), None).source,
+            FeedSource::Environment
+        );
+    }
+
+    #[test]
+    fn unavailable_feed_never_checks_downloads_or_prepares_an_installer() {
+        use fluxer_proto::update::{Asset, AssetKind};
+
+        // A missing guard reaches tokio::spawn synchronously and deterministically
+        // panics here, before any queued request or mock installer could be overlooked.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        server.set_nonblocking(true).expect("nonblocking listener");
+        let url = Url::parse(&format!(
+            "http://{}/feed",
+            server.local_addr().expect("address")
+        ))
+        .expect("feed url");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Arc::new(move |event| lock(&events).push(event))
+        };
+        let installer = Arc::new(InstallerCalls::default());
+        let build = BuildInfo {
+            version: Some("2026.1113.412".parse().expect("version")),
+            channel: Channel::Nightly,
+            commit: "0123456789ab".to_owned(),
+            platform: Some(PlatformKey::LinuxX86_64),
+        };
+        let mut runtime = UpdateRuntime::start(
+            UpdateSetup {
+                feed: FeedBase {
+                    url,
+                    source: FeedSource::Unavailable,
+                },
+                devserver: true,
+                build: Some(build),
+                installer: Some((
+                    Arc::clone(&installer) as Arc<dyn Installer>,
+                    InstallCapability::Restart,
+                )),
+            },
+            sink,
+        );
+
+        runtime.execute(UpdateCommand::Check { channel: Channel::Nightly });
+        let release = OfferedRelease {
+            version: "2026.1113.413".parse().expect("version"),
+            channel: Channel::Nightly,
+            commit: "abcdef012345".to_owned(),
+            notes_url: None,
+            asset: Asset {
+                name: "Flaxative.AppImage".to_owned(),
+                url: Url::parse("http://127.0.0.1:1/asset").expect("asset url"),
+                sha256: [0; 32],
+                size: 1,
+                kind: AssetKind::AppImage,
+            },
+        };
+        runtime.execute(UpdateCommand::Download {
+            release: Box::new(release.clone()),
+            to: DownloadTo::Staging,
+        });
+        assert!(matches!(
+            runtime.prepare(&release.version, true),
+            Err(UpdateError::Feed(_))
+        ));
+
+        assert_eq!(installer.pending.load(Ordering::SeqCst), 0);
+        assert_eq!(installer.download.load(Ordering::SeqCst), 0);
+        assert_eq!(installer.prepare.load(Ordering::SeqCst), 0);
+        assert_eq!(installer.apply.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            server.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let events = lock(&events);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CoreEvent::Update(UpdateEvent::FeedUnavailable)
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            CoreEvent::Update(UpdateEvent::Checked { .. })
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CoreEvent::Update(UpdateEvent::Downloaded(Err(UpdateError::Feed(_))))
+        )));
     }
 
     #[test]

@@ -135,7 +135,7 @@ fn rows_and_states_per_model() {
     );
     let labels: Vec<_> = model.sections[0].rows.iter().map(|row| row.label).collect();
     let mut expected = vec![
-        "Launch Flaxative at login",
+        "Launch Aurora at login",
         "Start minimized",
         "Remember window size and position",
         "Show system tray icon",

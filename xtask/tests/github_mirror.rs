@@ -1,6 +1,6 @@
-//! The GitHub mirror of the releases (`tools/release/github-mirror.sh`, its README section "The
-//! GitHub mirror"): `release.yaml` copies every published build to the GitHub repository
-//! chdao/flaxative as a prerelease and keeps the 10 newest nightly prereleases there;
+//! The inherited GitHub mirror of releases (`tools/release/github-mirror.sh`). Upstream
+//! formerly copied builds to chdao/flaxative. Aurora does not publish: all publishing
+//! workflows are disabled and the offline mirror defaults to nueidris/flaxative.
 //! `promote-stable.yaml` makes a promoted one a normal release marked Latest. Here the script
 //! runs in its dry-run mode (`GH_MIRROR_DRY_RUN=1`), which prints every API call it would make
 //! and reads canned releases from `GH_MIRROR_DRY_RUN_DIR`; nothing reaches the network.
@@ -159,6 +159,37 @@ fn no_other_workflow_mirrors() {
     }
 }
 
+/// Every inherited publishing job is disabled, including jobs that run before a script.
+#[test]
+fn inherited_publishing_jobs_are_off() {
+    const OFF: &str = "if: ${{ false }}";
+    for (name, expected) in [
+        ("release.yaml", &["prepare", "linux", "linux-clean", "windows", "publish"][..]),
+        ("preview.yaml", &["prepare", "linux", "linux-clean", "windows", "publish"][..]),
+        ("promote-stable.yaml", &["promote"][..]),
+    ] {
+        let text = workflow(name);
+        let lines: Vec<&str> = text.lines().skip_while(|line| *line != "jobs:").skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with(' ') || line.starts_with('#'))
+            .collect();
+        let jobs: Vec<(usize, &str)> = lines.iter().enumerate().filter_map(|(index, line)| {
+            let key = line.strip_prefix("  ")?.strip_suffix(':')?;
+            (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                .then_some((index, key))
+        }).collect();
+        assert_eq!(jobs.iter().map(|(_, key)| *key).collect::<Vec<_>>(), expected, "{name} job inventory");
+        for (ordinal, (index, key)) in jobs.iter().enumerate() {
+            let end = jobs.get(ordinal + 1).map_or(lines.len(), |(index, _)| *index);
+            let conditions: Vec<&str> = lines[index + 1..end].iter()
+                .filter_map(|line| line.strip_prefix("    ")).filter(|line| line.starts_with("if:")).collect();
+            assert_eq!(conditions, [OFF], "{name}: {key} must remain disabled");
+        }
+    }
+    let ci = workflow("ci.yaml");
+    let (_, dispatch) = step(&ci, "Dispatch release.yaml");
+    assert_eq!(dispatch[1].trim(), OFF, "CI must not dispatch a release");
+}
+
 #[cfg(not(windows))]
 mod dry_run {
     //! `github-mirror.sh` with `GH_MIRROR_DRY_RUN=1`, the system's `bash` and `jq`.
@@ -173,8 +204,8 @@ mod dry_run {
     const VERSION: &str = "2026.1206.700";
     const TAG: &str = "native-2026.1206.700";
     const SHA: &str = "80dcd4d89dd85c7956647e726032f43d42e52533";
-    const API: &str = "https://api.github.com/repos/chdao/flaxative";
-    const UPLOADS: &str = "https://uploads.github.com/repos/chdao/flaxative";
+    const API: &str = "https://api.github.com/repos/nueidris/flaxative";
+    const UPLOADS: &str = "https://uploads.github.com/repos/nueidris/flaxative";
     const LINUX: &str = "Flaxative-2026.1206.700-linux-x86_64.AppImage";
     const WINDOWS: &str = "Flaxative-2026.1206.700-win-x64-Setup.exe";
     const NOTES: &str = "Flaxative 2026.1206.700, built from 80dcd4d.\n\nLinux: `Flaxative-2026.1206.700-linux-x86_64.AppImage`.";
@@ -713,6 +744,27 @@ mod dry_run {
         );
     }
 
+    /// Put executable tripwires first in PATH. No HTTP client, dependency check tool,
+    /// package runner, or temporary-file helper may execute before real-run refusal.
+    fn blocked_path(cmd: &mut Command, scratch: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = scratch.join("blocked-bin");
+        fs::create_dir(&bin).unwrap();
+        let marker = scratch.join("unexpected-command");
+        for program in ["curl", "wget", "gh", "git", "cargo", "jq", "mktemp", "grep"] {
+            let stub = bin.join(program);
+            fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$0\" >> \"$AURORA_BLOCKED_COMMAND_MARKER\"\nexit 97\n").unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = std::iter::once(bin).chain(
+            std::env::var_os("PATH").into_iter().flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        );
+        cmd.env("PATH", std::env::join_paths(paths).unwrap())
+            .env("AURORA_BLOCKED_COMMAND_MARKER", &marker)
+            .env_remove("BASH_ENV").env_remove("ENV");
+        marker
+    }
+
     #[test]
     fn token_is_never_echoed() {
         const SENTINEL: &str = "sentinel-token-8d41b7";
@@ -740,24 +792,60 @@ mod dry_run {
         assert!(output.status.success(), "{all}");
         assert!(!all.contains(SENTINEL), "{all}");
 
-        // For real, traced: it fails at Forgejo (a closed loopback port) before any GitHub
-        // request is made.
+        // The inherited upstream target must refuse even with a fake token. The tripwire
+        // also detects any accidental attempt to reach external tools.
         let mut real = tool("bash");
         real.arg("-x")
             .arg(&script)
             .args(["mirror", VERSION, "true"])
             .env_remove("GH_MIRROR_DRY_RUN")
             .env_remove("GH_MIRROR_DRY_RUN_DIR")
-            .env_remove("GITHUB_REPOSITORY_MIRROR")
-            .env("GITHUB_SERVER_URL", "http://127.0.0.1:9")
-            .env("GITHUB_REPOSITORY", "charles/fluxer-native")
+            .env("GITHUB_REPOSITORY_MIRROR", "chdao/flaxative")
+            .env("GITHUB_SERVER_URL", "https://invalid.example")
+            .env("GITHUB_REPOSITORY", "synthetic/repo")
             .env("GH_RELEASE_TOKEN", SENTINEL)
             .env("GITHUB_TOKEN", SENTINEL)
             .current_dir(fake.dir.path());
+        let marker = blocked_path(&mut real, fake.dir.path());
         let output = real.output().unwrap();
         let all = log(&output);
         assert!(!output.status.success(), "{all}");
         assert!(!all.contains(SENTINEL), "{all}");
         assert!(!all.contains("api.github.com"), "{all}");
+        assert!(all.contains("refusing chdao/flaxative"), "{all}");
+        assert!(!marker.exists(), "{all}: external command executed");
+    }
+
+    #[test]
+    fn real_runs_are_refused_before_external_commands() {
+        for (script, args) in [
+            ("github-mirror.sh", "prune 10"),
+            ("github-mirror.sh", "publish 2026.1206.700 assets notes.md abcdef0 true"),
+            ("github-mirror.sh", "mirror 2026.1206.700 true"),
+            ("github-mirror.sh", "promote 2026.1206.700"),
+            ("feed-swap.sh", "nightly manifest.json"),
+            ("promote-stable.sh", VERSION),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let mut cmd = tool("bash");
+            cmd.arg(workspace_root().join("tools/release").join(script))
+                .args(args.split(' '))
+                .current_dir(scratch.path())
+                .env("GITHUB_SERVER_URL", "https://invalid.example")
+                .env("GITHUB_REPOSITORY", "synthetic/repo")
+                .env("GITHUB_REPOSITORY_MIRROR", "nueidris/flaxative")
+                .env("GITHUB_TOKEN", "sentinel")
+                .env("GH_RELEASE_TOKEN", "sentinel")
+                .env("GH_MIRROR_DRY_RUN", "0")
+                .env_remove("FEED_DRY_RUN")
+                .env_remove("PROMOTE_DRY_RUN");
+            let marker = blocked_path(&mut cmd, scratch.path());
+            let output = cmd.output().unwrap();
+            let all = log(&output);
+            assert_eq!(output.status.code(), Some(1), "{script}: {all}");
+            assert!(all.contains("no approved release channel"), "{script}: {all}");
+            assert!(!all.contains("sentinel"), "{script}: token disclosed");
+            assert!(!marker.exists(), "{script}: external command executed");
+        }
     }
 }

@@ -20,13 +20,13 @@ pub mod media;
 pub mod mute;
 pub mod user;
 
-pub use channel::{category, channel, with_shift};
+pub use channel::{can_edit_channel, category, channel, with_shift};
 pub use dm::dm;
 pub use guild::{channel_list, guild};
 pub use media::{media, text_preview};
 pub use user::{
-    RelationshipButton, RelationshipButtonKind, UserMenuContext, manage_roles, profile_more,
-    relationship_button, user,
+    RelationshipButton, RelationshipButtonKind, UserMenuContext, manage_roles,
+    self_assignable_roles, profile_more, relationship_button, user,
 };
 
 /// A context menu: groups of rows, a separator between two groups
@@ -56,6 +56,34 @@ impl MenuModel {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.groups.iter().all(Vec::is_empty)
+    }
+}
+
+/// The dedicated Favorites list menu. Its Hide muted channels switch is stored in the
+/// account's synced `favorites` preferences, separate from guild sidebar notification prefs.
+#[must_use]
+pub fn favorites(app: &crate::App) -> MenuModel {
+    let Some(prefs) = app
+        .user_settings
+        .queue
+        .prefs()
+    else {
+        return MenuModel::default();
+    };
+    let hidden = prefs.favorites.hide_muted_channels;
+    MenuModel {
+        groups: vec![vec![MenuItem {
+            id: "hide-muted-channels".into(),
+            label: "Hide muted channels".to_owned(),
+            kind: MenuItemKind::Toggle {
+                checked: hidden,
+                action: crate::UserAction::Settings(
+                    crate::settings::SettingsAction::SetFavoriteHideMutedChannels(!hidden),
+                ),
+            },
+            danger: false,
+            hint: None,
+        }]],
     }
 }
 

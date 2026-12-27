@@ -10,7 +10,7 @@
 //! `push_microphone`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,16 +18,19 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use flaxative_audio::{
     AudioEngine, AudioHost, CaptureChain, CaptureProcessor, ChainConfig, Chime as EngineChime,
+    ChimePack as EngineChimePack,
     DenoiseStatus as EngineDenoise, Denoiser, DeviceInfo, Devices, EngineEvent, FRAME_LEN, Frame,
     GateConfig, GateMode, LineInputEvent, NullControl, SourceId, StreamOutput, StreamOutputChange,
 };
 use flaxative_core::CoreEvent;
+use flaxative_core::shell::notif_prefs::NotificationSound;
 use flaxative_core::voice::{
     AudioCommand, AudioDevice, AudioDevices, AudioEvent, CaptureConfig, Chime, ClipTag, Denoise,
-    DenoiseStatus, DeviceId, GateThreshold, PlaybackSource,
+    DenoiseStatus, DeviceId, GateThreshold, NotificationSoundPack, PlaybackSource,
 };
 use flaxative_voice::VoiceHandle;
 use flaxative_voice::apm::{Apm, ApmConfig};
+use flaxative_platform::CustomNotificationSounds;
 
 /// Where the runtime's events go: the store's queue.
 pub(crate) type Sink = Arc<dyn Fn(CoreEvent) + Send + Sync>;
@@ -48,6 +51,8 @@ pub(crate) struct AudioRuntime {
     /// Ends by itself once the engine, which owns the sender, is gone.
     _events: Option<JoinHandle<()>>,
     _pacer: Option<NullPacer>,
+    pack_preview_generation: Arc<AtomicU64>,
+    custom_sounds: Option<Arc<CustomNotificationSounds>>,
 }
 
 /// What the line input's thread is asked, in the order the store asked it.
@@ -67,18 +72,32 @@ enum LineMessage {
 impl AudioRuntime {
     /// Starts the engine on `host`; with `pace`, the virtual host's clock is advanced in real
     /// time (`--devserver`, `--audio-null`).
-    pub(crate) fn start(host: Arc<dyn AudioHost>, pace: Option<NullControl>, sink: Sink) -> Self {
+    pub(crate) fn start(
+        host: Arc<dyn AudioHost>,
+        pace: Option<NullControl>,
+        sink: Sink,
+        custom_sounds: Option<Arc<CustomNotificationSounds>>,
+    ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
         let engine = Arc::new(AudioEngine::start(host, events_tx));
         // The chimes are decoded on first use, which took ~60 ms of the runtime's task for
-        // the self-join chime, holding back the "Voice connected" it plays with. Decoded
-        // here instead, in the background, long before the first join.
+        // the self-join chime, holding back the "Voice connected" it plays with. Decode the
+        // existing cues and the optional pack assets here, in the background.
         let decoded = std::thread::Builder::new()
             .name("fluxer-chimes".to_owned())
             .spawn(|| {
                 for chime in EngineChime::ALL {
                     if let Err(error) = chime.clip() {
                         tracing::warn!(%error, chime = chime.name(), "a chime does not decode");
+                    }
+                    for pack in [
+                        EngineChimePack::Crystal,
+                        EngineChimePack::Cozy,
+                        EngineChimePack::Retro,
+                    ] {
+                        if let Err(error) = chime.clip_in(pack) {
+                            tracing::warn!(%error, chime = chime.name(), pack = pack.as_str(), "a packed chime does not decode");
+                        }
                     }
                 }
             });
@@ -114,6 +133,8 @@ impl AudioRuntime {
             processing: Mutex::new(None),
             _events: events,
             _pacer: pace.map(NullPacer::start),
+            pack_preview_generation: Arc::default(),
+            custom_sounds,
         }
     }
 
@@ -221,10 +242,43 @@ impl AudioRuntime {
             }
             // The clip ends now and reports its end; a tag not playing is ignored.
             AudioCommand::StopClip(tag) => self.engine.stop_clip(tag.0),
-            AudioCommand::PlayChime(chime) => self.play_chime(chime, output_percent, 1.0),
+            AudioCommand::PlayChime(chime) => {
+                self.pack_preview_generation.fetch_add(1, Ordering::Relaxed);
+                self.play_custom_first(chime, EngineChimePack::Original, output_percent, 1.0);
+            }
             // Scaled by the notification sounds' master volume (Desktop shell 14).
             AudioCommand::PlayChimeAt { chime, gain } => {
-                self.play_chime(chime, output_percent, gain);
+                self.pack_preview_generation.fetch_add(1, Ordering::Relaxed);
+                self.play_custom_first(chime, EngineChimePack::Original, output_percent, gain);
+            }
+            AudioCommand::PlayChimeInPackAt { chime, pack, gain } => {
+                self.pack_preview_generation.fetch_add(1, Ordering::Relaxed);
+                self.play_custom_first(chime, engine_pack(pack), output_percent, gain);
+            }
+            AudioCommand::PreviewNotificationSoundPack { pack, gain } => {
+                let generation = self.pack_preview_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let generation_now = Arc::clone(&self.pack_preview_generation);
+                let engine = Arc::clone(&self.engine);
+                let custom_sounds = self.custom_sounds.clone();
+                let pack = engine_pack(pack);
+                let gain = f32::from(output_percent) / 100.0 * gain;
+                tokio::task::spawn_blocking(move || {
+                    for chime in EngineChime::ALL {
+                        if generation_now.load(Ordering::Relaxed) != generation {
+                            break;
+                        }
+                        let sound = NotificationSound::of_chime(core_chime(chime));
+                        let duration = play_custom_or_pack(
+                            &engine,
+                            custom_sounds.as_deref(),
+                            sound,
+                            chime,
+                            pack,
+                            gain,
+                        );
+                        std::thread::sleep(duration + Duration::from_millis(270));
+                    }
+                });
             }
             // A device share's sound (Capture card spec §5.2): the engine answers with
             // `EngineEvent::LineInput`, which reaches the store as `AudioEvent::LineInput*`.
@@ -241,11 +295,40 @@ impl AudioRuntime {
             AudioCommand::CloseLineInput => self.send_line(LineMessage::Close),
             AudioCommand::SetLineMonitor(on) => self.send_line(LineMessage::Monitor(on)),
             AudioCommand::StopChime(chime) => {
+                self.pack_preview_generation.fetch_add(1, Ordering::Relaxed);
                 self.engine.stop_chime(engine_chime(chime));
             }
             AudioCommand::StartMicTest => self.engine.start_mic_test(),
             AudioCommand::StopMicTest => self.engine.stop_mic_test(),
         }
+    }
+
+    /// A cue's device-local custom sound takes precedence over its selected bundled pack.
+    /// Reads and decodes on the blocking pool; an unreadable stored entry is dropped and the
+    /// normal pack cue plays instead.
+    fn play_custom_first(
+        &self,
+        chime: Chime,
+        pack: EngineChimePack,
+        output_percent: u8,
+        scale: f32,
+    ) {
+        let gain = f32::from(output_percent) / 100.0 * scale;
+        let engine = Arc::clone(&self.engine);
+        let custom_sounds = self.custom_sounds.clone();
+        let sound = NotificationSound::of_chime(chime);
+        let chime = engine_chime(chime);
+        tokio::task::spawn_blocking(move || {
+            let duration = play_custom_or_pack(
+                &engine,
+                custom_sounds.as_deref(),
+                sound,
+                chime,
+                pack,
+                gain,
+            );
+            tracing::debug!(cue = sound.as_str(), duration_ms = duration.as_millis(), "notification cue played");
+        });
     }
 
     fn send_line(&self, message: LineMessage) {
@@ -261,26 +344,6 @@ impl AudioRuntime {
         if self.line.send(LineMessage::Shutdown(done)).is_ok() {
             // The thread answers once the input is closed; it is gone if it cannot.
             let _ = closed.recv();
-        }
-    }
-
-    /// Plays a bundled sound at the output volume (`output_percent`, 0–200) times `scale`.
-    fn play_chime(&self, chime: Chime, output_percent: u8, scale: f32) {
-        let gain = f32::from(output_percent) / 100.0 * scale;
-        let chime = engine_chime(chime);
-        match self.engine.play_chime(chime, gain) {
-            Ok(duration) => tracing::info!(
-                since_join_ms = flaxative_voice::trace::ms(),
-                chime = chime.name(),
-                gain,
-                duration_ms = duration.as_millis(),
-                "voice: chime played"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                chime = chime.name(),
-                "voice: a chime could not be played"
-            ),
         }
     }
 
@@ -669,6 +732,72 @@ fn engine_chime(chime: Chime) -> EngineChime {
     }
 }
 
+fn engine_pack(pack: NotificationSoundPack) -> EngineChimePack {
+    match pack {
+        NotificationSoundPack::Original => EngineChimePack::Original,
+        NotificationSoundPack::Crystal => EngineChimePack::Crystal,
+        NotificationSoundPack::Cozy => EngineChimePack::Cozy,
+        NotificationSoundPack::Retro => EngineChimePack::Retro,
+    }
+}
+
+/// The native chime corresponding to the engine's ordered registry entry (stream cues use
+/// the screen-share sound in the built-in pack registry).
+fn core_chime(chime: EngineChime) -> Chime {
+    match chime {
+        EngineChime::UserJoin => Chime::UserJoin,
+        EngineChime::UserLeave => Chime::UserLeave,
+        EngineChime::UserMove => Chime::UserMove,
+        EngineChime::Mute => Chime::Mute,
+        EngineChime::Unmute => Chime::Unmute,
+        EngineChime::Deafen => Chime::Deafen,
+        EngineChime::Undeafen => Chime::Undeafen,
+        EngineChime::VoiceDisconnect => Chime::VoiceDisconnect,
+        EngineChime::ViewerJoin => Chime::ViewerJoin,
+        EngineChime::ViewerLeave => Chime::ViewerLeave,
+        EngineChime::IncomingCall => Chime::IncomingCall,
+        EngineChime::StreamStart => Chime::ScreenShareStart,
+        EngineChime::StreamStop => Chime::ScreenShareStop,
+        EngineChime::CameraOn => Chime::CameraOn,
+        EngineChime::CameraOff => Chime::CameraOff,
+    }
+}
+
+/// Plays a local cue when it exists and decodes; an invalid persisted entry is deleted and
+/// the existing Original/Crystal/Cozy/Retro registry remains the fallback.
+fn play_custom_or_pack(
+    engine: &AudioEngine,
+    custom_sounds: Option<&CustomNotificationSounds>,
+    sound: NotificationSound,
+    chime: EngineChime,
+    pack: EngineChimePack,
+    gain: f32,
+) -> Duration {
+    if let Some(custom_sounds) = custom_sounds {
+        match custom_sounds.get(sound) {
+            Ok(Some(custom)) => match flaxative_audio::clip::decode(&custom.bytes, None) {
+                Ok(clip) => match engine.play_chime_clip(chime, clip, gain) {
+                    Ok(duration) => return duration,
+                    Err(error) => tracing::warn!(%error, cue = sound.as_str(), "custom notification cue could not be played"),
+                },
+                Err(error) => {
+                    tracing::warn!(%error, cue = sound.as_str(), "discarding an invalid stored custom notification sound");
+                    let _ = custom_sounds.delete(sound);
+                }
+            },
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, cue = sound.as_str(), "custom notification sound could not be read"),
+        }
+    }
+    match engine.play_chime_in_pack(chime, pack, gain) {
+        Ok(duration) => duration,
+        Err(error) => {
+            tracing::warn!(%error, chime = chime.name(), pack = pack.as_str(), "notification pack cue could not be played");
+            Duration::ZERO
+        }
+    }
+}
+
 fn devices_of(devices: Devices) -> AudioDevices {
     let list = |infos: Vec<DeviceInfo>| {
         infos
@@ -928,6 +1057,76 @@ pub(crate) mod tests {
         assert_eq!(throttle.offer(finished.clone(), now), Some(finished));
         let lost = AudioEvent::DeviceLost { input: true };
         assert_eq!(throttle.offer(lost.clone(), now), Some(lost));
+    }
+
+    #[test]
+    fn custom_notification_cue_uses_saved_audio_before_pack_registry() {
+        use flaxative_audio::NullHost;
+        use flaxative_platform::{CustomNotificationSounds, Paths};
+        use flaxative_core::shell::notif_prefs::NotificationSound;
+
+        let dir = tempfile::tempdir().expect("temp directory");
+        let store = CustomNotificationSounds::open(&Paths::under(dir.path()))
+            .expect("custom sound store");
+        let mut pcm = Vec::new();
+        for frame in 0..2_400_u32 {
+            let sample = (0.6 * 32_767.0 * (std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0).sin()) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&96_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        store
+            .put(NotificationSound::Mute, "custom.wav", Some("audio/wav"), &wav)
+            .expect("save cue");
+
+        let (host, output) = NullHost::new();
+        let (events, _received) = mpsc::channel();
+        let engine = AudioEngine::start(Arc::new(host), events);
+        let duration = play_custom_or_pack(
+            &engine,
+            Some(&store),
+            NotificationSound::Mute,
+            EngineChime::Mute,
+            EngineChimePack::Original,
+            0.8,
+        );
+        assert_eq!(duration, Duration::from_millis(50));
+        engine.sync();
+        for _ in 0..8 {
+            output.advance(Duration::from_millis(10));
+            engine.sync();
+        }
+        let played = output.take_output();
+        assert!(
+            flaxative_audio::level::rms(&played) > 3_000.0 / 32_768.0,
+            "the custom cue must reach the existing engine output"
+        );
+
+        store
+            .put(NotificationSound::Mute, "broken.wav", Some("audio/wav"), b"corrupt")
+            .expect("synthetic corrupt persisted record");
+        let fallback = play_custom_or_pack(
+            &engine,
+            Some(&store),
+            NotificationSound::Mute,
+            EngineChime::Mute,
+            EngineChimePack::Original,
+            0.8,
+        );
+        assert!(fallback > Duration::ZERO, "corrupt entries fall back to the pack cue");
+        assert!(store.get(NotificationSound::Mute).unwrap().is_none());
     }
 
     /// `seconds` of a speech-like signal at 48 kHz whose voiced parts have an RMS of

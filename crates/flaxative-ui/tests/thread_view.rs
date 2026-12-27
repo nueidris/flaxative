@@ -488,6 +488,40 @@ fn browser_tabs_and_sections() {
 }
 
 #[test]
+fn parent_channel_header_opens_and_toggles_thread_browser() {
+    use flaxative_ui::Local;
+    use flaxative_ui::screens::main;
+
+    let mut app = general(true);
+    let mut local = Local::default();
+    local.account.threads.browser_anchor = Some(AT);
+    let click = || main::Message::Threads(threads::Message::OpenBrowser(GENERAL));
+
+    let actions = main::update(&mut local, click(), &app);
+    same(actions.clone(), vec![UserAction::OpenThreadBrowser(GENERAL)]);
+    assert_eq!(
+        local.account.threads.browser_anchor, None,
+        "parent header opens below the header, not at the old crumb"
+    );
+    apply_all(&mut app, actions);
+    assert!(browser::model(&app).is_some());
+
+    let actions = main::update(&mut local, click(), &app);
+    same(actions.clone(), vec![UserAction::CloseThreadBrowser]);
+    apply_all(&mut app, actions);
+    assert!(browser::model(&app).is_none());
+    assert_eq!(local.account.threads.browser_anchor, None);
+
+    // The selected channel or its thread support can change before an old click arrives.
+    app.chat.threads.enabled.remove(&GUILD);
+    assert!(main::update(&mut local, click(), &app).is_empty());
+    app.chat.threads.enabled.insert(GUILD);
+    user(&mut app, UserAction::OpenThreadFull(THREAD));
+    assert_ne!(app.ui.selected_channel, Some(GENERAL));
+    assert!(main::update(&mut local, click(), &app).is_empty());
+}
+
+#[test]
 fn menu_items_match_selector() {
     let mut app = full(true);
     let mut state = threads::State::default();

@@ -809,6 +809,8 @@ fn member_row_heights() {
                 name: "ada".to_owned(),
                 status: fluxer_proto::UserStatus::Online,
                 owner: false,
+                role_color: None,
+                bot: false,
                 avatar: flaxative_core::Avatar::Default(0),
                 custom_status: custom_status.then(|| flaxative_core::presence::CustomStatusView {
                     text: Some("away".to_owned()),

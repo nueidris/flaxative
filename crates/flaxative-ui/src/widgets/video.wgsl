@@ -6,11 +6,16 @@
 // iced sets the render pass viewport to the primitive's bounds, so the quad covers clip space
 // and `view.uv` picks the part of the frame to show (all of it for `Fit::Contain`, the middle
 // for `Fit::Cover`). A mirrored draw swaps `uv_min.x` and `uv_max.x`: the left of the quad
-// samples the right of the frame.
+// samples the right of the frame. The rest of `view` is a theme's `filter` and `opacity`, and
+// leaves every other video as it is.
 
 struct View {
     uv_min: vec2<f32>,
     uv_max: vec2<f32>,
+    // The blur's standard deviation as a share of the frame's sides (`fs_blur`).
+    blur: vec2<f32>,
+    brightness: f32,
+    opacity: f32,
 };
 
 @group(0) @binding(0) var plane_y: texture_2d<f32>;
@@ -45,18 +50,54 @@ fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec3<f32> {
     return clamp(vec3<f32>(r, g, b) / 64.0, vec3<f32>(0.0), vec3<f32>(255.0));
 }
 
+fn sample_yuv(uv: vec2<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        textureSampleLevel(plane_y, planes, uv, 0.0).r,
+        textureSampleLevel(plane_u, planes, uv, 0.0).r,
+        textureSampleLevel(plane_v, planes, uv, 0.0).r,
+    );
+}
+
+// A Gaussian of 7 by 7 samples, 0.8 standard deviations apart.
+fn blurred_yuv(uv: vec2<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    var weights = 0.0;
+    for (var row = -3; row <= 3; row++) {
+        for (var column = -3; column <= 3; column++) {
+            let offset = vec2<f32>(f32(column), f32(row)) * 0.8;
+            let weight = exp(-0.5 * dot(offset, offset));
+            sum += sample_yuv(uv + offset * view.blur) * weight;
+            weights += weight;
+        }
+    }
+    return sum / weights;
+}
+
+struct BlurredOut {
+    @location(0) y: f32,
+    @location(1) u: f32,
+    @location(2) v: f32,
+};
+
+// Once for each new frame: its planes blurred into three others, which are then drawn as any
+// frame is.
+@fragment
+fn fs_blur(in: VertexOut) -> BlurredOut {
+    let yuv = blurred_yuv(in.uv);
+    return BlurredOut(yuv.x, yuv.y, yuv.z);
+}
+
 fn sample_rgb(uv: vec2<f32>) -> vec3<f32> {
-    let y = textureSample(plane_y, planes, uv).r * 255.0;
-    let u = textureSample(plane_u, planes, uv).r * 255.0;
-    let v = textureSample(plane_v, planes, uv).r * 255.0;
-    return yuv_to_rgb(y, u, v) / 255.0;
+    let yuv = sample_yuv(uv) * 255.0;
+    let rgb = yuv_to_rgb(yuv.x, yuv.y, yuv.z) / 255.0;
+    return min(rgb * view.brightness, vec3<f32>(1.0));
 }
 
 // A target whose format stores colours as they are (iced with `web-colors`, the client's
 // build): the shader writes sRGB values.
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(sample_rgb(in.uv), 1.0);
+    return vec4<f32>(sample_rgb(in.uv), view.opacity);
 }
 
 // An sRGB target encodes on write, so the shader hands it linear values.
@@ -68,5 +109,5 @@ fn fs_main_srgb(in: VertexOut) -> @location(0) vec4<f32> {
         c / 12.92,
         c <= vec3<f32>(0.04045),
     );
-    return vec4<f32>(linear, 1.0);
+    return vec4<f32>(linear, view.opacity);
 }

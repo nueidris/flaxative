@@ -552,6 +552,7 @@ mod drawn {
                     custom: None,
                     game: None,
                     chip: None,
+                    bot: false,
                 },
                 member_list::PLAIN_ROW_HEIGHT,
             ),
@@ -563,6 +564,7 @@ mod drawn {
                     custom: None,
                     game: None,
                     chip: None,
+                    bot: false,
                 },
                 member_list::PLAIN_ROW_HEIGHT,
             ),
@@ -574,6 +576,7 @@ mod drawn {
                     custom: Some(&custom),
                     game: None,
                     chip: None,
+                    bot: false,
                 },
                 member_list::PLAIN_ROW_HEIGHT,
             ),
@@ -585,6 +588,7 @@ mod drawn {
                     custom: None,
                     game: Some(block.name.as_str()),
                     chip: None,
+                    bot: false,
                 },
                 // The name (20) and the game's line (14), the padding (8).
                 42.0,
@@ -865,6 +869,7 @@ mod drawn {
                         custom: None,
                         game: None,
                         chip: None,
+                        bot: false,
                     };
                     let dimming = nameplate::dimming_at(
                         14.5,

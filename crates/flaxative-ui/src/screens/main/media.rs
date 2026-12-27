@@ -101,6 +101,59 @@ pub enum Hovered {
     PersonalBanner,
 }
 
+/// Whether entering or leaving this target can change the window's wanted image set.
+/// Purely visual hover effects (highlighted activity cards, voice-row badges) need only the
+/// normal widget redraw; they don't need a full screen model and image demand pass.
+#[must_use]
+pub fn hover_changes_wanted(target: Hovered) -> bool {
+    matches!(
+        target,
+        Hovered::Guild(_)
+            | Hovered::Banner
+            | Hovered::Message(_)
+            | Hovered::Member(_)
+            | Hovered::MemberRow(_)
+            | Hovered::Dm(_)
+            | Hovered::RailDm(_)
+            | Hovered::UserArea
+            | Hovered::ProfileBanner
+            | Hovered::Nameplate(_)
+            | Hovered::PersonalBanner
+    )
+}
+
+/// Whether a hover transition changes media demand, including the animation that the old
+/// target may stop when a new target takes its place.
+#[must_use]
+pub fn hover_transition_changes_wanted(previous: Option<Hovered>, target: Hovered) -> bool {
+    hover_changes_wanted(target) || previous.is_some_and(hover_changes_wanted)
+}
+
+/// Local pointer motion still runs the normal update and draw. Only skip the
+/// window-wide scans when neither the requested media nor camera set can change.
+pub(crate) fn requires_scan(previous: Option<Hovered>, event: &super::Message) -> bool {
+    use super::{Message, media_viewer, messages, threads};
+    use crate::widgets::{rich_text, text_selection};
+
+    match event {
+        Message::Hover(target) | Message::Unhover(target) => {
+            hover_transition_changes_wanted(previous, *target)
+        }
+        Message::MediaViewer(media_viewer::Message::DragTo(_)) => false,
+        Message::Messages(chat)
+        | Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(chat))) => {
+            !matches!(
+                chat,
+                messages::Message::RichText {
+                    event: rich_text::Message::Select(text_selection::Event::Drag(_)),
+                    ..
+                }
+            )
+        }
+        _ => true,
+    }
+}
+
 /// How long the pointer rests on a member list row, the list still, before its banner's
 /// animation is asked for (UI review finding 4): a wheel scroll moves rows under a still
 /// pointer, and each row passed would otherwise start a download and a decode.
@@ -111,6 +164,7 @@ pub const BANNER_DWELL: Duration = Duration::from_millis(200);
 pub struct State {
     pub images: Images,
     pub hovered: Option<Hovered>,
+    guild_corners: Vec<GuildCorner>,
     /// The window's animation clock: time since the shell started.
     pub elapsed: Duration,
     /// [`State::elapsed`] when the hover began, so a hovered animation starts at its first
@@ -152,6 +206,8 @@ pub struct State {
     /// The soundboard's animations asked for and not dropped since
     /// ([`State::retain_soundboard_animations`]).
     soundboard_animations: std::collections::HashSet<Url>,
+    /// Local rail expansion belongs to the account, even for a background group.
+    pub(crate) expanded_folders: std::collections::HashSet<(flaxative_core::AccountKey, i64)>,
     /// The scale factor of the window's monitor, as iced last reported it (`Rescaled`, and
     /// asked when the window opens); `None` before (taken as 1). With the zoom it decides the
     /// size banners are decoded at ([`banner_scale`]).
@@ -159,6 +215,8 @@ pub struct State {
     /// The window's height in the UI's logical pixels, as iced last reported it (opened,
     /// resized); `None` before. The guild banner is at most 30 % of it (#208).
     pub window_height: Option<f32>,
+    /// The window's width in the UI's logical pixels, for the responsive Friends sidebar.
+    pub window_width: Option<f32>,
     /// The flag banners' rasters (flag banners, #1528): those of the member list's rows near
     /// its viewport and the picker's samples, made on each request pass ([`prepare_flags`]),
     /// at most `flag_banner::raster::MAX_TEXTURES`.
@@ -180,7 +238,64 @@ struct ReactionHover {
     since: Duration,
 }
 
+/// GuildsLayout.module.css transitions border-radius over 70ms ease-out.
+#[derive(Clone, Copy, Debug)]
+struct GuildCorner {
+    id: Snowflake,
+    start: Duration,
+    from: f32,
+    to: f32,
+}
+
+impl GuildCorner {
+    fn progress(self, now: Duration) -> f32 {
+        (now.saturating_sub(self.start).as_secs_f32() / 0.070).min(1.0)
+    }
+
+    fn value(self, now: Duration) -> f32 {
+        let t = flaxative_core::theme_css::Easing::EaseOut.at(self.progress(now));
+        self.from + (self.to - self.from) * t
+    }
+}
+
 impl State {
+    pub(crate) fn transition_guild(&mut self, previous: Option<Hovered>, reduced: bool) {
+        if reduced {
+            self.guild_corners.clear();
+            return;
+        }
+        let now = self.elapsed;
+        self.guild_corners
+            .retain(|corner| corner.progress(now) < 1.0);
+        for (target, to) in [(previous, 0.0), (self.hovered, 1.0)] {
+            if let Some(Hovered::Guild(id)) = target {
+                let from = self.guild_corner(id, previous == target);
+                self.guild_corners.retain(|corner| corner.id != id);
+                self.guild_corners.push(GuildCorner {
+                    id,
+                    start: now,
+                    from,
+                    to,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn guild_corner(&self, id: Snowflake, hovered: bool) -> f32 {
+        self.guild_corners
+            .iter()
+            .find(|corner| corner.id == id && corner.progress(self.elapsed) < 1.0)
+            .map_or(if hovered { 1.0 } else { 0.0 }, |corner| {
+                corner.value(self.elapsed)
+            })
+    }
+
+    pub(crate) fn guild_animating(&self) -> bool {
+        self.guild_corners
+            .iter()
+            .any(|corner| corner.progress(self.elapsed) < 1.0)
+    }
+
     /// The pointer entered the pill of custom emoji `emoji` under `message` (or its tooltip
     /// opened).
     pub fn hover_reaction(&mut self, message: Snowflake, emoji: Snowflake) {
@@ -217,6 +332,7 @@ impl State {
 
     /// Nothing is hovered (the window lost the focus, `useHover.ts:56-75`).
     pub fn unhover_all(&mut self) {
+        self.guild_corners.clear();
         self.hovered = None;
         self.reaction = None;
         self.row = None;
@@ -580,6 +696,12 @@ pub fn motion(app: &App) -> flaxative_core::settings::accessibility::Motion {
     flaxative_core::selectors::settings_pages::motion(app, system_reduced_motion())
 }
 
+/// Shared wheel animation preference for the ordinary and virtual scrolling entrypoints.
+#[must_use]
+pub fn smooth_scrolling(app: &App) -> bool {
+    flaxative_core::selectors::settings_pages::smooth_scrolling(app, system_reduced_motion())
+}
+
 /// Whether motion is reduced (the system's setting while syncing, else "Reduce motion").
 #[must_use]
 pub fn reduced_motion(app: &App) -> bool {
@@ -752,6 +874,27 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
             }
         }
     }
+    // Only drawn guild rows in avatars mode demand these short-lived, still images.
+    for section in &model.sidebar.sections {
+        let collapsed = section
+            .category_id
+            .is_some_and(|id| flaxative_core::notif_settings::is_collapsed(app, id));
+        for channel in &section.channels {
+            if collapsed
+                && !channel.visible_when_collapsed(
+                    crate::theme::icons::is_voice(channel.icon)
+                        && super::voice_participants::client_in(app, channel.id),
+                )
+            {
+                continue;
+            }
+            if let Some(indicator) = &channel.typing {
+                for avatar in &indicator.avatars {
+                    add_avatar(avatar, false);
+                }
+            }
+        }
+    }
     // The open "Select friends" modal's friends.
     if let Some(picker) = super::dms::friend_picker::model(app, &local.account.dms.query) {
         for avatar in super::dms::friend_picker::avatars(&picker) {
@@ -763,7 +906,7 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
         add_avatar(&avatar, false);
     }
     // The friends page's rows, and Settings → "Blocked users" (Daily use 33).
-    for avatar in super::friends::avatars(app, &local.account.friends) {
+    for avatar in super::friends::avatars(app, &local.account.friends, state.window_width) {
         add_avatar(&avatar, false);
     }
     if app.ui.settings.is_some() {
@@ -804,6 +947,13 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
     for (avatar, speaking) in super::call::avatars(app) {
         add_avatar(&avatar, speaking_animates(app, speaking));
     }
+    if let Some(channel_id) =
+        super::voice_chat::preview_channel(app, local.account.voice_chat_preview)
+    {
+        for (_, avatar) in super::call::preview_participants(app, channel_id) {
+            add_avatar(&avatar, false);
+        }
+    }
     for (avatar, speaking) in super::calls::avatars(app) {
         add_avatar(&avatar, speaking_animates(app, speaking));
     }
@@ -831,6 +981,7 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
             still.extend(super::profile_popout::bio_emoji_urls(app, bio));
         }
     }
+    still.extend(flaxative_core::selectors::profile::cached_badge_images(app));
     // Settings → Profile's preview card: the own avatar, banner and badges (Profile plan,
     // Task 9).
     if app.ui.settings == Some(flaxative_core::SettingsTab::MyProfile) {
@@ -1140,6 +1291,128 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
             &local.account.guild_settings.soundboard,
         ),
     );
+    still.sort();
+    still.dedup();
+    animated.sort();
+    animated.dedup();
+    (still, animated)
+}
+
+/// Whether the right pane is visible, accounting for the split's active side and narrow
+/// fallback state.
+#[must_use]
+pub fn split_right_visible(tabs: &flaxative_core::desktop_tabs::DesktopTabs) -> bool {
+    tabs.enabled
+        && tabs.split.is_some_and(|split| {
+            tabs.active == Some(split.left) && (!tabs.split_is_narrow || tabs.split_narrow_right)
+        })
+}
+
+/// The media requested by one visible split-pane message list. This deliberately follows
+/// only that channel's loaded messages and its own parsed/revealed state; the shell shares
+/// the normal image cache when it adds these URLs to the frame's single request sweep.
+#[must_use]
+pub fn split_messages_wanted(
+    app: &App,
+    channel: Snowflake,
+    view: &super::messages::State,
+    visible: bool,
+) -> (Vec<Url>, Vec<Url>) {
+    let Some(messages) = visible
+        .then(|| app.messages.by_channel.get(&channel))
+        .flatten()
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let guild = super::messages::guild_of(app, channel);
+    let mut still = Vec::new();
+    let mut animated = Vec::new();
+    still.extend(super::composer::wanted(app, channel));
+    animated.extend(super::composer::wanted_animated(app, channel));
+
+    for (_, avatar) in super::messages::author_avatars_in_channel(app, channel) {
+        if let Avatar::Remote(image) = avatar {
+            still.push(image.still);
+        }
+    }
+    let mut content_avatars = Vec::new();
+    let mut reaction_emoji = Vec::new();
+    super::messages::content_images_of(
+        app,
+        messages,
+        guild,
+        &mut content_avatars,
+        &mut reaction_emoji,
+    );
+    for avatar in content_avatars {
+        if let Avatar::Remote(image) = avatar {
+            still.push(image.still);
+        }
+    }
+
+    if let flaxative_core::Auth::LoggedIn { endpoints, .. } = &app.session.auth {
+        for nodes in view.parsed_nodes() {
+            still.extend(crate::widgets::rich_text::wanted(nodes, endpoints));
+            if animate_emoji(app) {
+                animated.extend(crate::widgets::rich_text::wanted_animated(nodes, endpoints));
+            }
+            let (users, roles) = crate::widgets::rich_text::mentions(nodes);
+            let names = users
+                .into_iter()
+                .map(|user| flaxative_core::selectors::members::display_name(app, user, guild))
+                .chain(roles.into_iter().filter_map(|role| {
+                    guild
+                        .and_then(|guild| app.guilds.by_id.get(&guild))
+                        .and_then(|record| record.roles.get(&role))
+                        .map(|role| role.name.clone())
+                }));
+            for name in names.filter(|name| !name.is_ascii()) {
+                still.extend(crate::widgets::emoji_text::wanted(&name, endpoints));
+            }
+        }
+        for emoji in &reaction_emoji {
+            let emoji = crate::widgets::message_content::reactions::to_widget_emoji(emoji);
+            still.extend(crate::widgets::emoji::url(
+                &emoji,
+                endpoints,
+                crate::widgets::message_content::reactions::EMOJI_SIZE,
+                false,
+            ));
+        }
+    }
+
+    let mut role_icons = std::collections::HashSet::new();
+    for record in messages.items.values() {
+        let message = &record.message;
+        if let Some(guild) = guild
+            && role_icons.insert(message.author.id)
+            && let Some(icon) = flaxative_core::selectors::members::member_role_icon(
+                app,
+                guild,
+                message.author.id,
+                40,
+            )
+        {
+            still.push(icon.image.url().clone());
+        }
+        let (pictures, playing) = crate::widgets::message_content::embed::wanted(app, message);
+        still.extend(pictures);
+        animated.extend(playing);
+
+        use crate::widgets::message_content::{MediaPolicy, attachments, sticker};
+        let ctx = attachments::Ctx {
+            revealed: view.revealed_attachments(),
+            now_unix: view.now_unix,
+            policy: MediaPolicy::default(),
+        };
+        let model = attachments::model(app, message, &ctx);
+        let (pictures, playing) = attachments::wanted(&model, attachments::gifs_play(app, false));
+        still.extend(pictures);
+        animated.extend(playing);
+        let (pictures, playing) = sticker::wanted(app, message, false);
+        still.extend(pictures);
+        animated.extend(playing);
+    }
     still.sort();
     still.dedup();
     animated.sort();
@@ -2001,7 +2274,7 @@ pub fn user_avatar(app: &App, user_id: Snowflake, guild_id: Option<Snowflake>) -
 /// New string (cosmetics re-check, finding 3): the menus' toast, once a run, when the loader
 /// holds back a member's name font because the client did not close properly twice in a row
 /// while it was in use. Those names are drawn in the default font until a run ends cleanly.
-pub const FONTS_HELD_BACK_NOTICE: &str = "Some name fonts are off for now: Flaxative did not close properly the last two times it showed them.";
+pub const FONTS_HELD_BACK_NOTICE: &str = flaxative_core::product_text!("Some name fonts are off for now: ", " did not close properly the last two times it showed them.");
 
 /// A member name font's load failed with `error`: the first one this run held back after
 /// crashes puts up [`FONTS_HELD_BACK_NOTICE`] as the menus' toast. Returns whether it did.
@@ -2016,6 +2289,81 @@ pub fn font_refused(local: &mut crate::app::Local, error: &crate::images::ImageE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guild_corner_reverses_without_a_jump_and_respects_reduced_motion() {
+        let mut state = State::default();
+        let id = Snowflake(1);
+        let target = Hovered::Guild(id);
+        state.hover(target);
+        state.transition_guild(None, false);
+        state.elapsed = Duration::from_millis(35);
+        let mid = state.guild_corner(id, true);
+        assert!(mid > 0.5 && mid < 1.0);
+        state.unhover(target);
+        state.transition_guild(Some(target), false);
+        assert!((state.guild_corner(id, false) - mid).abs() < 0.001);
+        state.elapsed += Duration::from_millis(70);
+        assert!(!state.guild_animating());
+        state.hover(target);
+        state.transition_guild(None, true);
+        assert!(!state.guild_animating());
+        assert!((state.guild_corner(id, true) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn only_hover_targets_that_change_media_wanted_require_invalidation() {
+        for target in [
+            Hovered::Guild(Snowflake(1)),
+            Hovered::Message(Snowflake(2)),
+            Hovered::Member(Snowflake(3)),
+            Hovered::MemberRow(Snowflake(3)),
+            Hovered::Dm(Snowflake(4)),
+            Hovered::RailDm(Snowflake(4)),
+            Hovered::UserArea,
+            Hovered::Banner,
+            Hovered::ProfileBanner,
+            Hovered::Nameplate(Snowflake(5)),
+            Hovered::PersonalBanner,
+        ] {
+            assert!(hover_changes_wanted(target), "{target:?}");
+        }
+        assert!(!hover_changes_wanted(Hovered::ActivityCard(Snowflake(6))));
+        assert!(!hover_changes_wanted(Hovered::VoiceChannel(Snowflake(7))));
+        assert!(hover_transition_changes_wanted(
+            Some(Hovered::Guild(Snowflake(1))),
+            Hovered::ActivityCard(Snowflake(6)),
+        ));
+        assert!(!hover_transition_changes_wanted(
+            Some(Hovered::ActivityCard(Snowflake(6))),
+            Hovered::VoiceChannel(Snowflake(7)),
+        ));
+    }
+
+    #[test]
+    fn local_pointer_motion_skips_scans_but_release_and_media_transitions_do_not() {
+        use super::super::{Message, media_viewer, messages, threads};
+        use crate::widgets::{rich_text, text_selection};
+
+        let drag = messages::Message::RichText {
+            message: Snowflake(1),
+            event: rich_text::Message::Select(text_selection::Event::Drag(
+                text_selection::TextPos::new(0, 3),
+            )),
+        };
+        let scan = |event| requires_scan(None, &event);
+        assert!(!scan(Message::Messages(drag.clone())));
+        let panel = threads::panel::Message::Chat(drag);
+        assert!(!scan(Message::Threads(threads::Message::Panel(panel))));
+        let moved = media_viewer::Message::DragTo(iced::Point::ORIGIN);
+        assert!(!scan(Message::MediaViewer(moved)));
+        assert!(scan(Message::MediaViewer(media_viewer::Message::DragEnd)));
+        assert!(scan(Message::Messages(messages::Message::VisibleRows(Vec::new()))));
+        assert!(requires_scan(
+            Some(Hovered::Message(Snowflake(1))),
+            &Message::Hover(Hovered::ActivityCard(Snowflake(2))),
+        ));
+    }
 
     #[test]
     fn hover_exit_after_the_next_entry_is_ignored() {

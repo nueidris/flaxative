@@ -101,7 +101,7 @@ fn enable_writes_file_and_state_is_on() {
     let exe_text = exe.to_str().expect("utf-8");
     assert!(contents.starts_with("[Desktop Entry]\n"), "{contents}");
     assert_eq!(value(&contents, "Type"), Some("Application"));
-    assert_eq!(value(&contents, "Name"), Some("Flaxative"));
+    assert_eq!(value(&contents, "Name"), Some("Aurora"));
     assert_eq!(
         value(&contents, "Exec"),
         Some(format!("\"{exe_text}\" {AUTOSTART_ARG}").as_str())

@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use fluxer_proto::models::{
-    AttachmentPayload, AttachmentPayloadId, GuildMember, MentionReplyFlags, MessageReference,
-    MessageReferenceRequest, SendMessageRequest, StickerItem,
+    AllowedMentions, AttachmentPayload, AttachmentPayloadId, GuildMember, MentionReplyFlags,
+    MessageReference, MessageReferenceRequest, PollCreate, SendMessageRequest, StickerItem,
 };
 use fluxer_proto::{
     AttachmentFlags, Channel, GatewayEvent, Message, MessageFlags, MessageType, Permissions,
@@ -37,7 +37,7 @@ use super::state::resolve_limits;
 use super::threads::Threads;
 use super::uploads::{SPOILER_PREFIX, UploadJob, UploadState};
 use super::voice_note::VoiceNoteFile;
-use super::{ChatCtx, Effects, thread_admin};
+use super::{ChatCtx, Effects, polls, thread_admin};
 use crate::effect::ApiRequest;
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::TimerId;
@@ -144,6 +144,28 @@ pub struct ReplyTo {
     pub message_id: Snowflake,
     /// "@ On": the author is pinged (`allowed_mentions.replied_user`).
     pub mention: bool,
+}
+
+impl ReplyTo {
+    /// The send's `message_reference`, for a reply in `channel_id`.
+    fn reference(self, channel_id: Snowflake) -> MessageReferenceRequest {
+        MessageReferenceRequest {
+            message_id: self.message_id,
+            channel_id,
+            guild_id: None,
+            r#type: 0,
+            attachment_ids: Vec::new(),
+            embed_indices: Vec::new(),
+        }
+    }
+
+    /// The send's `allowed_mentions`, following the "@ On" toggle.
+    pub(crate) fn allowed_mentions(self) -> AllowedMentions {
+        AllowedMentions {
+            replied_user: self.mention,
+            ..AllowedMentions::default()
+        }
+    }
 }
 
 /// A file in the upload tray.
@@ -390,6 +412,9 @@ impl Composers {
             // as their own upload job.
             UserAction::SendDraft(channel_id) => {
                 self.send_with_files(*channel_id, &env.rules(*channel_id), env.ctx, effects);
+            }
+            UserAction::SendPoll { channel_id, poll } => {
+                self.send_poll(*channel_id, poll, env.ctx, effects);
             }
             UserAction::ConfirmEveryone(send) => {
                 if matches!(confirm, Some(Confirm::Everyone { .. })) {
@@ -1072,14 +1097,7 @@ impl Composers {
 
         let request = SendMessageRequest {
             content: wire.content,
-            message_reference: draft.reply.map(|reply| MessageReferenceRequest {
-                message_id: reply.message_id,
-                channel_id,
-                guild_id: None,
-                r#type: 0,
-                attachment_ids: Vec::new(),
-                embed_indices: Vec::new(),
-            }),
+            message_reference: draft.reply.map(|reply| reply.reference(channel_id)),
             allowed_mentions: wire.allowed_mentions,
             sticker_ids: draft.sticker.iter().map(|sticker| sticker.id).collect(),
             tts,
@@ -1095,7 +1113,7 @@ impl Composers {
                     animated: sticker.animated,
                 })
                 .collect(),
-            attachments: Vec::new(),
+            ..PendingPreview::default()
         };
         self.outbox.push((channel_id, request, preview));
         let draft = self.draft(channel_id);
@@ -1110,6 +1128,59 @@ impl Composers {
         self.typing.sent();
         self.close_autocomplete(Some(channel_id));
         self.schedule_save(effects);
+        let rate = channel.rate_limit_per_user.unwrap_or(0);
+        if rate > 0 && !bypass {
+            self.set_slowmode(channel_id, rate, effects);
+        }
+    }
+
+    /// Sends `poll` as a message of its own (`sendPoll`, `useMessageSubmission.tsx:179-217`):
+    /// it takes the composer's reply and leaves the rest of the draft. Nothing is sent when
+    /// [`poll_block`](super::poll_block) or [`prepare_poll`](polls::prepare_poll) refuses it.
+    fn send_poll(
+        &mut self,
+        channel_id: Snowflake,
+        poll: &PollCreate,
+        ctx: &ChatCtx<'_>,
+        effects: &mut Effects<'_>,
+    ) {
+        let Some(channel) = ctx.channels.by_id.get(&channel_id) else {
+            return;
+        };
+        let bypass = polls::permission_channel(ctx.channels, channel).is_some_and(|permission_channel| {
+            ctx.guilds
+                .permissions_in(ctx.me.id, permission_channel)
+                .contains(Permissions::BYPASS_SLOWMODE)
+        });
+        if polls::channel_block(ctx.guilds, ctx.channels, ctx.me.id, channel).is_some()
+            || (!bypass && self.slowmode.contains_key(&channel_id))
+        {
+            return;
+        }
+        let limits = resolve_limits(ctx.session, ctx.guilds, ctx.channels, Some(channel_id));
+        let Ok(poll) = polls::prepare_poll(poll, &limits) else {
+            return;
+        };
+        let reply = self
+            .by_channel
+            .get_mut(&channel_id)
+            .and_then(|draft| draft.reply.take());
+        let preview = PendingPreview {
+            poll: Some(Box::new(polls::pending_poll(
+                &poll,
+                ctx.now,
+                polls::moderators_see_votes_in_channels(ctx.channels, channel_id),
+            ))),
+            ..PendingPreview::default()
+        };
+        let request = SendMessageRequest {
+            message_reference: reply.map(|reply| reply.reference(channel_id)),
+            allowed_mentions: reply.map(ReplyTo::allowed_mentions),
+            poll: Some(poll),
+            ..SendMessageRequest::default()
+        };
+        self.queue_send(channel_id, request, preview);
+        self.typing.sent();
         let rate = channel.rate_limit_per_user.unwrap_or(0);
         if rate > 0 && !bypass {
             self.set_slowmode(channel_id, rate, effects);
@@ -1185,14 +1256,7 @@ impl Composers {
         let request = SendMessageRequest {
             content: content.clone(),
             nonce: nonce.clone(),
-            message_reference: sent.reply.map(|reply| MessageReferenceRequest {
-                message_id: reply.message_id,
-                channel_id,
-                guild_id: None,
-                r#type: 0,
-                attachment_ids: Vec::new(),
-                embed_indices: Vec::new(),
-            }),
+            message_reference: sent.reply.map(|reply| reply.reference(channel_id)),
             allowed_mentions: wire.allowed_mentions,
             attachments,
             sticker_ids: sent.sticker.iter().map(|sticker| sticker.id).collect(),
@@ -1248,6 +1312,7 @@ impl Composers {
             referenced_message: None,
             nonce: Some(nonce.clone()),
             call: None,
+            poll: None,
         };
         let total = files.iter().map(|file| file.size).sum();
         self.started.push(StartedUpload {
@@ -1349,6 +1414,7 @@ impl Composers {
             referenced_message: None,
             nonce: Some(nonce.clone()),
             call: None,
+            poll: None,
         };
         self.started.push(StartedUpload {
             job: UploadJob {
@@ -1508,7 +1574,7 @@ fn voice_duration(seconds: f64) -> u32 {
 }
 
 /// The content of `message_id` in `channel_id` when the user may edit it: their own, sent
-/// (not pending or failed), a plain message or a reply.
+/// (not pending or failed), a plain message or a reply without a poll.
 fn editable<'a>(
     ctx: &'a ChatCtx<'_>,
     channel_id: Snowflake,
@@ -1522,6 +1588,7 @@ fn editable<'a>(
         .get(&message_id)?;
     let ok = record.state == MessageState::Sent
         && record.message.author.id == ctx.me.id
+        && record.message.poll.is_none()
         && matches!(
             record.message.r#type,
             MessageType::Default | MessageType::Reply

@@ -476,35 +476,135 @@ fn malformed_embeds_never_panic() {
 fn draw(models: &[EmbedModel<'_>]) {
     use std::collections::BTreeSet;
 
-    use flaxative_ui::widgets::message_content::embed::ViewCtx;
-    use flaxative_ui::widgets::rich_text::RenderCtx;
-
     let revealed = BTreeSet::new();
     let name = |_: Snowflake| "x".to_owned();
     let none = |_: Snowflake| None;
+    let ctx = context(&name, &none, &revealed);
+    for model in models {
+        let _element = embed::view(model, &ctx);
+    }
+}
+
+fn context<'a>(
+    name: &'a dyn Fn(Snowflake) -> String,
+    none: &'a dyn Fn(Snowflake) -> Option<iced::Color>,
+    revealed: &'a std::collections::BTreeSet<usize>,
+) -> embed::ViewCtx<'a> {
+    use flaxative_ui::widgets::rich_text::RenderCtx;
     let render = RenderCtx {
-        resolve_user: &name,
-        resolve_channel: &name,
-        resolve_role: &name,
-        resolve_role_color: &none,
-        revealed_spoilers: &revealed,
+        resolve_user: name,
+        resolve_channel: name,
+        resolve_role: name,
+        resolve_role_color: none,
+        revealed_spoilers: revealed,
         utc_offset: UtcOffset::UTC,
         now_unix: NOON,
         emoji: None,
         animate_emoji: false,
         display: Default::default(),
     };
-    let ctx = ViewCtx {
+    embed::ViewCtx {
         images: None,
         elapsed: std::time::Duration::ZERO,
         autoplay: true,
         render,
         suppress: true,
+        suppress_available: true,
         videos: None,
         spoilers: Default::default(),
+    }
+}
+
+#[test]
+fn media_card_hover_keeps_its_geometry() {
+    use flaxative_ui::{
+        testing::Offscreen,
+        theme::{Skin, Theme},
     };
-    for model in models {
-        let _element = embed::view(model, &ctx);
+    let sheet = flaxative_core::theme_css::Theme::parse(
+        "[class*='embedFull_'] { background: rgba(32,24,40,0.6) }",
+    )
+    .unwrap();
+    let skin = Skin::new(&sheet, Theme::DARK, iced::Size::new(1280.0, 720.0), false).unwrap();
+    let embeds = [embed(
+        json!({"type":"article","title":"Synthetic media","image":media(1200,630)}),
+    )];
+    let models = embed::models(&embeds, &display());
+    let revealed = Default::default();
+    let mut ctx = context(&|_| "test".to_owned(), &|_| None, &revealed);
+    for theme in [Theme::DARK, skin.theme()] {
+        let mut renderer = Offscreen::tiny_skia().with_theme(theme);
+        let sizes = [false, true, false].map(|hover| {
+            ctx.suppress = hover;
+            let view = embed::view(&models[0], &ctx)
+                .map(|_| -> flaxative_ui::UiMessage { unreachable!() });
+            renderer.content_size(view, (1090, 720))
+        });
+        assert!(sizes[0].0 <= 432 && sizes[0].0 > 0);
+        assert_eq!(sizes[0], sizes[1]);
+        assert_eq!(sizes[0], sizes[2]);
+    }
+}
+
+#[test]
+fn raw_media_link_hover_keeps_geometry_and_only_reserves_available_suppress_slot() {
+    use flaxative_ui::{
+        testing::Offscreen,
+        theme::{Skin, Theme},
+    };
+
+    let sheet = flaxative_core::theme_css::Theme::parse(
+        "[class*='embedFull_'] { background: rgba(32,24,40,0.6) }",
+    )
+    .unwrap();
+    let skin = Skin::new(&sheet, Theme::DARK, iced::Size::new(1280.0, 720.0), false).unwrap();
+    let revealed = Default::default();
+    let mut ctx = context(&|_| "test".to_owned(), &|_| None, &revealed);
+    let raw_display = Display {
+        inline_media: false,
+        ..display()
+    };
+
+    let urls = [
+        "https://example.org/a.png".to_owned(),
+        format!("https://example.org/{}/a.png", "long-video-path/".repeat(20)),
+    ];
+    for (index, url) in urls.iter().enumerate() {
+        let embeds = [embed(json!({
+            "type": "image",
+            "url": url,
+            "thumbnail": media(1200, 630)
+        }))];
+        let models = embed::models(&embeds, &raw_display);
+        assert!(matches!(&models[..], [EmbedModel::Link { url: raw, .. }] if raw == url));
+        for theme in [Theme::DARK, skin.theme()] {
+            let mut renderer = Offscreen::tiny_skia().with_theme(theme);
+            for width in [240, 1090] {
+                let sizes = [
+                    (true, false),
+                    (true, true),
+                    (true, false),
+                    (false, false),
+                    (false, true),
+                ]
+                .map(|(available, hovered)| {
+                    ctx.suppress_available = available;
+                    ctx.suppress = hovered;
+                    let view = embed::view(&models[0], &ctx)
+                        .map(|_| -> flaxative_ui::UiMessage { unreachable!() });
+                    renderer.content_size(view, (width, 720))
+                });
+                assert!(sizes[0].0 > 0 && sizes[0].0 <= width);
+                assert_eq!(sizes[0], sizes[1], "hover changed link bounds");
+                assert_eq!(sizes[0], sizes[2], "unhover changed link bounds");
+                assert_eq!(sizes[3], sizes[4], "ineligible hover changed bounds");
+                if index == 0 && width == 1090 {
+                    // The short URL does not wrap here: X's 24px plus the 6px gap
+                    // is reserved only while the suppress action is available.
+                    assert_eq!(sizes[0].0, sizes[3].0 + 30);
+                }
+            }
+        }
     }
 }
 

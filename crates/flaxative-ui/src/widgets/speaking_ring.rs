@@ -14,9 +14,10 @@ use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
 use iced::{Border, Color, Event, Length, Rectangle, Size, Vector, mouse};
 
+use super::avatar;
 use crate::Element;
-use crate::theme::Theme;
-use crate::theme::palette;
+use crate::theme::skin::Ring;
+use crate::theme::{Theme, palette, view_theme};
 
 /// `outline-color: #22c55e`. The fork writes this colour out; it is not a theme token.
 pub const COLOR: Color = palette::GREEN_500;
@@ -35,27 +36,43 @@ pub fn ring_width(size: f32) -> f32 {
     }
 }
 
-/// `content` (a round avatar of `size` logical pixels) with the speaking ring around it
+/// `content` (an avatar of `size` logical pixels) with the speaking ring around it
 /// while `speaking`. The ring takes no room: leave [`ring_width`] free around the avatar.
 pub fn speaking_ring<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     size: f32,
     speaking: bool,
 ) -> Element<'a, Message> {
-    Element::new(SpeakingRing {
+    let ring = speaking.then(|| Ring {
+        width: ring_width(size),
+        gap: 0.0,
+        color: COLOR,
+    });
+    ringed(content, avatar::corner(&view_theme(), size), ring)
+}
+
+/// `content`, whose corners have the radius `corner`, with `ring` drawn over it. The ring
+/// takes no room.
+pub fn ringed<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    corner: f32,
+    ring: Option<Ring>,
+) -> Element<'a, Message> {
+    Element::new(Ringed {
         content: content.into(),
-        width: if speaking { ring_width(size) } else { 0.0 },
+        corner,
+        ring: ring.filter(|ring| ring.width > 0.0),
     })
 }
 
 /// Draws its content, then the ring around the content's bounds.
-struct SpeakingRing<'a, Message> {
+struct Ringed<'a, Message> {
     content: Element<'a, Message>,
-    /// Zero for somebody who is not speaking.
-    width: f32,
+    corner: f32,
+    ring: Option<Ring>,
 }
 
-impl<Message> Widget<Message, Theme, iced::Renderer> for SpeakingRing<'_, Message> {
+impl<Message> Widget<Message, Theme, iced::Renderer> for Ringed<'_, Message> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -150,23 +167,34 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for SpeakingRing<'_, Messag
             cursor,
             viewport,
         );
-        if self.width > 0.0 {
-            let ring = layout.bounds().expand(self.width);
-            renderer::Renderer::fill_quad(
-                renderer,
-                renderer::Quad {
-                    bounds: ring,
-                    border: Border {
-                        color: COLOR,
-                        width: self.width,
-                        radius: (ring.width.min(ring.height) / 2.0).into(),
-                    },
-                    // The ring is thinner than a pixel is exact: 2.4 px on a 24 px avatar.
-                    snap: false,
-                    ..renderer::Quad::default()
+        let Some(ring) = self.ring else {
+            return;
+        };
+        let out = ring.gap + ring.width;
+        let bounds = layout.bounds().expand(out);
+        let quad = renderer::Quad {
+            bounds,
+            border: Border {
+                color: ring.color,
+                width: ring.width,
+                // As CSS has it: a square corner stays square however far out the line is.
+                radius: if self.corner > 0.0 {
+                    (self.corner + out).max(0.0).into()
+                } else {
+                    0.0.into()
                 },
-                Color::TRANSPARENT,
-            );
+            },
+            // The ring is thinner than a pixel is exact: 2.4 px on a 24 px avatar.
+            snap: false,
+            ..renderer::Quad::default()
+        };
+        if ring.gap < 0.0 {
+            // A layer draws its pictures over its quads, and this line is over the picture.
+            renderer::Renderer::with_layer(renderer, bounds, |renderer| {
+                renderer::Renderer::fill_quad(renderer, quad, Color::TRANSPARENT);
+            });
+        } else {
+            renderer::Renderer::fill_quad(renderer, quad, Color::TRANSPARENT);
         }
     }
 

@@ -551,7 +551,7 @@ fn unsupported_server_disables_sharing_and_says_so() {
 
 /// The spec's sentence (game icons spec §7.6), word for word.
 const SHARE_HELP_ICONS: &str = "Others see 'Playing <game>' and since when. For Steam games, \
-     Flaxative also tells the server which Steam game it is, so its icon can be shown. Nothing \
+     Aurora also tells the server which Steam game it is, so its icon can be shown. Nothing \
      else is sent.";
 const SHARE_HELP: &str = "Others see 'Playing <game>' and since when. Nothing else is sent.";
 
@@ -650,7 +650,7 @@ fn overlay_when_has_three_choices() {
             .map(|choice| choice.label.as_str())
             .collect::<Vec<_>>(),
         [
-            "Only while Flaxative is not focused",
+            "Only while Aurora is not focused",
             "Whenever I am in a call",
             "Only while a game is running",
         ]

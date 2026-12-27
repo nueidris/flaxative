@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxer_proto::prefs::{
-    AccessibilityPrefs, AccessibilityValues, DmMessagePreviewMode, DmPreview, PrefsError,
-    PrivacyPrefs, SyncedPreferences, wire,
+    AccessibilityPrefs, AccessibilityValues, ChannelTypingIndicatorMode, ChannelTypingMode,
+    DmMessagePreviewMode, DmPreview, PrefsError, PrivacyPrefs, SyncedPreferences, wire,
 };
 use proptest::prelude::*;
 
@@ -127,6 +127,7 @@ fn defaults_match_the_original() {
         message_group_spacing: 16.0,
         font_size: 16.0,
         show_user_avatars_in_compact_mode: false,
+        channel_typing_indicator_mode: ChannelTypingMode::Avatars,
         voice_channel_join_requires_double_click: false,
         dm_message_preview_mode: DmPreview::Never,
         show_faded_unread_on_muted_channels: false,
@@ -205,6 +206,37 @@ fn unspecified_enums_read_as_the_original_does() {
 }
 
 #[test]
+fn channel_typing_mode_exact_wire_preserves_selected_channel_and_unknowns() {
+    // Field32 varint = 0x80 0x02; field33 (selected-channel flag) stays untouched.
+    // Field99 is a future/unknown preference. Preserve raw field32 unknown on unrelated write.
+    for (wire, mode) in [
+        (0, ChannelTypingMode::Avatars),
+        (1, ChannelTypingMode::Avatars),
+        (2, ChannelTypingMode::IndicatorOnly),
+        (3, ChannelTypingMode::Hidden),
+        (9, ChannelTypingMode::IndicatorOnly),
+    ] {
+        let raw = [0x80, 0x02, wire, 0x88, 0x02, 0x01, 0x98, 0x06, 0x01];
+        let encoded = snapshot(&len_field(1, &raw));
+        let mut prefs = decode(&encoded);
+        assert_eq!(
+            prefs.accessibility.values().channel_typing_indicator_mode,
+            mode
+        );
+        assert_eq!(prefs.encode(), encoded);
+        prefs.accessibility.hide_keyboard_hints = true;
+        let written = block(&prefs.encode(), 1);
+        assert!(
+            written.ends_with(&raw),
+            "unknown and adjacent fields survive unrelated writes"
+        );
+        prefs.accessibility.channel_typing_indicator_mode = ChannelTypingIndicatorMode::Hidden;
+        let changed = block(&prefs.encode(), 1);
+        assert!(changed.ends_with(&[0x80, 0x02, 3, 0x88, 0x02, 1, 0x98, 0x06, 1]));
+    }
+}
+
+#[test]
 fn encode_of_decode_is_identity() {
     let encoded = fixture();
     let prefs = decode(&encoded);
@@ -254,6 +286,10 @@ fn members() -> Vec<Member> {
         a(12, |s, _, f, _| s.accessibility.font_size = Some(f)),
         a(13, |s, b, _, _| {
             s.accessibility.show_user_avatars_in_compact_mode = Some(b);
+        }),
+        a(32, |s, _, _, e| {
+            s.accessibility.channel_typing_indicator_mode =
+                ChannelTypingIndicatorMode::from_wire(e);
         }),
         a(44, |s, b, _, _| {
             s.accessibility.voice_channel_join_requires_double_click = Some(b);
@@ -341,7 +377,7 @@ fn changing_one_member_changes_only_its_bytes() {
 proptest! {
     #[test]
     fn changing_any_member_to_any_value_changes_only_its_bytes(
-        index in 0..20usize,
+        index in 0..21usize,
         flag in any::<bool>(),
         float in any::<f64>(),
         enumeration in -2..6i32,

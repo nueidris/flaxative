@@ -211,7 +211,7 @@ pub fn desktop_model_for(app: &App, os: DesktopOs) -> DesktopSettingsModel {
     let autostart_on = settings.autostart && unavailable.is_none();
     let launch = DesktopRow {
         key: ShellSettingKey::Autostart,
-        label: "Launch Flaxative at login",
+        label: crate::product_text!("Launch ", " at login"),
         description: None,
         value: autostart_on,
         enabled: unavailable.is_none(),
@@ -252,7 +252,7 @@ pub fn desktop_model_for(app: &App, os: DesktopOs) -> DesktopSettingsModel {
             ShellSettingKey::ColoredTrayIcon,
             "Use colored tray icon",
             Some(
-                "Show the full-color Flaxative icon instead of a monochrome one that matches your taskbar.",
+                crate::product_text!("Show the full-color ", " icon instead of a monochrome one that matches your taskbar."),
             ),
             settings.colored_tray_icon,
         ),
@@ -262,7 +262,7 @@ pub fn desktop_model_for(app: &App, os: DesktopOs) -> DesktopSettingsModel {
             key: ShellSettingKey::DarkTaskbarBadge,
             label: "Use dark taskbar badge",
             description: Some(
-                "Draw the unread badge on the Flaxative taskbar button in dark gray instead of red.",
+                crate::product_text!("Draw the unread badge on the ", " taskbar button in dark gray instead of red."),
             ),
             value: settings.dark_taskbar_badge,
             enabled: true,

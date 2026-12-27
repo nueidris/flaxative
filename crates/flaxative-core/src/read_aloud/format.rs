@@ -192,6 +192,10 @@ pub fn utterance(app: &App, message: &Message, guild: Option<Snowflake>) -> Opti
     }
     let author = system_text::author_name(app, guild, &message.author);
     if message.content.trim().is_empty() {
+        if let Some(poll) = &message.poll {
+            let question = clean(app, &poll.question.text, guild);
+            return Some(format!("{author} sent a poll: {question}"));
+        }
         if !message.sticker_items.is_empty() {
             return Some(format!("{author} sent a sticker"));
         }

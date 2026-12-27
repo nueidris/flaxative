@@ -20,6 +20,7 @@
 //! took), [`Message::Reset`] and [`Message::Save`] do. Blocking a change of tab while the
 //! form is dirty is the caller's too: it keeps the tab and bumps [`BarModel::flash`].
 
+use flaxative_core::theme_css::Part;
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
 use iced::keyboard::{self, key};
@@ -35,6 +36,7 @@ use crate::Element;
 use crate::screens::settings::nav::{self, RowLook};
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
 
 /// `.desktopHeader { height: 3.75rem }` (its 1 px `border-bottom` included).
@@ -164,7 +166,10 @@ pub fn view<'a, M: Clone + From<Message> + 'a>(
     .height(Fill)
     // `.desktopContent { background: var(--background-secondary) }`, `--background-primary`
     // in the light theme.
-    .style(palette::container::settings_content);
+    .style(surface(
+        Part::SettingsContent,
+        palette::container::settings_content,
+    ));
     OnEscape {
         content: row![sidebar, main].into(),
         on_escape: M::from(Message::Close),

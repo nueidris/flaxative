@@ -35,12 +35,17 @@ pub const E2EE_LABEL: &str = "End-to-end encrypted voice";
 pub const E2EE_DESCRIPTION: &str = "Join voice channels that require end-to-end encryption. \
      Whether others hear you has not been verified with the other Fluxer apps. Changing this \
      reconnects to the server.";
+/// The optional location-tab strip is experimental, matching the upstream stable default.
+pub const LOCATION_TABS_LABEL: &str = "Location tabs";
+pub const LOCATION_TABS_DESCRIPTION: &str = "Show tabs for saved channels, with grouping and split view. This experimental feature is off by default.";
 
 /// What the Experimental section shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExperimentalModel {
     /// The end-to-end encrypted voice switch.
     pub e2ee: bool,
+    /// Whether the optional native location-tab strip is enabled.
+    pub location_tabs: bool,
 }
 
 /// The switches as the voice settings have them.
@@ -48,6 +53,7 @@ pub struct ExperimentalModel {
 pub fn model(app: &App) -> ExperimentalModel {
     ExperimentalModel {
         e2ee: app.machine.voice.settings.experimental_e2ee,
+        location_tabs: app.machine.settings.as_ref().is_some_and(|settings| settings.desktop_tabs.enabled),
     }
 }
 
@@ -62,6 +68,8 @@ pub fn view<'a>(model: &ExperimentalModel) -> Element<'a, Message> {
     let content = column![
         switch(E2EE_LABEL, model.e2ee, Message::ExperimentalE2eeToggled),
         super::body_text(E2EE_DESCRIPTION),
+        switch(LOCATION_TABS_LABEL, model.location_tabs, Message::LocationTabsToggled),
+        super::body_text(LOCATION_TABS_DESCRIPTION),
     ]
     .spacing(crate::theme::DARK.spacing.s2);
     section(
@@ -303,6 +311,10 @@ pub fn updates_view<'a>(model: &UpdateSettingsModel) -> Element<'a, Message> {
                             .then_some(Message::Update(UpdateAction::CheckNow)),
                     ),
             ]
+            .push(
+                button::secondary("Aurora releases")
+                    .on_press(Message::Update(UpdateAction::OpenReleases)),
+            )
             .push(controls.status_line.as_deref().map(super::body_text))
             .spacing(spacing.s3)
             .align_y(Center);
@@ -345,6 +357,11 @@ pub const VOICE_JOIN_BEHAVIOR_DESCRIPTION: &str =
 pub const REQUIRE_DOUBLE_CLICK: &str = "Require double-click to join voice channels";
 /// `CONFIRM_BEFORE_JOINING_VOICE_CHANNELS_DESCRIPTOR` (`UserMessageDescriptors.ts:372-373`).
 pub const CONFIRM_BEFORE_JOINING: &str = "Confirm before joining voice channels";
+/// The canonical advanced accessibility category and its desktop scrolling control.
+pub const ACCESSIBILITY: &str = "Accessibility";
+pub const SMOOTH_SCROLLING: &str = "Smooth scrolling";
+pub const SMOOTH_SCROLLING_DESCRIPTION: &str =
+    "Glide mouse-wheel steps instead of jumping. Reduce motion overrides this setting. Changes apply immediately.";
 /// The Developer section's heading (`DEVELOPER_DESCRIPTOR`, `UserMessageDescriptors.ts:
 /// 457-458`).
 pub const DEVELOPER: &str = "Developer";
@@ -354,12 +371,13 @@ pub const DEVELOPER_MODE: &str = "Developer mode";
 /// description (`ClientDeveloperSettingsIndex.ts:23`).
 pub const DEVELOPER_MODE_DESCRIPTION: &str = "Enable developer mode";
 
-/// One of the two sections the Advanced rows add: Appearance after Experimental, Developer
-/// after Chat (the original's category order, `AdvancedSettingsCategories.ts:24-35`).
+/// The Advanced row sections: Appearance after Experimental, Accessibility before media/chat,
+/// and Developer after Chat (the original's category order, `AdvancedSettingsCategories.ts:24-35`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowsSection {
     /// "Keyboard hints" and "Voice channel join behavior".
     Appearance(AppearanceRows),
+    Accessibility { smooth_scrolling: bool, writable: bool },
     /// "Developer mode".
     Developer { developer_mode: bool },
 }
@@ -383,6 +401,7 @@ pub enum RowMessage {
     RequireDoubleClick(bool),
     ConfirmBeforeJoining(bool),
     DeveloperMode(bool),
+    SmoothScrolling(bool),
 }
 
 /// The Appearance section.
@@ -399,6 +418,16 @@ pub fn appearance_rows(app: &App) -> RowsSection {
     })
 }
 
+/// The desktop control's stored value, not the effective motion policy.
+#[must_use]
+pub fn accessibility_rows(app: &App) -> RowsSection {
+    RowsSection::Accessibility {
+        smooth_scrolling: flaxative_core::selectors::settings_pages::accessibility_local(app)
+            .smooth_scrolling,
+        writable: app.machine.settings.is_some(),
+    }
+}
+
 /// The Developer section.
 #[must_use]
 pub fn developer_rows(app: &App) -> RowsSection {
@@ -407,8 +436,8 @@ pub fn developer_rows(app: &App) -> RowsSection {
     }
 }
 
-/// The store's action for a switch: a synced-preferences write, or the account's
-/// `developer_mode`, both through the settings queue.
+/// The store's action for a switch: a local preference, a synced-preferences write, or the account's
+/// `developer_mode`, using the existing local or account settings action.
 #[must_use]
 pub fn row_action(message: RowMessage) -> flaxative_core::UserAction {
     use flaxative_core::settings::{PrefsChange, SettingsAction};
@@ -422,6 +451,9 @@ pub fn row_action(message: RowMessage) -> flaxative_core::UserAction {
             prefs(PrefsChange::ConfirmBeforeJoiningVoiceChannels(on))
         }
         RowMessage::DeveloperMode(on) => flaxative_core::settings::developer_mode_change(on),
+        RowMessage::SmoothScrolling(on) => {
+            SettingsAction::Local(flaxative_core::settings::LocalChange::SmoothScrolling(on))
+        }
     })
 }
 
@@ -471,6 +503,17 @@ pub fn rows_view<'a>(section_model: RowsSection) -> Element<'a, Message> {
             .spacing(spacing.s4);
             section(APPEARANCE, None, Some(content.into()))
         }
+        RowsSection::Accessibility { smooth_scrolling, writable } => section(
+            ACCESSIBILITY,
+            None,
+            Some(control_row(
+                SMOOTH_SCROLLING,
+                Some(SMOOTH_SCROLLING_DESCRIPTION),
+                compact_switch(smooth_scrolling, !writable, move |on| {
+                    message(RowMessage::SmoothScrolling(on))
+                }),
+            )),
+        ),
         RowsSection::Developer { developer_mode } => section(
             DEVELOPER,
             None,

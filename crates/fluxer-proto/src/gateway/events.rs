@@ -6,16 +6,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::ProtoError;
-use super::chat::{ReactionAddMany, ReactionEvent};
+use super::chat::{PollOwnVotes, PollVoteEvent, PollVotesEvent, ReactionAddMany, ReactionEvent};
 use super::forum::{ForumUnreads, ThreadMemberListUpdate};
 use super::member_list::GuildMemberListUpdate;
 use super::ready::{GuildReadyData, ReadyPayload};
 use super::voice::{CallData, CallDelete, VoiceServerUpdate, VoiceState};
 use crate::ChannelType;
-use crate::lenient::lenient_vec;
+use crate::lenient::{lenient_option, lenient_vec};
+use crate::models::favorites::Item;
 use crate::models::{
     Attachment, Channel, Embed, EntranceSoundPlay, FavoriteMeme, Guild, GuildEmoji, GuildMember,
-    GuildNameplatesUpdate, GuildSticker, InviteMetadata, Message, Presence, ReactionEmoji,
+    GuildNameplatesUpdate, GuildSticker, InviteMetadata, Message, Poll, Presence, ReactionEmoji,
     ReadState, Relationship, RelationshipType, Role, SavedMessage, SoundboardSound,
     SoundboardSoundDelete, ThreadListSync, ThreadMember, ThreadMembersUpdate, UserGuildSettings,
     UserPartial, UserPrivate, UserRef, UserSettings, VoiceChannelEffectSend,
@@ -27,7 +28,7 @@ use crate::timestamp::Timestamp;
 /// `fluxer_app/src/features/gateway/events/EventRouter.ts` (`createHandlerRegistry`). Kept so a
 /// test can prove each one is either typed here or knowingly left untyped. `RESUMED` is not in
 /// the list: the fork handles it in the socket, before the router.
-pub const DISPATCH_NAMES: [&str; 84] = [
+pub const DISPATCH_NAMES: [&str; 89] = [
     "READY",
     "AUTH_SESSION_CHANGE",
     "USER_UPDATE",
@@ -88,6 +89,11 @@ pub const DISPATCH_NAMES: [&str; 84] = [
     "MESSAGE_REACTION_REMOVE",
     "MESSAGE_REACTION_REMOVE_ALL",
     "MESSAGE_REACTION_REMOVE_EMOJI",
+    "MESSAGE_POLL_VOTE_ADD",
+    "MESSAGE_POLL_VOTE_ADD_MANY",
+    "MESSAGE_POLL_VOTE_REMOVE",
+    "MESSAGE_POLL_VOTE_REMOVE_MANY",
+    "MESSAGE_POLL_OWN_VOTES_UPDATE",
     "TYPING_START",
     "RECENT_MENTION_DELETE",
     "SAVED_MESSAGE_CREATE",
@@ -114,11 +120,12 @@ pub const DISPATCH_NAMES: [&str; 84] = [
     "SESSIONS_REPLACE",
 ];
 
-/// Dispatch names [`GatewayEvent::from_dispatch`] turns into a typed variant: 71 of the
+/// Dispatch names [`GatewayEvent::from_dispatch`] turns into a typed variant: 76 of the
 /// [`DISPATCH_NAMES`], plus `RESUMED`, `READ_STATE_UPDATE` and the fork's
 /// `GUILD_NAMEPLATES_UPDATE` (member cosmetics; the Electron client has no handler for it) and
-/// `GUILD_TAG_UPDATE` (community tags, #1530).
-pub const TYPED_DISPATCH_NAMES: [&str; 75] = [
+/// `GUILD_TAG_UPDATE` (community tags, #1530), and the three `FAVORITE_ITEM_*` of the Favorites
+/// library.
+pub const TYPED_DISPATCH_NAMES: [&str; 83] = [
     "RESUMED",
     "READ_STATE_UPDATE",
     "READY",
@@ -172,6 +179,11 @@ pub const TYPED_DISPATCH_NAMES: [&str; 75] = [
     "MESSAGE_REACTION_REMOVE",
     "MESSAGE_REACTION_REMOVE_ALL",
     "MESSAGE_REACTION_REMOVE_EMOJI",
+    "MESSAGE_POLL_VOTE_ADD",
+    "MESSAGE_POLL_VOTE_ADD_MANY",
+    "MESSAGE_POLL_VOTE_REMOVE",
+    "MESSAGE_POLL_VOTE_REMOVE_MANY",
+    "MESSAGE_POLL_OWN_VOTES_UPDATE",
     "CHANNEL_PINS_UPDATE",
     "CHANNEL_PINS_ACK",
     "CHANNEL_RECIPIENT_ADD",
@@ -200,6 +212,10 @@ pub const TYPED_DISPATCH_NAMES: [&str; 75] = [
     "GUILD_NAMEPLATES_UPDATE",
     // Community tags (#1530).
     "GUILD_TAG_UPDATE",
+    // Favorites library (#9).
+    "FAVORITE_ITEM_CREATE",
+    "FAVORITE_ITEM_UPDATE",
+    "FAVORITE_ITEM_DELETE",
 ];
 
 /// The [`DISPATCH_NAMES`] the client does not model yet (the name dates from Foundation, which
@@ -260,6 +276,14 @@ pub struct MessageUpdate {
     /// New user mentions, when the update carries them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentions: Option<Vec<UserPartial>>,
+    /// The poll, when the update carries it. Never says how the user voted, and leaves the
+    /// counts out while the poll hides them from someone.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub poll: Option<Box<Poll>>,
 }
 
 /// `d` of `PASSIVE_UPDATES` (`fork:fluxer_gateway/src/guild/guild_passive_sync.erl:211-217`):
@@ -567,6 +591,21 @@ pub enum GatewayEvent {
         /// The emoji removed.
         emoji: ReactionEmoji,
     },
+    /// `MESSAGE_POLL_VOTE_ADD`: a vote was added to a poll.
+    #[serde(rename = "MESSAGE_POLL_VOTE_ADD")]
+    PollVoteAdd(PollVoteEvent),
+    /// `MESSAGE_POLL_VOTE_ADD_MANY`: the batched votes added to one poll.
+    #[serde(rename = "MESSAGE_POLL_VOTE_ADD_MANY")]
+    PollVoteAddMany(PollVotesEvent),
+    /// `MESSAGE_POLL_VOTE_REMOVE`: a vote was removed from a poll.
+    #[serde(rename = "MESSAGE_POLL_VOTE_REMOVE")]
+    PollVoteRemove(PollVoteEvent),
+    /// `MESSAGE_POLL_VOTE_REMOVE_MANY`: the batched votes removed from one poll.
+    #[serde(rename = "MESSAGE_POLL_VOTE_REMOVE_MANY")]
+    PollVoteRemoveMany(PollVotesEvent),
+    /// `MESSAGE_POLL_OWN_VOTES_UPDATE`: the user's own votes in a poll that keeps them secret.
+    #[serde(rename = "MESSAGE_POLL_OWN_VOTES_UPDATE")]
+    PollOwnVotesUpdate(PollOwnVotes),
     /// `CHANNEL_PINS_UPDATE`: a message was pinned or unpinned (the pin also arrives as a
     /// system `MESSAGE_CREATE` and a `MESSAGE_UPDATE` with `pinned`).
     ChannelPinsUpdate {
@@ -613,6 +652,30 @@ pub enum GatewayEvent {
     RecentMentionDelete {
         /// The mentioning message.
         message_id: Snowflake,
+    },
+    /// `FAVORITE_ITEM_CREATE`: something was added to the user's Favorites library.
+    FavoriteItemCreate {
+        /// The new item.
+        item: Box<Item>,
+    },
+    /// `FAVORITE_ITEM_UPDATE`: an item of the library changed.
+    FavoriteItemUpdate {
+        /// The item as it is now.
+        item: Box<Item>,
+    },
+    /// `FAVORITE_ITEM_DELETE`: items were removed from the library.
+    FavoriteItemDelete {
+        /// `"message"` for bookmarks; absent for media.
+        #[serde(default)]
+        kind: Option<String>,
+        /// The removed items.
+        item_ids: Vec<Snowflake>,
+        /// Messages no longer bookmarked. Empty when only an older copy of one was removed.
+        #[serde(default)]
+        message_ids: Vec<Snowflake>,
+        /// The lists are empty and the bookmarks must be loaded again.
+        #[serde(default)]
+        resync: bool,
     },
     /// `RELATIONSHIP_ADD`: a friend request was sent or received, or someone was blocked.
     RelationshipAdd(Relationship),

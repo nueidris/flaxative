@@ -1549,7 +1549,7 @@ mod chat_routes {
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
-    use axum::routing::{delete, get, patch, post, put};
+    use axum::routing::{delete, get, post, put};
     use fluxer_proto::Snowflake;
     use serde::Deserialize;
     use serde_json::Value;
@@ -1573,7 +1573,7 @@ mod chat_routes {
             )
             .route(
                 "/api/v1/channels/{channel}/messages/{message}",
-                patch(edit_message).delete(delete_message),
+                get(get_message).patch(edit_message).delete(delete_message),
             )
             .route(
                 "/api/v1/channels/{channel}/messages/{message}/attachments/{attachment}",
@@ -1832,6 +1832,24 @@ mod chat_routes {
                 ));
             }
             Ok(no_content(world.close_channel(channel)))
+        })())
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct MessageParams {
+        with_saved: Option<String>,
+    }
+
+    async fn get_message(
+        State(world): State<Arc<World>>,
+        Path((channel, message)): Path<(String, String)>,
+        Query(params): Query<MessageParams>,
+        headers: HeaderMap,
+    ) -> Response {
+        done((|| {
+            let (channel, message) = message_path(&world, &headers, &channel, &message)?;
+            let with_saved = params.with_saved.as_deref() == Some("true");
+            Ok(ok(world.message(channel, message, with_saved)))
         })())
     }
 

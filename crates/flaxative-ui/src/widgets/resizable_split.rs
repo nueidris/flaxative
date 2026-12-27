@@ -29,6 +29,17 @@ pub struct ResizableSplit<'a, Message> {
     max: f32,
     /// The second pane has the width, not the first.
     trailing: bool,
+    /// Pane displayed alone when the actual layout cannot fit both pane minima.
+    narrow_fallback: Option<usize>,
+    /// Window width at construction, used only to translate resize deltas to this pane.
+    window_width: f32,
+    on_narrow_change: Option<Box<dyn Fn(bool) -> Message + 'a>>,
+    /// Whether the application takes the split for narrow.
+    known_narrow: Option<bool>,
+    /// How much wider the resizable pane is than the width it is dragged to.
+    fixed: f32,
+    /// The space between the panes.
+    gap: f32,
     on_resize: Box<dyn Fn(u16) -> Message + 'a>,
 }
 
@@ -47,6 +58,12 @@ pub fn resizable_split<'a, Message>(
         min: f32::from(min),
         max: f32::from(max.max(min)),
         trailing: false,
+        narrow_fallback: None,
+        window_width: 1280.0,
+        on_narrow_change: None,
+        known_narrow: None,
+        fixed: 0.0,
+        gap: 0.0,
         on_resize: Box::new(on_resize),
     }
 }
@@ -69,9 +86,11 @@ pub fn requested_trailing_width(
 /// edge was grabbed `grab_offset` pixels right of where it was.
 #[must_use]
 pub fn requested_width(pointer_x: f32, origin_x: f32, grab_offset: f32, min: u16, max: u16) -> u16 {
-    let width = (pointer_x - origin_x - grab_offset)
-        .round()
-        .clamp(f32::from(min), f32::from(max.max(min)));
+    clamped_width(pointer_x - origin_x - grab_offset, min, max)
+}
+
+pub(crate) fn clamped_width(width: f32, min: u16, max: u16) -> u16 {
+    let width = width.round().clamp(f32::from(min), f32::from(max.max(min)));
     // Clamped to the range of two `u16`s (NaN clamps to NaN and casts to 0, then `max`).
     #[expect(
         clippy::cast_possible_truncation,
@@ -82,13 +101,19 @@ pub fn requested_width(pointer_x: f32, origin_x: f32, grab_offset: f32, min: u16
     width.clamp(min, max.max(min))
 }
 
-/// The drag in progress: how far right of the boundary the pointer grabbed it.
 #[derive(Clone, Copy, Debug, Default)]
 struct State {
+    /// The drag in progress: how far right of the boundary the pointer grabbed it.
     grab_offset: Option<f32>,
+    /// The only pane the last layout gave a size, if it showed one alone.
+    narrow_side: Option<usize>,
+    reported_narrow: Option<bool>,
+    known_narrow: Option<bool>,
+    window_width: Option<f32>,
+    container_width: Option<f32>,
 }
 
-impl<Message> ResizableSplit<'_, Message> {
+impl<'a, Message> ResizableSplit<'a, Message> {
     /// The second pane has the width (between `min` and `max`) and the first takes the
     /// rest; the second pane's left edge is dragged.
     #[must_use]
@@ -97,30 +122,97 @@ impl<Message> ResizableSplit<'_, Message> {
         self
     }
 
-    /// Where the boundary is, from the split's left edge.
-    fn boundary(&self, available: f32) -> f32 {
-        let width = self.first_width(available);
-        if self.trailing {
-            available - width
+    /// When actual available width cannot fit both minimums, show only `second` when true,
+    /// or `first` when false. The hidden pane is excluded from events and operations.
+    #[must_use]
+    pub fn narrow_fallback(mut self, second: bool) -> Self {
+        self.narrow_fallback = Some(usize::from(second));
+        self
+    }
+
+    /// Sets the window's last known logical width for live resize threshold tracking.
+    #[must_use]
+    pub fn window_width(mut self, width: u16) -> Self {
+        self.window_width = f32::from(width);
+        self
+    }
+
+    /// Reports whether the split crosses into the one-pane narrow fallback layout.
+    #[must_use]
+    pub fn on_narrow_change(mut self, on_change: impl Fn(bool) -> Message + 'a) -> Self {
+        self.on_narrow_change = Some(Box::new(on_change));
+        self
+    }
+
+    /// What the application holds for the split being narrow; a change of it that the layout
+    /// contradicts is reported again.
+    #[must_use]
+    pub const fn known_narrow(mut self, narrow: bool) -> Self {
+        self.known_narrow = Some(narrow);
+        self
+    }
+
+    /// The resizable pane also holds a part `fixed` pixels wide, which is in neither the width
+    /// nor its range.
+    #[must_use]
+    pub const fn beside(mut self, fixed: f32) -> Self {
+        self.fixed = fixed;
+        self
+    }
+
+    /// Leaves `gap` pixels between the panes.
+    #[must_use]
+    pub const fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    /// Where the first pane ends and where the second starts, from the split's left edge.
+    fn edges(&self, available: f32) -> (f32, f32) {
+        // A split that can show one pane alone keeps the minimum of both while it shows two.
+        let widest = if self.narrow_fallback.is_some() {
+            available.min((available - self.gap - self.min).max(self.min))
         } else {
-            width
+            available
+        };
+        let width = (self.width.clamp(self.min, self.max) + self.fixed).min(widest);
+        if self.trailing {
+            let second = available - width;
+            ((second - self.gap).max(0.0), second)
+        } else {
+            (width, (width + self.gap).min(available))
         }
+    }
+
+    /// The edge that is dragged, from the split's left edge.
+    fn dragged_edge(&self, available: f32) -> f32 {
+        let (first, second) = self.edges(available);
+        if self.trailing { second } else { first }
     }
 
     /// The strip around the boundary that starts a drag.
     fn handle(&self, bounds: Rectangle) -> Rectangle {
+        let (first, second) = self.edges(bounds.width);
+        let half = GRAB_MARGIN.max((second - first) / 2.0);
         Rectangle {
-            x: bounds.x + self.boundary(bounds.width) - GRAB_MARGIN,
+            x: bounds.x + f32::midpoint(first, second) - half,
             y: bounds.y,
-            width: GRAB_MARGIN * 2.0,
+            width: half * 2.0,
             height: bounds.height,
         }
     }
 
-    /// The resizable pane's width inside `available`: never wider than the split itself.
-    fn first_width(&self, available: f32) -> f32 {
-        self.width.clamp(self.min, self.max).min(available)
+    fn narrow_side(&self, available: f32) -> Option<usize> {
+        narrow_side(
+            available - self.gap - self.fixed,
+            self.min,
+            self.narrow_fallback,
+        )
     }
+}
+
+fn narrow_side(available: f32, minimum: f32, fallback: Option<usize>) -> Option<usize> {
+    (available < minimum * 2.0).then_some(fallback).flatten()
 }
 
 impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Message> {
@@ -129,7 +221,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State {
+            reported_narrow: self.known_narrow,
+            known_narrow: self.known_narrow,
+            ..State::default()
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -137,6 +233,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
     }
 
     fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<State>();
+        if state.known_narrow != self.known_narrow {
+            state.known_narrow = self.known_narrow;
+            state.reported_narrow = self.known_narrow;
+        }
         tree.diff_children(&self.panes);
     }
 
@@ -151,7 +252,42 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         limits: &layout::Limits,
     ) -> layout::Node {
         let size = limits.max();
-        let first_width = self.boundary(size.width);
+        let narrow_side = self.narrow_side(size.width);
+        let state = tree.state.downcast_mut::<State>();
+        state.narrow_side = narrow_side;
+        state.window_width.get_or_insert(self.window_width);
+        state.container_width = Some(size.width);
+        if let Some(side) = narrow_side {
+            state.grab_offset = None;
+            let [first, second] = self.panes.as_mut_slice() else {
+                return layout::Node::new(size);
+            };
+            let [first_tree, second_tree] = tree.children.as_mut_slice() else {
+                return layout::Node::new(size);
+            };
+            let empty = || layout::Node::new(Size::ZERO);
+            let (first_node, second_node) = if side == 0 {
+                (
+                    first.as_widget_mut().layout(
+                        first_tree,
+                        renderer,
+                        &layout::Limits::new(Size::ZERO, size),
+                    ),
+                    empty(),
+                )
+            } else {
+                (
+                    empty(),
+                    second.as_widget_mut().layout(
+                        second_tree,
+                        renderer,
+                        &layout::Limits::new(Size::ZERO, size),
+                    ),
+                )
+            };
+            return layout::Node::with_children(size, vec![first_node, second_node]);
+        }
+        let (first_width, second_start) = self.edges(size.width);
         let [first, second] = &mut self.panes;
         let [first_tree, second_tree] = tree.children.as_mut_slice() else {
             return layout::Node::new(size);
@@ -163,7 +299,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
             renderer,
             &layout::Limits::new(Size::ZERO, first_size),
         );
-        let second_size = Size::new((size.width - first_width).max(0.0), size.height);
+        let second_size = Size::new((size.width - second_start).max(0.0), size.height);
         let second_node = second
             .as_widget_mut()
             .layout(
@@ -171,7 +307,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
                 renderer,
                 &layout::Limits::new(Size::ZERO, second_size),
             )
-            .move_to(Point::new(first_width, 0.0));
+            .move_to(Point::new(second_start, 0.0));
 
         layout::Node::with_children(size, vec![first_node, second_node])
     }
@@ -184,6 +320,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         operation: &mut dyn Operation,
     ) {
         operation.container(None, layout.bounds());
+        if let Some(side) = tree.state.downcast_ref::<State>().narrow_side {
+            if let (Some(pane), Some(child), Some(child_layout)) = (
+                self.panes.get_mut(side),
+                tree.children.get_mut(side),
+                layout.children().nth(side),
+            ) {
+                pane.as_widget_mut()
+                    .operate(child, child_layout, renderer, operation);
+            }
+            return;
+        }
         operation.traverse(&mut |operation| {
             self.panes
                 .iter_mut()
@@ -211,10 +358,49 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         let handle = self.handle(bounds);
         let state = tree.state.downcast_mut::<State>();
 
+        if let Some(on_change) = &self.on_narrow_change {
+            let narrow = match event {
+                Event::Window(iced::window::Event::Resized(size)) => {
+                    let old_window_width = state.window_width.unwrap_or(self.window_width);
+                    let old_container_width = state.container_width.unwrap_or(bounds.width);
+                    // Window-resize events arrive before the next layout pass. Apply the window
+                    // delta to the last measured split bounds; batched resize events accumulate.
+                    let available = (old_container_width + size.width - old_window_width).max(0.0);
+                    state.window_width = Some(size.width);
+                    state.container_width = Some(available);
+                    Some(self.narrow_side(available).is_some())
+                }
+                // What was laid out settles it: a theme or a dragged sidebar resizes the split
+                // without the window.
+                Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                    Some(state.narrow_side.is_some())
+                }
+                _ => None,
+            };
+            if let Some(narrow) = narrow.filter(|narrow| state.reported_narrow != Some(*narrow)) {
+                state.reported_narrow = Some(narrow);
+                shell.publish((on_change)(narrow));
+            }
+        }
+
+        if let Some(side) = state.narrow_side {
+            if let (Some(pane), Some(child), Some(child_layout)) = (
+                self.panes.get_mut(side),
+                tree.children.get_mut(side),
+                layout.children().nth(side),
+            ) {
+                pane.as_widget_mut().update(
+                    child, event, child_layout, cursor, renderer, clipboard, shell, viewport,
+                );
+            }
+            return;
+        }
+
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(position) = cursor.position_over(handle) {
-                    state.grab_offset = Some(position.x - (handle.x + GRAB_MARGIN));
+                    let edge = bounds.x + self.dragged_edge(bounds.width);
+                    state.grab_offset = Some(position.x - edge);
                     shell.capture_event();
                     // The press belongs to the edge, not to what is under it.
                     return;
@@ -235,13 +421,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
                     let width = if self.trailing {
                         requested_trailing_width(
                             position.x,
-                            bounds.x + bounds.width,
+                            bounds.x + bounds.width - self.fixed,
                             grab_offset,
                             min,
                             max,
                         )
                     } else {
-                        requested_width(position.x, bounds.x, grab_offset, min, max)
+                        requested_width(position.x, bounds.x + self.fixed, grab_offset, min, max)
                     };
                     if (f32::from(width) - self.width).abs() >= 1.0 {
                         shell.publish((self.on_resize)(width));
@@ -275,6 +461,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         let dragging = tree.state.downcast_ref::<State>().grab_offset.is_some();
+        if let Some(side) = tree.state.downcast_ref::<State>().narrow_side {
+            return self
+                .panes
+                .get(side)
+                .zip(tree.children.get(side))
+                .zip(layout.children().nth(side))
+                .map_or(mouse::Interaction::None, |((pane, child), child_layout)| {
+                    pane.as_widget()
+                        .mouse_interaction(child, child_layout, cursor, viewport, renderer)
+                });
+        }
         if dragging || cursor.is_over(self.handle(layout.bounds())) {
             return mouse::Interaction::ResizingHorizontally;
         }
@@ -300,8 +497,26 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        if let Some(side) = tree.state.downcast_ref::<State>().narrow_side {
+            if let (Some(pane), Some(child), Some(child_layout)) = (
+                self.panes.get(side),
+                tree.children.get(side),
+                layout.children().nth(side),
+            ) && let Some(visible) = child_layout.bounds().intersection(viewport)
+            {
+                pane.as_widget()
+                    .draw(child, renderer, theme, style, child_layout, cursor, &visible);
+            }
+            return;
+        }
         for ((pane, tree), layout) in self.panes.iter().zip(&tree.children).zip(layout.children()) {
-            if let Some(visible) = layout.bounds().intersection(viewport) {
+            // A CSS theme can write over the top of a pane, where the screen has room for it.
+            let column = Rectangle {
+                y: viewport.y,
+                height: viewport.height,
+                ..layout.bounds()
+            };
+            if let Some(visible) = column.intersection(viewport) {
                 pane.as_widget()
                     .draw(tree, renderer, theme, style, layout, cursor, &visible);
             }
@@ -316,6 +531,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ResizableSplit<'_, Mess
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        if let Some(side) = tree.state.downcast_ref::<State>().narrow_side {
+            return self
+                .panes
+                .get_mut(side)
+                .zip(tree.children.get_mut(side))
+                .zip(layout.children().nth(side))
+                .and_then(|((pane, child), child_layout)| {
+                    pane.as_widget_mut()
+                        .overlay(child, child_layout, renderer, viewport, translation)
+                });
+        }
         overlay::from_children(
             &mut self.panes,
             tree,
@@ -335,7 +561,58 @@ impl<'a, Message: 'a> From<ResizableSplit<'a, Message>> for Element<'a, Message>
 
 #[cfg(test)]
 mod tests {
-    use super::{requested_trailing_width, requested_width};
+    use super::{narrow_side, requested_trailing_width, requested_width, resizable_split};
+    use iced::Rectangle;
+    use iced::widget::space;
+
+    #[test]
+    fn narrow_fallback_tracks_actual_available_width() {
+        assert_eq!(narrow_side(719.0, 360.0, Some(1)), Some(1));
+        assert_eq!(narrow_side(720.0, 360.0, Some(1)), None);
+        assert_eq!(narrow_side(719.0, 360.0, Some(0)), Some(0));
+        assert_eq!(narrow_side(719.0, 360.0, None), None);
+    }
+
+    #[test]
+    fn a_split_that_can_fall_back_keeps_both_minimums_beside_its_gap() {
+        let split = resizable_split(space(), space(), 900, (280, 2000), |_| ())
+            .trailing()
+            .gap(12.0)
+            .narrow_fallback(true);
+        assert_eq!(split.edges(800.0), (280.0, 292.0));
+        assert_eq!(split.narrow_side(572.0), None);
+        assert_eq!(split.edges(572.0), (280.0, 292.0));
+        assert_eq!(split.narrow_side(571.0), Some(1));
+    }
+
+    #[test]
+    fn a_gap_and_a_fixed_part_move_the_edges_and_not_the_width() {
+        let split = || resizable_split(space(), space(), 300, (200, 480), |_| ());
+        let bounds = Rectangle {
+            x: 10.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 50.0,
+        };
+        let plain = split();
+        assert_eq!(plain.edges(1000.0), (300.0, 300.0));
+        assert_eq!(
+            (plain.handle(bounds).x, plain.handle(bounds).width),
+            (306.0, 8.0)
+        );
+
+        let spaced = split().beside(82.0).gap(12.0);
+        assert_eq!(spaced.edges(1000.0), (382.0, 394.0));
+        assert_eq!(spaced.dragged_edge(1000.0), 382.0);
+        assert_eq!(
+            (spaced.handle(bounds).x, spaced.handle(bounds).width),
+            (392.0, 12.0)
+        );
+
+        let trailing = split().trailing().gap(12.0);
+        assert_eq!(trailing.edges(1000.0), (688.0, 700.0));
+        assert_eq!(trailing.dragged_edge(1000.0), 700.0);
+    }
 
     #[test]
     fn requested_trailing_width_follows_the_pointer_from_the_right() {

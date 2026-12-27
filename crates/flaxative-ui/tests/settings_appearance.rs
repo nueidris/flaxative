@@ -16,7 +16,7 @@ use flaxative_core::{SettingsTab, UserAction};
 use flaxative_ui::screens::settings::appearance::{self, AppearancePanel};
 use flaxative_ui::screens::settings::{self, Message, Outcome, Panel, State, language, themes};
 use fluxer_proto::models::UserSettingsPatch;
-use fluxer_proto::prefs::SyncedPreferences;
+use fluxer_proto::prefs::{ChannelTypingIndicatorMode, ChannelTypingMode, SyncedPreferences};
 use fluxer_proto::{GatewayEvent, Theme as ThemeChoice, TimeFormat, TimestampFormat};
 use iced::keyboard::{self, key};
 use iced::{Event, Point, mouse};
@@ -413,7 +413,7 @@ fn custom_themes_sentence_is_shown_and_nothing_else() {
             "Base theme",
             "Sync theme across devices",
             "Theme changes sync to all your devices. Off keeps this device on its own theme.",
-            "Custom themes are not available in Flaxative yet.",
+            "Custom themes are not available in Aurora yet.",
         ]
     );
     let texts = screen_texts(&app, &State::default());
@@ -430,6 +430,152 @@ fn custom_themes_sentence_is_shown_and_nothing_else() {
 // --- Appearance --------------------------------------------------------------------------
 
 #[test]
+fn active_now_toggle_drives_the_friends_sidebar_and_syncs() {
+    use flaxative_ui::screens::main::{friends, media};
+
+    let mut app = app_on(SettingsTab::Appearance);
+    let mut state = State::default();
+    assert!(has(
+        &screen_texts(&app, &state),
+        appearance::SHOW_ACTIVE_NOW
+    ));
+    assert_eq!(
+        appearance::model(&app, "active-now"),
+        Some(AppearancePanel::ActiveNow {
+            shown: true,
+            writable: true
+        }),
+    );
+
+    let page = friends::State::default();
+    let mut images = media::State::default();
+    let mut harness = Harness::new();
+    images.window_width = Some(1100.0);
+    let mut frame = harness.frame(friends::view(&app, &page, &images));
+    assert!(!has(&harness.texts(&mut frame), "Active Now"));
+    drop(frame);
+    images.window_width = Some(1280.0);
+    let mut frame = harness.frame(friends::view(&app, &page, &images));
+    assert!(has(&harness.texts(&mut frame), "Active Now"));
+    drop(frame);
+
+    let effects = act_saved(
+        &mut app,
+        &mut state,
+        Message::Appearance(appearance::Message::ShowActiveNow(false)),
+    );
+    let changes = writes(&effects);
+    assert_eq!(changes.len(), 1);
+    assert!(!prefs_sent(changes[0]).privacy.show_active_now_value());
+    let mut frame = harness.frame(friends::view(&app, &page, &images));
+    assert!(!has(&harness.texts(&mut frame), "Active Now"));
+    drop(frame);
+
+    let mut preferences = app.user_settings.queue.prefs().expect("prefs").clone();
+    preferences.privacy.set_show_active_now(true);
+    remote_prefs(&mut app, &preferences);
+    let mut frame = harness.frame(friends::view(&app, &page, &images));
+    assert!(has(&harness.texts(&mut frame), "Active Now"));
+}
+
+#[test]
+fn active_now_card_joins_silently_and_rejects_stale_activity() {
+    use flaxative_ui::screens::main::friends;
+    use fluxer_proto::Snowflake;
+    use serde_json::json;
+
+    let mut app = app_on(SettingsTab::Appearance);
+    app.ui.selected_guild = None;
+    app.ui.selected_channel = None;
+    let friend = Snowflake(1554240000000000002);
+    let channel = Snowflake(1554246065299914752);
+    let mut page = friends::State::default();
+    let relationship = |share| {
+        ApiResult::Relationships(
+            serde_json::from_value(json!([
+                { "id": friend, "type": 1, "friend_shares_voice_activity": share },
+            ]))
+            .expect("synthetic relationship"),
+        )
+    };
+    app.apply(CoreEvent::Api(relationship(true)));
+    app.apply(CoreEvent::Gateway(
+        GatewayEvent::from_dispatch(
+            "VOICE_STATE_UPDATE",
+            json!({
+                "user_id": friend, "channel_id": channel, "connection_id": "test-active-now",
+            }),
+        )
+        .expect("synthetic voice update"),
+    ));
+    let actions = friends::update(
+        &mut page,
+        friends::Message::JoinActivity(channel),
+        &app,
+        false,
+    );
+    assert!(matches!(actions.as_slice(), [
+        UserAction::SelectGuild(None),
+        UserAction::SelectChannel(open),
+        UserAction::JoinVoice { guild_id: None, channel_id },
+    ] if *open == channel && *channel_id == channel));
+    app.apply(CoreEvent::Api(relationship(false)));
+    assert!(
+        friends::update(
+            &mut page,
+            friends::Message::JoinActivity(channel),
+            &app,
+            false
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn appearance_app_font_is_a_device_setting_and_not_an_account_write() {
+    use flaxative_core::settings::local::AppFontKind;
+    let mut app = app_on(SettingsTab::Appearance);
+    let mut state = State::default();
+    assert_eq!(settings_pages::app_font(&app), AppFontKind::FluxerSans);
+    for (on, expected) in [
+        (true, AppFontKind::System),
+        (false, AppFontKind::FluxerSans),
+    ] {
+        let effects = act(
+            &mut app,
+            &mut state,
+            Message::Appearance(appearance::Message::UseSystemFont(on)),
+        );
+        assert!(writes(&effects).is_empty());
+        assert_eq!(
+            saved(&effects).expect("machine save").appearance.app_font,
+            expected
+        );
+        assert_eq!(
+            appearance::model(&app, "app-font"),
+            Some(AppearancePanel::AppFont {
+                kind: expected,
+                writable: true,
+            })
+        );
+        assert!(
+            act(
+                &mut app,
+                &mut state,
+                Message::Appearance(appearance::Message::UseSystemFont(on)),
+            )
+            .is_empty()
+        );
+    }
+    let mut harness = Harness::new();
+    let panel = appearance::model(&app, "app-font").expect("built");
+    let mut frame = harness.frame(appearance::view(&panel, &app, &state.appearance, None));
+    let texts = harness.texts(&mut frame);
+    assert!(has(&texts, "App font"));
+    assert!(has(&texts, "Use system font"));
+}
+
+#[test]
 fn appearance_links_to_themes() {
     let app = app_on(SettingsTab::Appearance);
     let panels = appearance_panels(&app);
@@ -439,8 +585,11 @@ fn appearance_links_to_themes() {
         .map(|panel| match panel {
             Panel::Appearance(AppearancePanel::Theme) => "theme".to_owned(),
             Panel::Appearance(AppearancePanel::Zoom { .. }) => "zoom".to_owned(),
+            Panel::Appearance(AppearancePanel::AppFont { .. }) => "app font".to_owned(),
             Panel::Appearance(AppearancePanel::Messages(_)) => "messages".to_owned(),
+            Panel::Appearance(AppearancePanel::Interface { .. }) => "interface".to_owned(),
             Panel::Appearance(AppearancePanel::ChannelList { .. }) => "channel list".to_owned(),
+            Panel::Appearance(AppearancePanel::ActiveNow { .. }) => "active now".to_owned(),
             Panel::Placeholder { section, .. } => format!("later: {section:?}"),
             // Settings plan Task 22.
             Panel::StreamingPrivacy(_) => "streaming privacy".to_owned(),
@@ -454,10 +603,11 @@ fn appearance_links_to_themes() {
         [
             "theme",
             "zoom",
+            "app font",
             "messages",
-            "later: Some(\"Interface\")",
+            "interface",
             "channel list",
-            "later: Some(\"Active now\")",
+            "active now",
             "streaming privacy",
             "window",
         ]
@@ -762,7 +912,10 @@ fn preview_follows_every_change_before_it_is_saved() {
         [false, true, true, false, true]
     );
     assert_eq!(names(&comfy).len(), 2, "{comfy:?}");
-    assert!(comfy.iter().any(|(text, _)| text == "2:30 PM"), "{comfy:?}");
+    assert!(
+        comfy.iter().any(|(text, _)| text == "Today at 2:30 PM"),
+        "{comfy:?}"
+    );
 
     // Dense, before the server answers: every row has its name and its time.
     let effects = act(
@@ -803,6 +956,87 @@ fn preview_follows_every_change_before_it_is_saved() {
     );
     let placed = preview_texts(&app);
     assert!(placed.iter().any(|(text, _)| text == "14:30"), "{placed:?}");
+}
+
+#[test]
+fn channel_typing_radio_writes_and_follows_server() {
+    let mut app = app_on(SettingsTab::Appearance);
+    let mut state = State::default();
+    let panel = |app: &App| appearance::model(app, "interface").expect("Interface is built");
+    assert_eq!(
+        panel(&app),
+        AppearancePanel::Interface {
+            mode: ChannelTypingMode::Avatars
+        }
+    );
+    let texts = screen_texts(&app, &state);
+    assert!(has(&texts, appearance::TYPING_INDICATORS));
+    // Radio draws its own label; the text-widget collector only sees descriptions.
+    // Test the actual isolated interface controls by clicking each of them.
+    for (mode, label, description) in appearance::TYPING_OPTIONS {
+        let description = description.expect("description");
+        assert!(has(&texts, description), "{label}: {texts:?}");
+        let mut harness = Harness::new();
+        let mut frame = harness.frame(appearance::view(
+            &panel(&app),
+            &app,
+            &state.appearance,
+            None,
+        ));
+        let position = harness
+            .placed(&mut frame)
+            .into_iter()
+            .find(|(text, _)| text == description)
+            .map(|(_, bounds)| Point::new(bounds.x + 4.0, bounds.y - 12.0))
+            .expect("description under its radio");
+        let clicked = harness.click(&mut frame, position, mouse::Button::Left);
+        assert!(matches!(
+            clicked.as_slice(),
+            [appearance::Message::ChannelTyping(picked)] if *picked == mode
+        ), "{label}: {clicked:?}");
+    }
+    for mode in [
+        ChannelTypingMode::IndicatorOnly,
+        ChannelTypingMode::Hidden,
+        ChannelTypingMode::Avatars,
+    ] {
+        let effects = act_saved(
+            &mut app,
+            &mut state,
+            Message::Appearance(appearance::Message::ChannelTyping(mode)),
+        );
+        let sent = writes(&effects);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            prefs_sent(sent[0])
+                .accessibility
+                .channel_typing_indicator_mode,
+            mode.into()
+        );
+        assert_eq!(panel(&app), AppearancePanel::Interface { mode });
+        // A successful settings PATCH is also echoed on the gateway (in server order).
+        // Pair it with its HTTP response before simulating a distinct remote write.
+        let echo = app.user_settings.queue.settings().expect("settings").clone();
+        app.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(echo)));
+        assert!(!app.user_settings.queue.busy());
+        assert!(
+            act(
+                &mut app,
+                &mut state,
+                Message::Appearance(appearance::Message::ChannelTyping(mode))
+            )
+            .is_empty()
+        );
+    }
+    let mut prefs = SyncedPreferences::default();
+    prefs.accessibility.channel_typing_indicator_mode = ChannelTypingIndicatorMode::Hidden;
+    remote_prefs(&mut app, &prefs);
+    assert_eq!(
+        panel(&app),
+        AppearancePanel::Interface {
+            mode: ChannelTypingMode::Hidden
+        }
+    );
 }
 
 #[test]

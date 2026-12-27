@@ -15,9 +15,10 @@
 //!   [=====o-----]  12px  16px  24px
 //!   Space between message groups (↺)    16px
 //!   ( ) Comfy / ( ) Dense, "Hide user avatars" in Dense
-//! Interface (placeholder)
+//! Interface: channel-list typing indicator mode and live preview
 //! Channel list      Show unread indicator on muted channels  [ ]
-//! Active now, Streaming privacy (placeholders)
+//! Active now          Show active now on the home screen  [ ]
+//! Streaming privacy
 //! Window            Use the system title bar  [ ]  (Flaxative, #1500)
 //! ```
 //!
@@ -38,9 +39,10 @@ use flaxative_core::settings::SettingsAction;
 use flaxative_core::settings::appearance::{
     self as rules, AppearanceAction, FONT_SIZE_STOPS, GROUP_SPACING_STOPS,
 };
-use flaxative_core::settings::local::{LocalChange, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN};
+use flaxative_core::settings::local::{AppFontKind, LocalChange, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN};
 use flaxative_core::settings::queue::PrefsChange;
 use flaxative_core::{App, MessageRecord, MessageState, SettingsTab, UserAction};
+use fluxer_proto::prefs::ChannelTypingMode;
 use fluxer_proto::{Snowflake, UserPartial};
 use iced::widget::text::Span;
 use iced::widget::{Column, column, container, rich_text, row, slider as iced_slider, span, text};
@@ -70,6 +72,9 @@ pub const THEMES_LINK_AFTER: &str = ".";
 pub const APP_ZOOM_LEVEL: &str = "App zoom level";
 /// `RESET_ZOOM_DESCRIPTOR` (`ScalingTab.tsx:38-41`), the reset button's label.
 pub const RESET_ZOOM: &str = "Reset zoom";
+pub const APP_FONT: &str = "App font";
+pub const USE_SYSTEM_FONT: &str = "Use system font";
+pub const USE_SYSTEM_FONT_DESCRIPTION: &str = "Uses an installed system interface font instead of Fluxer Sans when available. Custom theme fonts take precedence.";
 /// `MESSAGES_3_DESCRIPTOR` (`settings_utils/section_registry/SharedDescriptors.ts:834-835`).
 pub const MESSAGES: &str = "Messages";
 /// `CHAT_FONT_SIZE_DESCRIPTOR` (`ScalingTab.tsx:22-25`).
@@ -89,10 +94,34 @@ pub const DENSE: &str = "Dense";
 pub const DENSE_DESCRIPTION: &str = "Maximizes visible messages with minimal spacing.";
 /// `HIDE_USER_AVATARS_DESCRIPTOR` (`MessagesTab.tsx:78-81`).
 pub const HIDE_USER_AVATARS: &str = "Hide user avatars";
+/// Canonical InterfaceTab.tsx labels and descriptions; one source for the controls and search.
+pub const TYPING_INDICATORS: &str = "Channel list typing indicators";
+pub const TYPING_PREVIEW_CHANNEL: &str = "general";
+pub const TYPING_OPTIONS: [(ChannelTypingMode, &str, Option<&str>); 3] = [
+    (
+        ChannelTypingMode::Avatars,
+        "Typing indicator + avatars",
+        Some("Show typing indicator with user avatars in the channel list"),
+    ),
+    (
+        ChannelTypingMode::IndicatorOnly,
+        "Typing indicator only",
+        Some("Show just the typing indicator without avatars"),
+    ),
+    (
+        ChannelTypingMode::Hidden,
+        "Hidden",
+        Some("Don't show typing indicators in the channel list"),
+    ),
+];
 /// `CHANNEL_LIST_DESCRIPTOR` (`SharedDescriptors.ts:839-840`).
 pub const CHANNEL_LIST: &str = "Channel list";
 /// `SHOW_UNREAD_INDICATOR_ON_MUTED_CHANNELS_DESCRIPTOR` (`ChannelListTab.tsx:11-14`).
 pub const SHOW_FADED_UNREAD: &str = "Show unread indicator on muted channels";
+pub const ACTIVE_NOW: &str = "Active now";
+pub const SHOW_ACTIVE_NOW: &str = "Show active now on the home screen";
+pub const SHOW_ACTIVE_NOW_DESCRIPTION: &str =
+    "See which friends are active in voice, who is already there, and join when you can.";
 /// New string (#1500): the section of Flaxative's own window setting, at the end of the page.
 pub const WINDOW: &str = "Window";
 /// New string (#1500): this machine's `[appearance] system_title_bar`. The original's
@@ -160,10 +189,18 @@ pub enum AppearancePanel {
     Theme,
     /// "App zoom level", in percent.
     Zoom { zoom: u16 },
+    AppFont {
+        kind: AppFontKind,
+        writable: bool,
+    },
     /// "Messages": font size, spacing, Comfy or Dense, "Hide user avatars".
     Messages(AppearancePage),
+    /// "Interface": channel list typing indicators.
+    Interface { mode: ChannelTypingMode },
     /// "Channel list": "Show unread indicator on muted channels".
     ChannelList { faded_unread: bool },
+    /// The account's Friends sidebar visibility.
+    ActiveNow { shown: bool, writable: bool },
     /// "Window" (#1500): "Use the system title bar", as it applies (the choice, or the
     /// desktop's default while none was made).
     Window { system_title_bar: bool },
@@ -183,9 +220,20 @@ pub fn model(app: &App, id: &str) -> Option<AppearancePanel> {
     Some(match id {
         "theme" => AppearancePanel::Theme,
         "app-zoom-level" => AppearancePanel::Zoom { zoom: page.zoom },
+        "app-font" => AppearancePanel::AppFont {
+            kind: settings_pages::app_font(app),
+            writable: app.machine.settings.is_some(),
+        },
         "messages" => AppearancePanel::Messages(page),
+        "interface" => AppearancePanel::Interface {
+            mode: settings_pages::accessibility(app).channel_typing_indicator_mode,
+        },
         "channel-list" => AppearancePanel::ChannelList {
             faded_unread: page.show_faded_unread_on_muted_channels,
+        },
+        "active-now" => AppearancePanel::ActiveNow {
+            shown: flaxative_core::social::active_now::shown(app),
+            writable: app.user_settings.queue.prefs().is_some(),
         },
         "window" => AppearancePanel::Window {
             system_title_bar: crate::app::system_title_bar(
@@ -208,6 +256,7 @@ pub enum Message {
     ZoomReleased,
     /// The zoom section's reset.
     ZoomReset,
+    UseSystemFont(bool),
     /// "Chat font size" moved to this stop.
     FontSize(u8),
     FontSizeReset,
@@ -218,8 +267,12 @@ pub enum Message {
     Compact(bool),
     /// "Hide user avatars".
     HideAvatars(bool),
+    /// "Channel list typing indicators".
+    ChannelTyping(ChannelTypingMode),
     /// "Show unread indicator on muted channels".
     FadedUnread(bool),
+    /// Show the Active now sidebar on Friends.
+    ShowActiveNow(bool),
     /// "Use the system title bar" (#1500).
     SystemTitleBar(bool),
     /// Something in the preview, which does nothing.
@@ -261,6 +314,16 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Option<UserActi
             state.zoom_drag = None;
             appearance(AppearanceAction::ZoomReset)
         }
+        Message::UseSystemFont(on) => {
+            let kind = if on {
+                AppFontKind::System
+            } else {
+                AppFontKind::FluxerSans
+            };
+            (app.machine.settings.is_some() && kind != settings_pages::app_font(app)).then_some(
+                UserAction::Settings(SettingsAction::Local(LocalChange::AppFont(kind))),
+            )
+        }
         Message::FontSize(size) if size == page.font_size => None,
         Message::FontSize(size) => appearance(AppearanceAction::SetFontSize(f64::from(size))),
         Message::FontSizeReset => {
@@ -277,9 +340,24 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Option<UserActi
         // The appearance account's (multi-instance plan, decision 11), as the sliders.
         Message::Compact(compact) => appearance(AppearanceAction::SetCompact(compact)),
         Message::HideAvatars(hide) => appearance(AppearanceAction::SetHideAvatars(hide)),
+        Message::ChannelTyping(mode)
+            if mode == settings_pages::accessibility(app).channel_typing_indicator_mode =>
+        {
+            None
+        }
+        Message::ChannelTyping(mode) => settings(SettingsAction::WritePrefs(vec![
+            PrefsChange::ChannelTypingIndicatorMode(mode),
+        ])),
         Message::FadedUnread(on) => settings(SettingsAction::WritePrefs(vec![
             PrefsChange::ShowFadedUnreadOnMutedChannels(on),
         ])),
+        Message::ShowActiveNow(on) => (app.user_settings.queue.prefs().is_some()
+            && on != flaxative_core::social::active_now::shown(app))
+        .then(|| {
+            UserAction::Settings(SettingsAction::WritePrefs(vec![
+                PrefsChange::ShowActiveNow(on),
+            ]))
+        }),
         // This machine's, written at once; the shell applies it to the open window.
         Message::SystemTitleBar(on) => {
             settings(SettingsAction::Local(LocalChange::SystemTitleBar(on)))
@@ -342,7 +420,21 @@ pub fn view<'a>(
             .spacing(DARK.spacing.s5)
             .into(),
         AppearancePanel::Zoom { zoom } => zoom_view(state.zoom_drag.unwrap_or(*zoom), *zoom),
+        AppearancePanel::AppFont { kind, writable } => section(
+            APP_FONT,
+            None,
+            Some(form_row(
+                USE_SYSTEM_FONT,
+                Some(USE_SYSTEM_FONT_DESCRIPTION),
+                toggler(*kind == AppFontKind::System)
+                    .size(20)
+                    .on_toggle_maybe((*writable).then_some(Message::UseSystemFont))
+                    .style(palette::toggler::form)
+                    .into(),
+            )),
+        ),
         AppearancePanel::Messages(page) => messages_view(page),
+        AppearancePanel::Interface { mode } => interface_view(*mode),
         AppearancePanel::ChannelList { faded_unread } => section(
             CHANNEL_LIST,
             None,
@@ -352,6 +444,19 @@ pub fn view<'a>(
                 toggler(*faded_unread)
                     .size(20)
                     .on_toggle(Message::FadedUnread)
+                    .style(palette::toggler::form)
+                    .into(),
+            )),
+        ),
+        AppearancePanel::ActiveNow { shown, writable } => section(
+            ACTIVE_NOW,
+            None,
+            Some(form_row(
+                SHOW_ACTIVE_NOW,
+                Some(SHOW_ACTIVE_NOW_DESCRIPTION),
+                toggler(*shown)
+                    .size(20)
+                    .on_toggle_maybe((*writable).then_some(Message::ShowActiveNow))
                     .style(palette::toggler::form)
                     .into(),
             )),
@@ -370,6 +475,44 @@ pub fn view<'a>(
             )),
         ),
     }
+}
+
+fn interface_view<'a>(mode: ChannelTypingMode) -> Element<'a, Message> {
+    use crate::screens::main::channel_typing;
+    use crate::theme::icons::{self, IconName};
+    use iced::widget::svg;
+    let indicator = channel_typing::preview(mode);
+    let preview = container(
+        row![
+            svg(icons::svg(IconName::TextChannel))
+                .width(20)
+                .height(20)
+                .style(|theme: &Theme, _| svg::Style {
+                    color: Some(theme.colors().text_secondary)
+                }),
+            text(TYPING_PREVIEW_CHANNEL).size(16).width(Fill),
+        ]
+        .push(
+            indicator
+                .as_ref()
+                .map(|indicator| channel_typing::view(indicator, None)),
+        )
+        .spacing(6)
+        .align_y(iced::Center),
+    )
+    .width(240)
+    .padding(8)
+    .style(|theme: &Theme| container::Style {
+        background: Some(theme.colors().background_modifier_hover.into()),
+        border: border::rounded(6),
+        ..container::Style::default()
+    });
+    let controls = radio_group(&TYPING_OPTIONS, Some(mode), Message::ChannelTyping);
+    section(
+        TYPING_INDICATORS,
+        None,
+        Some(column![preview, controls].spacing(DARK.spacing.s5).into()),
+    )
 }
 
 /// "Theme": the sentence with its link (`ThemesLinkContent.tsx`), in `--text-primary-muted`,
@@ -621,6 +764,7 @@ pub fn preview_records(app: &App) -> Vec<(MessageRecord, bool)> {
                 referenced_message: None,
                 nonce: None,
                 call: None,
+                poll: None,
             };
             let new_group = previous.is_none_or(|before| minutes - before > GROUP_TIMEOUT_MINUTES);
             previous = Some(minutes);
@@ -653,6 +797,7 @@ fn preview<'a>(
         revealed_spoilers: &revealed_spoilers,
         revealed_attachments: &revealed_attachments,
         selection: RowSelection::Off,
+        poll: None,
     };
     let rows =
         preview_records(app)

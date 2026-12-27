@@ -41,6 +41,7 @@ How lines get their version (nothing to do per release):
 
 ### Highlights
 
+- Polls: vote, change or take back your vote and watch the results move, see who voted where the poll allows it, create a poll from the plus menu, end your own early, and jump from the result message to its poll (#3)
 - A community's icon in the community bar shows how many messages are unread there, from 1 to 99 and then 99+, in place of the small white unread mark, on servers that count them; elsewhere nothing changes
 - The member list of a community of any size now scrolls from its first member to its last: members load as you scroll, with grey placeholder rows for a moment where they have not arrived yet (#195)
 - The voice overlay can sit anywhere on the screen: Settings → Voice & video → Overlay has "Horizontal offset" and "Vertical offset" to move it away from its corner (#1059)
@@ -63,6 +64,8 @@ How lines get their version (nothing to do per release):
 - With several accounts, click an account's name in the community bar (or Shift+Tab to it from the message box and press Enter) to collapse its group to its DM button, which then shows the unread and mention badges of everything hidden; it stays collapsed after a restart (#1576)
 - Settings → Profile can now edit your profile for one community: pick it under "Profile type" to give yourself a nickname, avatar, banner, bio, pronouns and accent color there (#1092)
 - Flaxative asks before it sends a message, edit, forum post or forward that looks like it has a Fluxer login, bot or app token in it; Cancel leaves your text as it was, and your personal notes are not checked
+- Favorites in the inbox can search everything you saved, not only the items already loaded: type a word and press Enter or "Search all" (on instances that offer this search) (#9)
+- Bookmarking a message now saves it to Favorites, on instances that have it; the "Messages" list there shows each bookmark's saved message, jumps to the original, and follows bookmarks you add or remove elsewhere (#9)
 
 ### Fixes
 
@@ -231,9 +234,11 @@ How lines get their version (nothing to do per release):
 - Settings written by a newer version of Flaxative are no longer lost when an older version saves the settings file (#882)
 - On Windows, opening Flaxative again or opening a fluxer:// link hands it only to your own running Flaxative, never to a program another user of the computer started (#896)
 - Started where there is no display, Flaxative now says so and exits instead of crashing (#98)
+- Turning the mouse wheel over the messages of a channel now scrolls them smoothly, as in the original app, instead of in jumps; with reduced motion on they still move at once
 - A video whose sound ends before its pictures no longer freezes when the sound ends, and no longer loads the rest of the video into memory while it plays (#469)
 - Muting or changing the notifications of a community or channel twice in quick succession no longer briefly undoes the second change when the server confirms the first (#559)
 - Stopped with SIGTERM (kill, systemctl --user stop) while it is shutting down, Flaxative now exits with code 143 as other programs do, not 130, which means Ctrl-C (#754)
+- Messages you bookmarked in an earlier session now show as bookmarked in a message's menu and in the longer bar you get with Shift, without opening the inbox first. If a bookmark cannot be added or removed, Flaxative says so and shows the previous state again
 
 ### Other
 

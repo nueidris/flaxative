@@ -18,9 +18,10 @@ use crate::error::PlaybackError;
 use crate::hw::{HwKind, HwPreference};
 use crate::video::{self, VideoDecoder, VideoMsg, emit};
 
-/// Players open at once, process-wide. The store keeps below it; the next one is refused with
+/// Players open at once, process-wide: the store opens at most eight, and two are for the video
+/// behind the client while another takes its place. The next one is refused with
 /// `Error(Unsupported("too many players"))`.
-pub const MAX_PLAYERS: usize = 8;
+pub const MAX_PLAYERS: usize = 10;
 /// The demuxer stops reading at this much queued audio…
 const MAX_QUEUED_AUDIO: Duration = Duration::from_secs(2);
 /// …or this many queued video packets (while the audio has some margin).

@@ -19,9 +19,8 @@
 //! to go back to: the window shows today's login screen on its own.
 
 use flaxative_core::{AccountKey, App, ClientAction};
-use iced::widget::row;
 
-use super::{Message, RailModel};
+use super::{Message, RailModel, guild_rail};
 use crate::Element;
 use crate::app::Local;
 use crate::message::UiMessage;
@@ -45,9 +44,9 @@ pub fn view<'a>(adding: &'a App, local: &'a Local, rail: &RailModel) -> Element<
         message => UiMessage::Login(message),
     });
     let front = rail.front().map(|group| group.key);
-    let rail = super::guild_rail::view(rail, &local.media, false, None, true)
+    let rail = guild_rail::view(rail, &local.media, false, None, true, false)
         .map(move |message| rail_press(front, message));
-    row![rail, login].into()
+    guild_rail::beside(rail, login)
 }
 
 /// What a press in the rail beside the account being added does (see the [module](self)).
@@ -58,7 +57,9 @@ fn rail_press(front: Option<AccountKey>, message: Message) -> UiMessage {
         // Already adding: the shell keeps this screen ([`crate::app`]).
         Message::AddAccount => return UiMessage::Main(Message::AddAccount),
         // A group's label collapses or expands it (#1576): the adding goes on.
-        collapse @ Message::SetRailCollapsed { .. } => return UiMessage::Main(collapse),
+        collapse @ (Message::SetRailCollapsed { .. } | Message::ToggleGuildFolder(..)) => {
+            return UiMessage::Main(collapse);
+        }
         Message::InAccount(key, message) => (Some(key), *message),
         message => (front, message),
     };

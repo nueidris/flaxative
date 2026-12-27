@@ -380,7 +380,7 @@ fn confirm_restart_modal_buttons() {
     assert!(
         modal
             .text
-            .contains("Flaxative restarts on 2026.1113.412 and puts you back in Hangout."),
+            .contains("Aurora restarts on 2026.1113.412 and puts you back in Hangout."),
         "{modal:?}"
     );
     let buttons: Vec<(&str, UpdateAction)> = modal
@@ -427,7 +427,7 @@ fn confirm_restart_modal_says_a_screen_share_does_not_come_back() {
     let modal = update_modal::model(&app).expect("the confirmation opens");
     assert_eq!(
         modal.text,
-        "Flaxative restarts on 2026.1113.412 and puts you back in Hangout.\n\n\
+        "Aurora restarts on 2026.1113.412 and puts you back in Hangout.\n\n\
          Your screen share stops and does not come back by itself: share again after the \
          restart."
     );
@@ -462,7 +462,7 @@ fn confirm_restart_modal_names_the_newer_release_downloading() {
     assert!(
         modal
             .text
-            .contains("Flaxative restarts on 2026.1114.3 and puts you back in Hangout."),
+            .contains("Aurora restarts on 2026.1114.3 and puts you back in Hangout."),
         "{modal:?}"
     );
 }
@@ -472,7 +472,7 @@ fn manual_download_modal_shows_path_and_show_in_folder() {
     let mut app = manually_downloaded(ManualReason::ReadOnlyLocation);
     let modal = update_modal::model(&app).expect("the manual download modal opens");
     assert_eq!(modal.kind, ModalKind::Downloaded);
-    assert_eq!(modal.title, "Flaxative 2026.1113.412 is downloaded");
+    assert_eq!(modal.title, "Aurora 2026.1113.412 is downloaded");
     assert_eq!(
         modal.path.as_deref(),
         Some("~/Downloads/Flaxative-2026.1113.412.AppImage")
@@ -508,7 +508,7 @@ fn package_format_changed_modal_says_run_the_installer_once() {
     assert!(
         modal
             .text
-            .contains("Run the installer once to install Flaxative; after that it updates itself."),
+            .contains("Run the installer once to install Aurora; after that it updates itself."),
         "{modal:?}"
     );
     assert!(
@@ -588,7 +588,7 @@ fn install_on_quit_switch_is_on_by_default_and_sends_set_automatic() {
     assert!(
         controls
             .automatic_help
-            .starts_with("Updates download in the background and install when you quit Flaxative."),
+            .starts_with("Updates download in the background and install when you quit Aurora."),
         "{controls:?}"
     );
     let action = settings_action(
@@ -715,7 +715,7 @@ fn client_info_click_copies_build_info() {
     started(&mut app, Some("2026.1113.412"), InstallCapability::Restart);
     let line = client_info::model(&app).expect("the footer shows");
     assert!(
-        line.starts_with("Nightly Flaxative 2026.1113.412 (0123456789ab)\n"),
+        line.starts_with("Nightly Aurora 2026.1113.412 (0123456789ab)\n"),
         "{line:?}"
     );
     let mut state = settings::State::default();
@@ -753,16 +753,23 @@ mod rendered {
 
     /// The centre of the header tool `n` places from the right (0: the inbox).
     fn tool(n: f32) -> Point {
-        let width = super::headless::SIZE.width;
+        tool_at(super::headless::SIZE, n, 12.0)
+    }
+
+    fn tool_at(size: iced::Size, n: f32, gap: f32) -> Point {
         Point::new(
-            width - EDGE - TOOL / 2.0 - n * (TOOL + GAP),
+            size.width - EDGE - TOOL / 2.0 - n * (TOOL + gap),
             DARK.layout.header_height / 2.0,
         )
     }
 
     fn click_main(app: &App, at: Point) -> Vec<String> {
+        click_main_at(app, super::headless::SIZE, at)
+    }
+
+    fn click_main_at(app: &App, size: iced::Size, at: Point) -> Vec<String> {
         let local = flaxative_ui::Local::default();
-        let mut harness = Harness::new();
+        let mut harness = Harness::sized(size);
         let mut frame = harness.frame(flaxative_ui::view(app, &local));
         harness
             .click(&mut frame, at, mouse::Button::Left)
@@ -847,9 +854,17 @@ mod rendered {
     fn button_sits_before_the_existing_header_tools() {
         let app = available();
         // `ChannelHeader.tsx:1152`: the search bar, the update button, the inbox.
-        assert_eq!(click_main(&app, tool(1.0)), [update_clicked()]);
         let inbox = format!("{:?}", UiMessage::Main(main::Message::ToggleInbox));
-        assert_eq!(click_main(&app, tool(0.0)), [inbox]);
+        // At minimum and normal compact widths, the two tools are still adjacent
+        // and reachable; wide layouts retain their original spacing.
+        for (size, gap) in [
+            (iced::Size::new(800.0, 600.0), 12.0),
+            (super::headless::SIZE, 12.0),
+            (iced::Size::new(1280.0, 720.0), GAP),
+        ] {
+            assert_eq!(click_main_at(&app, size, tool_at(size, 1.0, gap)), [update_clicked()], "{size:?}");
+            assert_eq!(click_main_at(&app, size, tool_at(size, 0.0, gap)), [inbox.clone()], "{size:?}");
+        }
     }
 
     /// Under the client's title bar the header has neither the update button nor the inbox:

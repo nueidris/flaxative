@@ -1,7 +1,7 @@
 //! The Flaxative Preview build (multi-instance spec §13, plan Task 0): with the `preview`
 //! feature every identity value differs from the daily build's, so the two install and run
 //! side by side and the Preview never reads or changes the daily build's folders, keyring
-//! entries, lock, URL scheme, AppUserModelID or update feed.
+//! entries, lock, URL scheme or AppUserModelID.
 //!
 //! The preview tests are compiled only with the feature:
 //! `cargo test -p flaxative-platform --features preview --test preview_identity` (`cargo xtask
@@ -15,21 +15,17 @@ mod preview {
     };
 
     /// The daily build's values, copied as literals: the feature must change every one.
-    const STANDARD: [(&str, &str); 8] = [
+    const STANDARD: [(&str, &str); 7] = [
         ("APP_NAME", "flaxative"),
-        ("APP_DISPLAY_NAME", "Flaxative"),
+        ("APP_DISPLAY_NAME", "Aurora"),
         ("APP_ID", "flaxative"),
         ("WINDOWS_APP_USER_MODEL_ID", "Forked.Flaxative"),
         ("secrets::SERVICE", "flaxative"),
         ("desktop_entry::OUR_SCHEME", "flaxative"),
         ("desktop_entry::DESKTOP_FILE", "flaxative.desktop"),
-        (
-            "update::http::FEED_BASE",
-            "https://git.forked.io/charles/fluxer-native/releases/download/update-feed",
-        ),
     ];
 
-    fn preview_values() -> [(&'static str, &'static str); 8] {
+    fn preview_values() -> [(&'static str, &'static str); 7] {
         [
             ("APP_NAME", APP_NAME),
             ("APP_DISPLAY_NAME", APP_DISPLAY_NAME),
@@ -38,7 +34,6 @@ mod preview {
             ("secrets::SERVICE", secrets::SERVICE),
             ("desktop_entry::OUR_SCHEME", desktop_entry::OUR_SCHEME),
             ("desktop_entry::DESKTOP_FILE", desktop_entry::DESKTOP_FILE),
-            ("update::http::FEED_BASE", update::http::FEED_BASE),
         ]
     }
 
@@ -51,15 +46,12 @@ mod preview {
         // The values spec §13 and the plan name.
         assert_eq!(APP_NAME, "flaxative-preview");
         assert_eq!(APP_ID, "flaxative-preview");
-        assert_eq!(APP_DISPLAY_NAME, "Flaxative Preview");
+        assert_eq!(APP_DISPLAY_NAME, "Aurora Preview");
         assert_eq!(WINDOWS_APP_USER_MODEL_ID, "Forked.FlaxativePreview");
         assert_eq!(secrets::SERVICE, "flaxative-preview");
         assert_eq!(desktop_entry::OUR_SCHEME, "flaxative-preview");
         assert_eq!(desktop_entry::DESKTOP_FILE, "flaxative-preview.desktop");
-        assert_eq!(
-            update::http::FEED_BASE,
-            "https://git.forked.io/charles/fluxer-native/releases/download/update-feed-preview"
-        );
+        assert_eq!(update::http::FEED_BASE, "http://127.0.0.1:0/updates-unconfigured");
     }
 
     #[test]

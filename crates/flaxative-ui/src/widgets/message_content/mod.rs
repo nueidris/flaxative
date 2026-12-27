@@ -15,12 +15,13 @@
 //! - [`reply_preview`]: the line above a reply (`ReplyPreview.tsx`).
 //! - [`forward`]: a forwarded message's snapshot (`MessageAttachments.tsx`,
 //!   `ForwardedMessageContent`).
+//! - [`poll`]: a poll and the card of its result (`Poll.tsx`, `PollResultMessage.tsx`).
 //! - [`system`]: system messages: joins, pins, group DM changes, calls, threads
 //!   (`SystemMessage.tsx` and the components of `MessageComponentUtils.tsx`).
 //! - [`reactions`]: the reactions row under the content (`MessageReactions.tsx`).
 //! - [`invite`]: the invite cards under a message (`InviteEmbed.tsx`, Daily use 34a).
 //!
-//! In a message they come in the original's order: the text, attachments, embeds,
+//! In a message they come in the original's order: the text, the poll, attachments, embeds,
 //! stickers, then the reactions.
 //!
 //! Pictures are view data and load through [`Images`](crate::images::Images) like avatars;
@@ -35,6 +36,7 @@ pub mod file_card;
 pub mod forward;
 pub mod invite;
 pub mod mosaic;
+pub mod poll;
 pub mod reactions;
 pub mod reply_preview;
 pub mod spoiler;

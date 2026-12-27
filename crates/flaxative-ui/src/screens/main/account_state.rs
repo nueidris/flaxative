@@ -19,10 +19,9 @@
 
 use flaxative_core::machine::AccountHealth;
 use flaxative_core::{AccountKey, App, Auth, ClientSnapshot};
-use iced::widget::row;
 use url::Url;
 
-use super::{RailModel, rail_model};
+use super::{RailModel, guild_rail, rail_model};
 use crate::Element;
 use crate::app::Local;
 use crate::message::UiMessage;
@@ -173,19 +172,10 @@ pub fn view<'a>(
         }
     };
     // The confirm is over the whole window, the rail too, as the Accounts tab's.
+    let keys = local.removing_account.is_none();
+    let rail = guild_rail::view(rail, &local.media, false, None, keys, false).map(UiMessage::Main);
     settings::accounts::over(
-        row![
-            super::guild_rail::view(
-                rail,
-                &local.media,
-                false,
-                None,
-                local.removing_account.is_none(),
-            )
-            .map(UiMessage::Main),
-            content
-        ]
-        .into(),
+        guild_rail::beside(rail, content),
         removing.as_ref(),
         UiMessage::AccountRemoval,
     )

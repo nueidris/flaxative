@@ -175,6 +175,7 @@ use flaxative_core::chat::{
     ArchivedFilter, ChatSettings, ForumFilters, LocalChatSettings, MediaVolume, PlaybackRates,
 };
 use flaxative_core::client::AccountKey;
+use flaxative_core::desktop_tabs::{DesktopTab, DesktopTabGroup, DesktopTabSplit, DesktopTabs};
 use flaxative_core::games::GamesSettings;
 use flaxative_core::machine::settings::{
     AccountLocal, AccountRecord, AccountsStored, ChatMachineLocal, MachineSettings,
@@ -335,7 +336,7 @@ pub fn save(paths: &Paths, settings: &LocalSettings) -> Result<(), SettingsError
 
 /// The top-level keys [`SettingsFile`] reads (its fields); keep in step with it. Any other
 /// key of the file on disk is a newer version's and is kept by [`with_unknown_kept`].
-const KNOWN_KEYS: [&str; 26] = [
+const KNOWN_KEYS: [&str; 27] = [
     "instance_url",
     "installation_id",
     "sidebar_width",
@@ -345,6 +346,7 @@ const KNOWN_KEYS: [&str; 26] = [
     "front",
     "removed_accounts",
     "window",
+    "desktop_tabs",
     "status_api",
     "voice",
     "media",
@@ -600,6 +602,9 @@ struct SettingsFile {
     removed_accounts: Option<toml::Value>,
     #[serde(default)]
     window: WindowFile,
+    /// The machine-wide native desktop location tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desktop_tabs: Option<toml::Value>,
     #[serde(default)]
     status_api: StatusApiFile,
     /// Absent in files written before voice existed.
@@ -1582,6 +1587,7 @@ impl SettingsFile {
                 h: Some(machine.window.h),
                 maximized: Some(machine.window.maximized),
             },
+            desktop_tabs: desktop_tabs_to_file(&machine.desktop_tabs),
             status_api: StatusApiFile {
                 enabled: Some(machine.status_api.enabled),
                 token: Some(machine.status_api.token.clone()),
@@ -1684,6 +1690,16 @@ impl SettingsFile {
             h: self.window.h.filter(|h| *h > 0).unwrap_or(defaults.h),
             maximized: self.window.maximized.unwrap_or(defaults.maximized),
         };
+        *settings.desktop_tabs = desktop_tabs_from_file(self.desktop_tabs.as_ref());
+        settings.desktop_tabs.split_is_narrow = settings.desktop_tabs.split.is_some()
+            && settings
+                .window
+                .w
+                .saturating_sub(u32::from(settings.sidebar_width))
+                .saturating_sub(120)
+                < 560;
+        settings.desktop_tabs.split_narrow_right = settings.desktop_tabs.split_is_narrow
+            && settings.desktop_tabs.split_focus == flaxative_core::desktop_tabs::DesktopTabSide::Right;
         settings.status_api = StatusApiSettings {
             enabled: self.status_api.enabled.unwrap_or(false),
             token: settings.status_api.token,
@@ -1746,6 +1762,139 @@ fn shell_to_file(shell: &ShellSettings) -> toml::Value {
             .map(|(name, value)| (name.to_owned(), stored_to_toml(value)))
             .collect(),
     )
+}
+
+/// The `[desktop_tabs]` table, kept machine-wide so account switches do not lose locations.
+fn desktop_tabs_to_file(tabs: &DesktopTabs) -> Option<toml::Value> {
+    if !tabs.enabled && tabs.tabs.is_empty() && tabs.groups.is_empty() {
+        return None;
+    }
+    let mut table = toml::Table::new();
+    table.insert("enabled".to_owned(), toml::Value::Boolean(tabs.enabled));
+    table.insert(
+        "next_id".to_owned(),
+        toml::Value::String(tabs.next_id.to_string()),
+    );
+    if let Some(active) = tabs.active {
+        table.insert("active".to_owned(), toml::Value::String(active.to_string()));
+    }
+    table.insert(
+        "tabs".to_owned(),
+        toml::Value::Array(
+            tabs.tabs
+                .iter()
+                .map(|tab| {
+                    let mut entry = toml::Table::new();
+                    entry.insert("id".to_owned(), toml::Value::String(tab.id.to_string()));
+                    entry.insert(
+                        "account".to_owned(),
+                        toml::Value::Integer(i64::from(tab.account.get())),
+                    );
+                    entry.insert(
+                        "channel".to_owned(),
+                        toml::Value::String(tab.channel.0.to_string()),
+                    );
+                    if let Some(group) = tab.group {
+                        entry.insert("group".to_owned(), toml::Value::String(group.to_string()));
+                    }
+                    entry.insert("pinned".to_owned(), toml::Value::Boolean(tab.pinned));
+                    toml::Value::Table(entry)
+                })
+                .collect(),
+        ),
+    );
+    table.insert(
+        "groups".to_owned(),
+        toml::Value::Array(
+            tabs.groups
+                .iter()
+                .map(|group| {
+                    let mut entry = toml::Table::new();
+                    entry.insert("id".to_owned(), toml::Value::String(group.id.to_string()));
+                    entry.insert("name".to_owned(), toml::Value::String(group.name.clone()));
+                    entry.insert("color".to_owned(), toml::Value::String(group.color.clone()));
+                    entry.insert("collapsed".to_owned(), toml::Value::Boolean(group.collapsed));
+                    toml::Value::Table(entry)
+                })
+                .collect(),
+        ),
+    );
+    if let Some(split) = tabs.split {
+        let mut entry = toml::Table::new();
+        entry.insert("left".to_owned(), toml::Value::String(split.left.to_string()));
+        entry.insert("right".to_owned(), toml::Value::String(split.right.to_string()));
+        entry.insert("ratio".to_owned(), toml::Value::Integer(i64::from(split.ratio)));
+        table.insert("split".to_owned(), toml::Value::Table(entry));
+    }
+    Some(toml::Value::Table(table))
+}
+
+/// Reads the desktop tab table entry by entry; malformed entries cannot invalidate settings.
+fn desktop_tabs_from_file(value: Option<&toml::Value>) -> DesktopTabs {
+    let Some(table) = value.and_then(toml::Value::as_table) else {
+        return DesktopTabs::default();
+    };
+    let number = |value: Option<&toml::Value>| {
+        value
+            .and_then(toml::Value::as_str)
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| value.and_then(toml::Value::as_integer).and_then(|n| u64::try_from(n).ok()))
+    };
+    let tabs = table
+        .get("tabs")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            let entry = value.as_table()?;
+            Some(DesktopTab {
+                id: number(entry.get("id"))?,
+                account: AccountKey::from_stored(
+                    u32::try_from(entry.get("account")?.as_integer()?).ok()?,
+                )?,
+                channel: fluxer_proto::Snowflake(number(entry.get("channel"))?),
+                group: entry.get("group").and_then(|value| number(Some(value))),
+                pinned: entry.get("pinned").and_then(toml::Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    let groups = table
+        .get("groups")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            let entry = value.as_table()?;
+            Some(DesktopTabGroup {
+                id: number(entry.get("id"))?,
+                name: entry.get("name")?.as_str()?.to_owned(),
+                color: entry.get("color")?.as_str()?.to_owned(),
+                collapsed: entry
+                    .get("collapsed")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect();
+    let split = table.get("split").and_then(toml::Value::as_table).and_then(|entry| {
+        Some(DesktopTabSplit {
+            left: number(entry.get("left"))?,
+            right: number(entry.get("right"))?,
+            ratio: u16::try_from(entry.get("ratio")?.as_integer()?).ok()?,
+        })
+    });
+    let mut tabs = DesktopTabs {
+        enabled: table.get("enabled").and_then(toml::Value::as_bool).unwrap_or(false),
+        tabs,
+        groups,
+        active: number(table.get("active")),
+        next_id: number(table.get("next_id")).unwrap_or(1),
+        split,
+        pending_new_tab: false,
+        ..DesktopTabs::default()
+    };
+    tabs.normalize();
+    tabs
 }
 
 /// The `[shell]` table, value by value; one that is not a table is the defaults.

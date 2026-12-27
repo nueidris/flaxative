@@ -188,10 +188,10 @@ pub fn model(app: &App, channel_id: Snowflake, message_id: Snowflake) -> MenuMod
                     blocked: item.reason.and_then(ActionBlock::text),
                     kind: match item.action {
                         MessageAction::QuickReactions(n) => {
-                            RowKind::QuickReactions(quick_reactions(app, usize::from(n)))
+                            RowKind::QuickReactions(quick_reactions(app, Some(channel_id), usize::from(n)))
                         }
                         MessageAction::AddReaction => {
-                            RowKind::AddReaction(quick_reactions(app, ADD_REACTION_COUNT))
+                            RowKind::AddReaction(quick_reactions(app, Some(channel_id), ADD_REACTION_COUNT))
                         }
                         MessageAction::RemoveReactions => RowKind::RemoveReactions(reactions()),
                         _ => RowKind::Plain,

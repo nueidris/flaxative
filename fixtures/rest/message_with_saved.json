@@ -1,0 +1,21 @@
+{
+  "id": "1554250000000000002",
+  "channel_id": "1554245923565993984",
+  "author": {
+    "id": "1554240000000000002",
+    "username": "ada",
+    "discriminator": "0000",
+    "global_name": "Ada L.",
+    "avatar": "2b7c9e1f0a3d4c56",
+    "avatar_color": 15548997,
+    "flags": 0
+  },
+  "type": 0,
+  "flags": 0,
+  "content": "save this for later",
+  "timestamp": "2026-11-11T14:02:07.120Z",
+  "edited_timestamp": null,
+  "pinned": false,
+  "mention_everyone": false,
+  "saved": true
+}

@@ -1,7 +1,8 @@
 //! Settings → Themes (Settings spec §6.3, rows 1 and 2): the "Base theme" section, five
 //! swatches with the original's tooltips (`ThemeSelector.tsx:82-133`, `ThemeButton.tsx`,
 //! `ThemeSelector.module.css`) and "Sync theme across devices" (`BaseThemeSection.tsx:44-67`);
-//! then, in place of "Your themes" and every section after it, one sentence (spec §6.3, D8).
+//! then, in place of "Your themes" and every section after it, the user's own CSS theme
+//! ([`super::custom_theme`], D8), or one sentence where themes cannot be kept.
 //!
 //! ```text
 //! Base theme
@@ -57,9 +58,9 @@ pub const SYNC_THEME: &str = "Sync theme across devices";
 /// `WHEN_ENABLED_THEME_CHANGES_WILL_SYNC_TO_ALL_DESCRIPTOR` (`BaseThemeSection.tsx:23-26`).
 pub const SYNC_THEME_DESCRIPTION: &str =
     "Theme changes sync to all your devices. Off keeps this device on its own theme.";
-/// What stands in for "Your themes" and the sections after it (new string, spec §6.3 and
-/// §18 Q2).
-pub const CUSTOM_THEMES: &str = "Custom themes are not available in Flaxative yet.";
+/// What stands in for "Your themes" and the sections after it where themes cannot be kept (new
+/// string, spec §6.3 and §18 Q2).
+pub const CUSTOM_THEMES: &str = flaxative_core::product_text!("Custom themes are not available in ", " yet.");
 /// `THIS_ACCOUNT_SECTION_DESCRIPTOR` (`section_registry/ThemesSections.ts:13-16`).
 pub const THIS_ACCOUNT: &str = "This account";
 /// `USE_DESKTOP_APP_THEME_DESCRIPTOR` (`ThemeSettingsMessageDescriptors.ts:20-21`).
@@ -252,10 +253,17 @@ pub fn update(message: Message, app: &flaxative_core::App) -> Option<UserAction>
     Some(UserAction::Settings(SettingsAction::Appearance(action)))
 }
 
-/// Draws the page: "Base theme" with the swatches and the sync switch, then the sentence.
-/// The swatches' colours follow the account's saturation factor, "System" the desktop's
-/// scheme as the shell last heard it ([`palette::view_scheme`]).
+/// Draws the page where themes cannot be kept: [`base_view`], then the sentence.
 pub fn view<'a>(model: &ThemesModel, app: &flaxative_core::App) -> Element<'a, Message> {
+    column![base_view(model, app), body_text(CUSTOM_THEMES)]
+        .spacing(DARK.spacing.s6)
+        .into()
+}
+
+/// "Base theme" with the swatches and the sync switch. The swatches' colours follow the
+/// account's saturation factor, "System" the desktop's scheme as the shell last heard it
+/// ([`palette::view_scheme`]).
+pub fn base_view<'a>(model: &ThemesModel, app: &flaxative_core::App) -> Element<'a, Message> {
     let this_account = this_account(app);
     // A factor between 0 and 1: `f32` is plenty.
     #[expect(clippy::cast_possible_truncation, reason = "a factor between 0 and 1")]
@@ -299,7 +307,6 @@ pub fn view<'a>(model: &ThemesModel, app: &flaxative_core::App) -> Element<'a, M
         }
     }
     page.push(section(BASE_THEME, None, Some(content.into())))
-        .push(body_text(CUSTOM_THEMES))
         .into()
 }
 

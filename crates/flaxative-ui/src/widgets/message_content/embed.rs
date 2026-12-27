@@ -14,6 +14,7 @@
 //! opening them is the store's and the shell's). [`wanted`] lists the images a message's embeds draw.
 
 use flaxative_core::App;
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::time::TimeSettings;
 use flaxative_core::time::format;
 use fluxer_markdown_parser::{MarkdownParser, Node, ParserFlags};
@@ -21,7 +22,7 @@ use fluxer_proto::models::{Embed, EmbedField, EmbedMedia};
 use fluxer_proto::{EmbedType, Message as ProtoMessage, MessageFlags, Permissions, Timestamp};
 use iced::widget::text::LineHeight;
 use iced::widget::{Column, Row, button, column, container, image, mouse_area, row, svg, text};
-use iced::{Border, Color, Fill, Length, Padding, Pixels, Shrink, border};
+use iced::{Background, Border, Color, Fill, Length, Padding, Pixels, Shrink, border};
 use time::UtcOffset;
 use url::Url;
 
@@ -31,8 +32,8 @@ use crate::Element;
 use crate::images::Images;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
-use crate::theme::palette;
 use crate::theme::{TEXT_WRAPPING, Theme};
+use crate::theme::{palette, skin};
 use crate::widgets::rich_text::{self, RenderCtx};
 use crate::widgets::{emoji, emoji_text};
 
@@ -852,6 +853,9 @@ pub struct ViewCtx<'c> {
     pub render: RenderCtx<'c>,
     /// The suppress X shows (the row is hovered and [`Display::suppress`]).
     pub suppress: bool,
+    /// Suppressing is permitted and enabled, even before hover. Raw URL fallbacks reserve
+    /// their adjacent action slot only when this is true.
+    pub suppress_available: bool,
     /// The video players: video and GIFV embeds play in the client; without them a video's
     /// poster opens the browser.
     pub videos: Option<crate::widgets::video_player::Videos<'c>>,
@@ -939,10 +943,31 @@ pub fn view<'a>(model: &EmbedModel<'_>, ctx: &ViewCtx<'_>) -> Element<'a, Messag
     } else {
         body
     };
-    if !ctx.suppress {
+    // The suppress control must never change the media's flex constraints.
+    // Keep the body as the first stack child on both sides of a hover.
+    if !matches!(model, EmbedModel::Link { .. }) {
+        let base = iced::widget::stack![body];
+        return if ctx.suppress {
+            base.push(container(suppress_button()).align_right(Fill))
+                .into()
+        } else {
+            base.into()
+        };
+    }
+    if !ctx.suppress_available {
         return body;
     }
-    row![body, suppress_button()].spacing(SUPPRESS_GAP).into()
+    let slot = if ctx.suppress {
+        suppress_button()
+    } else {
+        suppress_slot(
+            iced::widget::space()
+                .width(SUPPRESS_SIZE)
+                .height(SUPPRESS_SIZE)
+                .into(),
+        )
+    };
+    row![body, slot].spacing(SUPPRESS_GAP).into()
 }
 
 /// The X (`.suppressButton`): `--text-tertiary`, `--status-danger` when hovered.
@@ -965,7 +990,12 @@ fn suppress_button<'a>() -> Element<'a, Message> {
             SUPPRESS_EMBEDS,
             iced::widget::tooltip::Position::Top,
         );
-    container(x)
+    suppress_slot(x.into())
+}
+
+/// The same bounds for the visible X and its inert raw-link placeholder.
+fn suppress_slot<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    container(content)
         .padding(Padding {
             top: FIRST_OFFSET,
             ..Padding::ZERO
@@ -1089,7 +1119,7 @@ fn round_icon<'a>(
             .width(size)
             .height(size)
             .content_fit(iced::ContentFit::Cover)
-            .border_radius(size / 2.0)
+            .border_radius(crate::theme::view_corner(size / 2.0))
             .into(),
     )
 }
@@ -1398,38 +1428,67 @@ fn card_view<'a>(card: &CardModel<'_>, ctx: &ViewCtx<'_>, index: usize) -> Eleme
     }
 
     let bar = card.bar.map(rgb);
-    let inner = container(grid)
-        .padding(PADDING)
-        .style(|theme: &Theme| container::Style {
-            text_color: Some(theme.colors().text_primary),
-            background: Some(theme.colors().background_primary.into()),
-            border: Border {
-                color: theme.colors().background_modifier_accent,
-                width: 1.0,
-                radius: border::Radius {
-                    top_left: 0.0,
-                    top_right: RADIUS,
-                    bottom_right: RADIUS,
-                    bottom_left: 0.0,
-                },
-            },
-            ..container::Style::default()
-        });
-    container(inner)
-        .padding(Padding {
-            left: BAR,
-            ..Padding::ZERO
-        })
-        .max_width(card.max_width)
-        .style(move |theme: &Theme| container::Style {
-            background: Some(
-                bar.unwrap_or(theme.colors().brand_primary_foreground)
-                    .into(),
-            ),
-            border: border::rounded(RADIUS),
-            ..container::Style::default()
-        })
-        .into()
+    let inner = container(grid).padding(PADDING).style(|theme: &Theme| {
+        let mut style = card_style(theme);
+        style.border.radius = border::Radius {
+            top_left: 0.0,
+            bottom_left: 0.0,
+            ..style.border.radius
+        };
+        style
+    });
+    let bar_style = move |theme: &Theme| container::Style {
+        background: Some(
+            bar.unwrap_or(theme.colors().brand_primary_foreground)
+                .into(),
+        ),
+        border: border::rounded(card_style(theme).border.radius),
+        ..container::Style::default()
+    };
+    let opaque = matches!(
+        card_style(&crate::theme::view_theme()).background,
+        Some(Background::Color(color)) if color.a >= 1.0
+    );
+    // The bar is what the card leaves of a box under it, which would show through the
+    // translucent card of a theme.
+    let framed = if opaque {
+        container(inner)
+            .padding(Padding {
+                left: BAR,
+                ..Padding::ZERO
+            })
+            .style(bar_style)
+    } else {
+        let bar = container(iced::widget::space())
+            .width(BAR)
+            .height(Fill)
+            .style(move |theme: &Theme| {
+                let mut style = bar_style(theme);
+                style.border.radius = border::Radius {
+                    top_right: 0.0,
+                    bottom_right: 0.0,
+                    ..style.border.radius
+                };
+                style
+            });
+        container(row![bar, inner].height(Shrink))
+    };
+    framed.max_width(card.max_width).into()
+}
+
+/// The box of a card, without its bar.
+fn card_style(theme: &Theme) -> container::Style {
+    let native = container::Style {
+        text_color: Some(theme.colors().text_primary),
+        background: Some(theme.colors().background_primary.into()),
+        border: Border {
+            color: theme.colors().background_modifier_accent,
+            width: 1.0,
+            radius: RADIUS.into(),
+        },
+        ..container::Style::default()
+    };
+    skin::dressed(theme, Part::Embed, States::NONE, native)
 }
 
 /// The gallery of a card: the attachment mosaic's tiles ([`gallery_placement`]); with

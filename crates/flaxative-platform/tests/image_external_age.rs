@@ -18,7 +18,7 @@ use flaxative_platform::images::{
     ATTACHMENT_MAX_AGE, DEFAULT_MAX_MEM_BYTES, EXTERNAL_MAX_AGE, ImageCache, ImageCacheError,
 };
 use flaxative_platform::media_source::MediaHttp;
-use flaxative_ui::images::LoadedImage;
+use flaxative_ui::images::{ImageLoader, LoadedImage};
 use image::{ImageFormat, Rgba, RgbaImage};
 use url::Url;
 use wiremock::matchers::{method, path};
@@ -666,6 +666,28 @@ async fn an_expired_signature_does_not_refresh_an_old_attachment() {
     );
     assert_eq!(hits(&media).await, 1);
     let _ = clock;
+}
+
+/// The same through `load_shared`: the old copy is not kept in memory, and a view still holding
+/// it does not keep the next load from getting the refreshed picture.
+#[tokio::test]
+async fn a_shared_stale_attachment_is_replaced_by_its_refresh() {
+    let (media, _dir, _clock, cache) = expired_attachment_copy().await;
+    let now = T0 + 30 * DAY + 1;
+    let stale_url = signed_at(&media, &format!("{:x}", now - 3600));
+    let old = cache
+        .load_shared(stale_url.clone())
+        .await
+        .expect("the old copy");
+    assert_eq!(*old, LoadedImage::Still(picture(10)));
+    assert_eq!(hits(&media).await, 0);
+    assert!(!cache.is_in_memory(&stale_url));
+
+    serve(&media, ATTACHMENT, &picture(99)).await;
+    let fresh_url = signed_at(&media, &format!("{:x}", now + DAY));
+    let fresh = cache.load_shared(fresh_url).await.expect("refreshed");
+    assert_eq!(*fresh, LoadedImage::Still(picture(99)));
+    assert_eq!(*old, LoadedImage::Still(picture(10)));
 }
 
 /// With a current signature the server's 4xx is authoritative: the copy is dropped.

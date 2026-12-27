@@ -642,7 +642,7 @@ fn tray_registers_and_exposes_menu() {
     let properties = host.item_properties(&item);
     assert_eq!(string(&properties["Id"]), "flaxative");
     assert_eq!(string(&properties["Category"]), "Communications");
-    assert_eq!(string(&properties["Title"]), "Flaxative");
+    assert_eq!(string(&properties["Title"]), "Aurora");
     assert_eq!(string(&properties["Status"]), "Active");
     assert_eq!(string(&properties["Menu"]), MENU_PATH);
     // Pixmaps only: no icon theme lookup.
@@ -1156,7 +1156,7 @@ fn registers_with_properties() {
     let properties = host.item_properties(&item);
     assert_eq!(string(&properties["Id"]), "flaxative");
     assert_eq!(string(&properties["Category"]), "Communications");
-    assert_eq!(string(&properties["Title"]), "Flaxative");
+    assert_eq!(string(&properties["Title"]), "Aurora");
     assert_eq!(string(&properties["Status"]), "Active");
     assert_eq!(string(&properties["Menu"]), MENU_PATH);
     assert_eq!(string(&properties["IconName"]), "");

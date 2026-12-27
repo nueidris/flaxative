@@ -37,6 +37,7 @@ use fluxer_proto::{
     UserProfileResponse, UserStatus,
 };
 use time::OffsetDateTime;
+use url::Url;
 
 use crate::App;
 use crate::event::{ProfileTab, UserAction};
@@ -114,6 +115,8 @@ pub struct ProfilePopout {
     /// member: the roles section shows even without roles, with [`NO_ROLES`]
     /// (`UserProfileShared.tsx:430-456`, #217).
     pub can_manage_roles: bool,
+    /// The signed-in member can select from configured sections in this guild.
+    pub can_self_assign_roles: bool,
     /// The footer's button, if any.
     pub action: Option<ProfileAction>,
 }
@@ -371,6 +374,19 @@ fn model_as(app: &App, key: ProfileKey, anchor: ProfileAnchor, global: bool) -> 
             .contains(Permissions::MANAGE_ROLES),
         _ => false,
     };
+    let can_self_assign_roles = match (guild_id, member, app.session.user()) {
+        (Some(guild_id), Some(_), Some(me)) if is_self => app
+            .guilds
+            .by_id
+            .get(&guild_id)
+            .is_some_and(|record| {
+                record.guild.has_feature(
+                    fluxer_proto::models::guild_features::SELF_ASSIGNABLE_ROLES_ENABLED,
+                )
+                    && !record.guild.self_assignable_role_sections.is_empty()
+            }) && me.id == user_id,
+        _ => false,
+    };
     let mut roles: Vec<(i32, ProfileRole)> = match (guild, member) {
         (Some(record), Some(member)) => member
             .roles
@@ -430,6 +446,7 @@ fn model_as(app: &App, key: ProfileKey, anchor: ProfileAnchor, global: bool) -> 
         member_since,
         roles: roles.into_iter().map(|(_, role)| role).collect(),
         can_manage_roles,
+        can_self_assign_roles,
         action: Some(if is_self {
             ProfileAction::EditProfile
         } else {
@@ -487,6 +504,8 @@ pub struct ProfileOverview {
     /// As the popout's [`ProfilePopout::can_manage_roles`]: the section shows without roles,
     /// with the add button (`ProfileContent.tsx:25,51-57`).
     pub can_manage_roles: bool,
+    /// The signed-in member may pick roles from configured sections.
+    pub can_self_assign_roles: bool,
     /// Drawn as cards.
     pub connections: Vec<ProfileConnection>,
     /// The note, empty when there is none.
@@ -627,6 +646,7 @@ pub fn profile_modal(app: &App) -> Option<ProfileModalModel> {
         member_since: header.member_since.clone(),
         roles: header.roles.clone(),
         can_manage_roles: header.can_manage_roles,
+        can_self_assign_roles: header.can_self_assign_roles,
         connections: header.connections.clone(),
         note: app
             .profiles
@@ -686,6 +706,21 @@ pub(crate) fn badges(static_cdn: Option<&str>, badges: &[ProfileBadge]) -> Vec<P
                 href: badge.href.clone().filter(|href| !href.is_empty()),
             }
         })
+        .collect()
+}
+
+/// The badge images of every cached profile, a hovered one's included, so they load before
+/// the profile opens (`warmProfileBadgeImages`, `UserProfileCommands.tsx:69`).
+#[must_use]
+pub fn cached_badge_images(app: &App) -> Vec<Url> {
+    let Auth::LoggedIn { endpoints, .. } = &app.session.auth else {
+        return Vec::new();
+    };
+    app.profiles
+        .loaded()
+        .flat_map(|profile| badges(Some(&endpoints.static_cdn), &profile.profile_badges))
+        .filter_map(|badge| badge.image)
+        .filter_map(|url| Url::parse(&url).ok())
         .collect()
 }
 

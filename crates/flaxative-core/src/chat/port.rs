@@ -240,6 +240,13 @@ pub enum PickTarget {
         channel_id: Snowflake,
         message_id: Snowflake,
     },
+    /// As the emoji of a poll answer in the create form.
+    PollAnswer {
+        channel_id: Snowflake,
+        answer: usize,
+    },
+    /// Inserted into a poll question's text in the create form.
+    PollQuestion { channel_id: Snowflake },
 }
 
 /// An emoji as the pickers and the composer name it.

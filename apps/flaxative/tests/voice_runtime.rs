@@ -648,7 +648,7 @@ async fn outline_and_trim_answer_through_the_reader() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("tada.wav");
     std::fs::write(&path, media_clip("tada.wav")).expect("write the clip");
-    let reader = AppSoundFiles::new();
+    let reader = AppSoundFiles::with_paths(Paths::under(&dir.path().join("app")));
 
     // Reads as `SoundFiles` does, limit included.
     let bytes = reader
@@ -705,6 +705,60 @@ async fn outline_and_trim_answer_through_the_reader() {
             .await,
         Err(FileError::Unsupported),
         "an empty range"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_notification_sound_import_decodes_before_replace_and_delete_persists() {
+    use flaxative::sound_edit_rt::AppSoundFiles;
+    use flaxative_platform::CustomNotificationSounds;
+    use flaxative_ui::files::{FileError, SoundFileReader};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::under(&dir.path().join("app"));
+    let reader = AppSoundFiles::with_paths(paths.clone());
+    let sound = NotificationSound::IncomingCall;
+    let original = SoundBytes::from(media_clip("tada.wav"));
+    reader
+        .save_custom_notification_sound(
+            sound,
+            "ring.wav".to_owned(),
+            "audio/wav".to_owned(),
+            original.clone(),
+        )
+        .await
+        .expect("decoded custom cue is saved");
+
+    assert_eq!(
+        reader
+            .save_custom_notification_sound(
+                sound,
+                "broken.wav".to_owned(),
+                "audio/wav".to_owned(),
+                SoundBytes::from(b"not audio".to_vec()),
+            )
+            .await,
+        Err(FileError::Unsupported),
+        "a bad replacement is rejected before the database write"
+    );
+    let reloaded = CustomNotificationSounds::open(&paths)
+        .expect("durable store reopens")
+        .get(sound)
+        .expect("cue reads")
+        .expect("cue survived failed replacement");
+    assert_eq!(reloaded.file_name, "ring.wav");
+    assert_eq!(reloaded.bytes, original.as_slice());
+
+    reader
+        .delete_custom_notification_sound(sound)
+        .await
+        .expect("remove cue");
+    assert!(
+        CustomNotificationSounds::open(&paths)
+            .expect("store reopens")
+            .get(sound)
+            .expect("cue reads")
+            .is_none()
     );
 }
 

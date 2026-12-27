@@ -195,6 +195,7 @@ pub const fn label(action: MessageAction) -> &'static str {
         MessageAction::Publish => "Publish",
         MessageAction::Published => "Published",
         MessageAction::ReportMessage => "Report message",
+        MessageAction::EndPoll => "End poll now",
     }
 }
 
@@ -218,6 +219,7 @@ pub const fn icon(action: MessageAction) -> IconName {
         MessageAction::Retry => IconName::ArrowsClockwise,
         MessageAction::Publish | MessageAction::Published => IconName::Megaphone,
         MessageAction::ReportMessage => IconName::Flag,
+        MessageAction::EndPoll => IconName::Poll,
         MessageAction::SpeakMessage => IconName::SpeakerHigh,
         MessageAction::StopSpeaking => IconName::SpeakerSlash,
         MessageAction::More
@@ -285,7 +287,7 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Outcome {
                     copy: None,
                     invite: None,
                 });
-            Outcome::default()
+            Outcome::actions(menu_bookmark(app, channel_id, message_id))
         }
         // The card's ids make a group of their own: the menu always has a row.
         Message::OpenInviteMenu {
@@ -302,7 +304,7 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Outcome {
                 copy: None,
                 invite: Some(ids),
             });
-            Outcome::default()
+            Outcome::actions(menu_bookmark(app, channel_id, message_id))
         }
         Message::CopyId(kind, id) => {
             state.menu = None;
@@ -349,6 +351,48 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Outcome {
         Message::Confirm(message) => Outcome::actions(confirm::update(state, message, app)),
         Message::Forward(message) => Outcome::actions(forward::update(state, message, app)),
     }
+}
+
+/// Whether `action` shows the message's bookmark state.
+const fn shows_bookmark(action: MessageAction) -> bool {
+    matches!(
+        action,
+        MessageAction::Bookmark | MessageAction::RemoveBookmark
+    )
+}
+
+/// The menu of `message_id` opened: its bookmark item needs a current state
+/// (`MessageActionMenu.tsx:186-192`).
+fn menu_bookmark(app: &App, channel_id: Snowflake, message_id: Snowflake) -> Vec<UserAction> {
+    menu::model(app, channel_id, message_id)
+        .groups
+        .iter()
+        .flatten()
+        .any(|row| shows_bookmark(row.action))
+        .then_some(UserAction::RefreshBookmark {
+            channel_id,
+            message_id,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The bar of `message_id` is on screen: with its bookmark button (only the bar Shift
+/// expands has one) it needs a current state (`MessageActionBar.tsx:308-314`).
+#[must_use]
+pub fn bar_bookmark(
+    state: &State,
+    app: &App,
+    channel_id: Snowflake,
+    message_id: Snowflake,
+) -> Option<UserAction> {
+    hover_bar::model(app, channel_id, message_id, state.shift)?
+        .iter()
+        .any(|entry| matches!(entry, hover_bar::BarEntry::Button(button) if shows_bookmark(button.action)))
+        .then_some(UserAction::RefreshBookmark {
+            channel_id,
+            message_id,
+        })
 }
 
 /// `messageDoubleClickActions`: the user's own message is edited, another is replied to.
@@ -437,7 +481,7 @@ fn click(
                 copy: None,
                 invite: None,
             });
-            Vec::new()
+            menu_bookmark(app, channel_id, message_id)
         }
         MessageAction::ViewReactions => first_reaction(app, channel_id, message_id)
             .map(|emoji| UserAction::OpenReactors {
@@ -534,6 +578,11 @@ fn click(
         }],
         // Shown disabled.
         MessageAction::Published => Vec::new(),
+        MessageAction::EndPoll => vec![UserAction::EndPoll {
+            channel_id,
+            message_id,
+            confirmed: false,
+        }],
         // The report flow (Daily use 23; its modal is Daily use 39).
         MessageAction::ReportMessage => vec![UserAction::Report(ReportAction::Open {
             channel_id,

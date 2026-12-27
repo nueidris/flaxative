@@ -119,7 +119,7 @@ fn poll_now<F: std::future::Future>(future: F) -> Option<F::Output> {
 
 /// Runs `make` under validation and out-of-memory error scopes: `Err` when wgpu reported an
 /// error, which the default handler would otherwise turn into a panic.
-fn scoped<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, Option<String>) {
+pub(crate) fn scoped<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, Option<String>) {
     device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let value = make();

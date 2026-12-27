@@ -20,6 +20,7 @@
 //! stops preview uploads (`PrivacyPreferences.disableStreamPreviews`, the store's
 //! `VoiceSettings::disable_stream_previews`; #240).
 
+use flaxative_core::theme_css::Part;
 use flaxative_core::voice::stream::{hardware_encodes, rank_codecs};
 use flaxative_core::voice::{
     CodecPreference, EncoderGpu, ScreenShareContentHint, ScreenShareEncoderMode,
@@ -37,7 +38,10 @@ use super::{BODY_LINE_HEIGHT, BODY_SIZE, Choice, dropdown, section};
 use crate::Element;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{DARK, Theme, palette};
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::modal;
 
 /// The section's heading (the Advanced tab's "Media" category).
 pub const TITLE: &str = "Media";
@@ -479,13 +483,8 @@ pub fn encoder_controls_over<'a>(
     model: &EncoderControlsModel,
 ) -> Element<'a, super::Message> {
     let close = super::Message::AdvancedMedia(Message::CloseEncoderControls);
-    let backdrop = mouse_area(container(space()).width(Fill).height(Fill).style(
-        |_theme: &Theme| container::Style {
-            background: Some(palette::BACKDROP.into()),
-            ..container::Style::default()
-        },
-    ))
-    .on_press(close);
+    let backdrop = container(space()).width(Fill).height(Fill);
+    let backdrop = mouse_area(backdrop.style(modal::backdrop_style)).on_press(close);
     let dialog = opaque(encoder_controls(model).map(super::Message::AdvancedMedia));
     stack![screen, backdrop, container(dialog).center(Fill)].into()
 }
@@ -577,13 +576,13 @@ fn encoder_controls<'a>(model: &EncoderControlsModel) -> Element<'a, Message> {
     .width(DIALOG_WIDTH)
     // The rows are shorter than the medium dialog's minimum height.
     .height(DIALOG_MIN_HEIGHT)
-    .style(|theme: &Theme| container::Style {
+    .style(surface(Part::Modal, |theme: &Theme| container::Style {
         border: Border {
             color: theme.colors().background_header_secondary,
             width: 1.0,
             radius: 8.0.into(),
         },
         ..palette::container::secondary(theme)
-    })
-    .into()
+    }))
+    .on_glass(Part::Modal, modal::RADIUS)
 }

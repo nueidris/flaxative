@@ -23,6 +23,7 @@ use iced::advanced::{Layout, Widget, layout};
 use iced::{Border, Color, Element as IcedElement, Length, Rectangle, Size, border, mouse};
 
 use super::avatar::{self, Source, status_color, status_geometry};
+use super::round_image;
 use crate::theme::Theme;
 
 /// `getAvatarPosition`: the avatars of a two-member cluster are 0.70 of its edge.
@@ -145,6 +146,7 @@ pub fn view_typing<'a, Message: 'a>(
     let size = if size.is_finite() { size.max(0.0) } else { 0.0 };
     IcedElement::new(GroupAvatar {
         size: cluster_size(faces.len(), size),
+        image_scale: round_image::view_scale(),
         faces,
         status,
         backdrop,
@@ -156,22 +158,17 @@ pub fn view_typing<'a, Message: 'a>(
 struct GroupAvatar {
     faces: Vec<Source>,
     size: f32,
+    image_scale: f32,
     status: Option<UserStatus>,
     backdrop: Color,
     typing: bool,
 }
 
-/// A circle of `diameter` centred in `around`'s centre.
-fn circle(around: Rectangle, diameter: f32) -> Quad {
-    let centre = around.center();
+/// `bounds` as a tile with corners of radius `corner`.
+fn tile(bounds: Rectangle, corner: f32) -> Quad {
     Quad {
-        bounds: Rectangle {
-            x: centre.x - diameter / 2.0,
-            y: centre.y - diameter / 2.0,
-            width: diameter,
-            height: diameter,
-        },
-        border: border::rounded(diameter / 2.0),
+        bounds,
+        border: border::rounded(corner),
         ..Quad::default()
     }
 }
@@ -214,32 +211,38 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for GroupAvatar {
         // cut-out has to cover the avatars before it.
         for (index, (face, slot)) in self.faces.iter().zip(&slots).enumerate() {
             let face_bounds = slot.bounds(origin);
-            let clip = Rectangle {
-                x: face_bounds.x - CUTOUT,
-                y: face_bounds.y - CUTOUT,
-                width: face_bounds.width + 2.0 * CUTOUT,
-                height: face_bounds.height + 2.0 * CUTOUT,
-            };
+            let corner = avatar::corner(theme, slot.size);
+            let clip = face_bounds.expand(CUTOUT);
             renderer.with_layer(clip, |renderer| {
                 if index > 0 {
-                    renderer
-                        .fill_quad(circle(face_bounds, slot.size + 2.0 * CUTOUT), self.backdrop);
+                    let around = if corner > 0.0 { corner + CUTOUT } else { 0.0 };
+                    renderer.fill_quad(tile(clip, around), self.backdrop);
                 }
                 let handle = match face {
-                    Source::Image(handle) => Some(handle.clone()),
-                    Source::Default(index) => Some(avatar::default_avatar(*index)),
+                    Source::Image(handle) => Some(round_image::prefiltered(
+                        handle,
+                        slot.size,
+                        self.image_scale,
+                    )),
+                    Source::AnimatedImage(handle) => Some(handle.clone()),
+                    Source::Default(index) => Some(round_image::prefiltered(
+                        &avatar::default_avatar(*index),
+                        slot.size,
+                        self.image_scale,
+                    )),
                     Source::Placeholder => None,
                 };
                 match handle {
                     Some(handle) => {
                         // The software renderer ignores the radius: a masked picture (#1065).
-                        let handle = super::round_image::for_renderer(renderer, &handle);
+                        let share = round_image::share(corner, slot.size);
+                        let handle = round_image::for_renderer(renderer, &handle, share);
                         let mut image = advanced_image::Image::new(handle);
-                        image.border_radius = (slot.size / 2.0).into();
+                        image.border_radius = corner.into();
                         renderer.draw_image(image, face_bounds, face_bounds);
                     }
                     None => renderer.fill_quad(
-                        circle(face_bounds, slot.size),
+                        tile(face_bounds, corner),
                         theme.colors().background_secondary_alt,
                     ),
                 }
@@ -274,6 +277,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for GroupAvatar {
             renderer.with_layer(bounds.expand(geometry.radius), |renderer| {
                 renderer.fill_quad(at(geometry.size), status_color(status));
             });
+            if let Some((cut, radius)) = avatar::status_mark_cutout(status, geometry.size) {
+                let base = at(geometry.size).bounds;
+                renderer.with_layer(bounds.expand(geometry.radius), |renderer| {
+                    renderer.fill_quad(Quad {
+                        bounds: Rectangle { x: base.x + cut.x, y: base.y + cut.y, ..cut },
+                        border: border::rounded(radius),
+                        ..Quad::default()
+                    }, self.backdrop);
+                });
+            }
         }
     }
 }

@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use fluxer_proto::gateway::PassiveUpdates;
 use fluxer_proto::models::{ReadStateAckEntry, ReadStatesAck};
-use fluxer_proto::{Channel, ChannelType, GatewayEvent, ReadState, Snowflake};
+use fluxer_proto::{
+    Channel, ChannelType, GatewayEvent, Message, MessageType, ReadState, Snowflake,
+};
 
 use crate::app::App;
 use crate::channels::Channels;
@@ -83,8 +85,7 @@ impl ReadStates {
                 // The user's own message is read by definition, wherever it was sent from
                 // (the Electron client does the same: `ackCurrentUserMessage`).
                 GatewayEvent::MessageCreate(message)
-                    if message.author.id == me
-                        && channels.by_id.contains_key(&message.channel_id) =>
+                    if is_own(message, me) && channels.by_id.contains_key(&message.channel_id) =>
                 {
                     let read = self.last_read(message.channel_id);
                     if read < Some(message.id) {
@@ -122,6 +123,7 @@ impl ReadStates {
         media: &MediaPlayback,
         messages: &Messages,
         channels: &Channels,
+        left_pane_visible: bool,
         effects: &mut Effects<'_>,
     ) {
         let pending_unread = nav.take_pending_unread();
@@ -136,7 +138,7 @@ impl ReadStates {
             let mentions = mention_count_of(self, channel_id);
             self.mark(channel_id, message_id, mentions);
         }
-        if let Some(channel_id) = nav.being_read(ui, media, messages) {
+        if left_pane_visible && let Some(channel_id) = nav.being_read(ui, media, messages) {
             self.ack_newest(channel_id, channels, effects);
         }
     }
@@ -292,6 +294,12 @@ fn takes_passive_updates(kind: ChannelType) -> bool {
             | ChannelType::PublicThread
             | ChannelType::PrivateThread
     )
+}
+
+/// Whether the user wrote `message`, so it is nothing new to them. The server posts the result
+/// of a poll in its author's name, and it is news to them too.
+pub(crate) fn is_own(message: &Message, me: Snowflake) -> bool {
+    message.author.id == me && message.r#type != MessageType::PollResult
 }
 
 fn mention_count_of(states: &ReadStates, channel: Snowflake) -> u32 {

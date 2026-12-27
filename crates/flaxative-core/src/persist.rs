@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::chat::search::normalized_recent_searches;
 use crate::chat::{Chat, LocalChatSettings, MediaVolume, PlaybackRates};
+use crate::desktop_tabs::DesktopTabs;
 use crate::effect::{Effect, Effects};
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::games::GamesSettings;
@@ -169,6 +170,8 @@ pub struct LocalSettings {
     /// Width of the channel sidebar in logical pixels.
     pub sidebar_width: u16,
     pub window: WindowSettings,
+    /// The native desktop's open channel tabs and groups, shared across accounts.
+    pub desktop_tabs: Box<DesktopTabs>,
     pub notifications_enabled: bool,
     pub status_api: StatusApiSettings,
     /// The user's mute and deafen switches (the `[voice]` section). A file from before
@@ -277,6 +280,7 @@ impl LocalSettings {
             installation_id,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             window: WindowSettings::default(),
+            desktop_tabs: Box::default(),
             notifications_enabled: true,
             status_api: StatusApiSettings {
                 enabled: false,

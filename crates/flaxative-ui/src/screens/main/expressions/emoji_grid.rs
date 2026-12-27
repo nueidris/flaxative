@@ -705,7 +705,7 @@ fn guild_icon_with<'a, M: 'a>(
         Some(handle) if round => image(handle)
             .width(size)
             .height(size)
-            .border_radius(size / 2.0)
+            .border_radius(crate::theme::view_corner(size / 2.0))
             .into(),
         Some(handle) => image(handle).width(size).height(size).into(),
         None => {

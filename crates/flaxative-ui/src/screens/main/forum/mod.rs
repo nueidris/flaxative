@@ -35,6 +35,7 @@ use std::collections::HashSet;
 use flaxative_core::chat::channel_kinds::{ChannelView, view_of};
 use flaxative_core::chat::{ArchivedFilter, ForumAction};
 use flaxative_core::selectors::{ForumViewModel, forum_view, post_card as card_model};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, Auth, UserAction};
 use fluxer_proto::{ChannelType, ForumLayout, Permissions, ReactionEmoji, Snowflake};
 use iced::widget::{column, container, scrollable, text};
@@ -43,11 +44,14 @@ use iced::{Fill, Padding, Pixels, Point, Rectangle};
 use url::Url;
 
 use crate::Element;
+use crate::screens::main::header::bar_style;
 use crate::screens::main::media as main_media;
-use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::IconName;
+use crate::theme::{Theme, skin};
 use crate::widgets::context_menu::{self, Item, Menu};
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::panel::panel;
 
 /// `.content { max-width: 60rem }`.
 pub const CONTENT_MAX_WIDTH: f32 = 960.0;
@@ -481,14 +485,15 @@ pub fn view<'a>(
             .height(Fill)
             .into()
     });
+    let list = panel(
+        Part::ForumPosts,
+        |_: &Theme| container::Style::default(),
+        list,
+    );
     container(list)
         .width(Fill)
         .height(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_secondary_lighter.into()),
-            text_color: Some(theme.colors().text_primary),
-            ..container::Style::default()
-        })
+        .style(skin::surface(Part::Forum, bar_style))
         .into()
 }
 
@@ -604,14 +609,17 @@ pub(crate) fn toast_over<'a, M: 'a>(base: Element<'a, M>, toast: &str) -> Elemen
             .font(FONT_SANS_SEMIBOLD),
     )
     .padding(Padding::from([10, 16]))
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_tertiary.into()),
-        text_color: Some(theme.colors().text_primary),
-        border: iced::border::rounded(8)
-            .width(1)
-            .color(theme.colors().background_modifier_accent),
-        ..container::Style::default()
-    });
+    .style(skin::surface(Part::Toast, |theme: &Theme| {
+        container::Style {
+            background: Some(theme.colors().background_tertiary.into()),
+            text_color: Some(theme.colors().text_primary),
+            border: iced::border::rounded(8)
+                .width(1)
+                .color(theme.colors().background_modifier_accent),
+            ..container::Style::default()
+        }
+    }))
+    .on_glass(Part::Toast, 8.0);
     iced::widget::stack![
         base,
         container(card)

@@ -17,9 +17,20 @@ use fluxer_proto::Snowflake;
 
 use crate::screens::{entity_settings, main};
 
+/// Inline Favorite category draft, retained only in the account that owns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavoriteCategoryDraft {
+    pub category_id: Option<String>,
+    pub value: String,
+}
+
 /// The view-local state of one account. See the [module](self).
 #[derive(Clone, Debug, Default)]
 pub struct AccountUi {
+    /// The Favorites workspace is selected for this account, independently of its routed guild.
+    pub favorites_open: bool,
+    /// An open Favorite category name editor.
+    pub favorite_category_draft: Option<FavoriteCategoryDraft>,
     /// The message view: the composer's text box, revealed spoilers, parsed messages, and
     /// where the list was when the account was last shown.
     pub messages: main::messages::State,
@@ -58,6 +69,8 @@ pub struct AccountUi {
     pub duplicate_channel: main::modals::duplicate_channel::State,
     /// "Join this voice channel?" is open for this channel (Settings plan Task 20).
     pub voice_join_confirm: Option<(Option<Snowflake>, Snowflake)>,
+    /// An explicitly opened voice-channel text chat, without a voice connection.
+    pub voice_chat_preview: Option<Snowflake>,
     /// The DM whose call "Confirm before starting calls" is asking about (Settings plan
     /// Task 19).
     pub call_confirm: Option<Snowflake>,

@@ -279,7 +279,7 @@ fn the_study_group_maps_as_the_server_would_build_it() {
             "1 channel of a type Fluxer doesn't have: #campus-directory",
             "1 stage channel will be created as voice channels",
             "Permissions Fluxer doesn't have: Use application commands, Manage events, \
-             Create events, Send voice messages, Create polls",
+             Create events, Send voice messages",
             "1 channel permission for single members",
         ]
     );
@@ -294,7 +294,8 @@ fn permission_bits() {
     assert_ne!(fluxer & Permissions::SEND_MESSAGES_IN_THREADS.bits(), 0);
     assert_eq!(fluxer & Permissions::UPDATE_RTC_REGION.bits(), 0);
     assert_eq!(fluxer & Permissions::VIEW_CHANNEL_MEMBERS.bits(), 0);
-    for bit in [19, 31, 32, 33, 39, 41, 44, 46, 47, 48, 49, 50, 55, 63] {
+    assert_ne!(fluxer & Permissions::SEND_POLLS.bits(), 0);
+    for bit in [19, 31, 32, 33, 39, 41, 44, 46, 47, 48, 50, 55, 63] {
         assert_eq!(fluxer & (1 << bit), 0, "bit {bit}");
     }
 
@@ -307,7 +308,7 @@ fn permission_bits() {
                 {"id": 1, "name": "r", "permissions_new": ((1_u64 << 3) | (1 << 31)).to_string(), "permissions": "1"},
             ],
             "channels": [{"id": 1, "type": 0, "name": "c", "permission_overwrites": [
-                {"id": 1, "type": 0, "allow": ((1_u64 << 10) | (1 << 53)).to_string(), "deny": (1_u64 << 49).to_string()},
+                {"id": 1, "type": 0, "allow": ((1_u64 << 10) | (1 << 53)).to_string(), "deny": (1_u64 << 50).to_string()},
             ]}],
         },
     });
@@ -333,7 +334,7 @@ fn permission_bits() {
         unreachable!()
     };
     assert!(names.contains(&"Use application commands"));
-    assert!(names.contains(&"Create polls"));
+    assert!(names.contains(&"Use external apps"));
     assert!(*unnamed > 0, "bits 53, 54, 55… have no Discord name");
 }
 

@@ -78,3 +78,12 @@ The client calls it for every family name of a name font's face before handing t
 iced (`flaxative-ui`'s `cosmetic_fonts::LoadedFonts::loaded`), and
 `apps/flaxative/tests/member_cosmetics_acceptance.rs` (`a_name_font_draws_no_glyph_of_another_text`)
 draws a message whose character only a loaded name font covers exactly as before the load.
+
+## c. Optional grayscale coverage transfer for newly installed faces (#20)
+
+`FontSystem::set_mask_transfer` associates a lookup table with a fresh fontdb face ID.
+`swash_image` applies it to grayscale masks after rasterization, before the software
+renderer or cryoglyph caches the result. Color glyphs and unregistered faces are unchanged.
+The application removes registrations with the faces and installs new IDs when the theme
+changes, since renderer atlas keys include the face ID but no theme or foreground color.
+The DM Sans test in `flaxative-ui/src/theme/user_fonts.rs` covers the shared raster path.

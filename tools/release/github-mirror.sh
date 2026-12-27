@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy Flaxative's releases to the GitHub Releases of the public repository
-# GITHUB_REPOSITORY_MIRROR (default chdao/flaxative). An additional copy only: the Forgejo
+# GITHUB_REPOSITORY_MIRROR (default nueidris/flaxative for offline simulation). The inherited Forgejo
 # releases, the update feeds and the updater do not depend on it.
 #
 #   tools/release/github-mirror.sh publish <YYYY.MMDD.N> <asset dir> <notes file> <commit> <true|false>
@@ -65,18 +65,23 @@ EOF
   exit 2
 }
 
-command -v jq >/dev/null 2>&1 || die "jq is required"
-
 # `-` and not `:-`: set but empty is refused rather than defaulted.
-repo=${GITHUB_REPOSITORY_MIRROR-chdao/flaxative}
+repo=${GITHUB_REPOSITORY_MIRROR-nueidris/flaxative}
+dry=0
+case "${GH_MIRROR_DRY_RUN:-}" in '' | 0) ;; *) dry=1 ;; esac
+# Real publication is disabled; even the fork's repository has no approved release channel.
+# Refuse before any external dependency, temporary file, or token is handled.
+if [ "$dry" = 0 ]; then
+  [ "$repo" = nueidris/flaxative ] || die "refusing $repo: only nueidris/flaxative is Aurora's repository"
+  die "real runs are off: Aurora has no approved release channel"
+fi
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
 [ -n "$repo" ] || die "GITHUB_REPOSITORY_MIRROR is empty; refusing to run"
 printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' ||
   die "GITHUB_REPOSITORY_MIRROR must be <owner>/<repo>, got: $repo"
 gh_api="https://api.github.com/repos/$repo"
 gh_uploads="https://uploads.github.com/repos/$repo"
-
-dry=0
-case "${GH_MIRROR_DRY_RUN:-}" in '' | 0) ;; *) dry=1 ;; esac
 dry_dir=${GH_MIRROR_DRY_RUN_DIR:-}
 
 tmp=$(mktemp -d)

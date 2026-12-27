@@ -56,7 +56,7 @@ pub const AUDIO_DISCONNECTED: &str = "The stream's audio device was disconnected
 /// **New string** (§5.2): the line input could not be opened.
 pub const AUDIO_FAILED: &str = "Could not open the stream's audio device.";
 /// **New string** (§4.2): the device offers no mode the capture can read.
-pub const NO_READABLE_FORMAT: &str = "This device has no video format Flaxative can read.";
+pub const NO_READABLE_FORMAT: &str = crate::product_text!("This device has no video format ", " can read.");
 /// **New string** (§5.4): the monitoring switch of the "Audio device" submenu.
 pub const LISTEN_TO_DEVICE: &str = "Listen to this device";
 /// **New string** (§5.4): its subtext.

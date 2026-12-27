@@ -655,6 +655,7 @@ fn row_model(app: &App) -> message_row::RowModel {
         revealed_spoilers: &spoilers,
         revealed_attachments: &attachments,
         selection: flaxative_ui::widgets::text_selection::RowSelection::Off,
+        poll: None,
     };
     message_row::model(copy_record(app), false, &ctx)
 }

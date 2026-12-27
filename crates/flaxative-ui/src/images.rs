@@ -20,6 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use iced::Task;
 use iced::futures::future::BoxFuture;
 use iced::widget::image::Handle;
@@ -208,11 +209,25 @@ impl fmt::Debug for FontBytes {
     }
 }
 
-/// What a restricted load gives: a decoded banner, or font bytes.
+/// What a restricted load gives: a decoded picture, or font bytes. The owned form is kept
+/// for callers and loaders that don't share a decoded cache.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RestrictedBytes {
-    Image(LoadedImage),
+pub enum RestrictedBytes<I = LoadedImage> {
+    Image(I),
     Font(FontBytes),
+}
+
+/// A restricted picture with the same immutable backing used by the ordinary image cache.
+pub type SharedRestrictedBytes = RestrictedBytes<Arc<LoadedImage>>;
+
+impl<I> RestrictedBytes<I> {
+    /// Changes the image owner only; font bytes and validation metrics pass through unchanged.
+    pub fn map_image<O>(self, map: impl FnOnce(I) -> O) -> RestrictedBytes<O> {
+        match self {
+            Self::Image(image) => RestrictedBytes::Image(map(image)),
+            Self::Font(font) => RestrictedBytes::Font(font),
+        }
+    }
 }
 
 /// Fetches and decodes an image. Implemented outside this crate (network, disk cache).
@@ -221,6 +236,13 @@ pub enum RestrictedBytes {
 /// runtime.
 pub trait ImageLoader: Send + Sync {
     fn load(&self, url: Url) -> BoxFuture<'static, Result<LoadedImage, ImageError>>;
+
+    /// Loads an image while preserving a shareable owner for its decoded pixels. Loaders with
+    /// a decoded cache should override this to return the cached allocation directly.
+    fn load_shared(&self, url: Url) -> BoxFuture<'static, Result<Arc<LoadedImage>, ImageError>> {
+        let future = self.load(url);
+        Box::pin(async move { future.await.map(Arc::new) })
+    }
 
     /// A member banner, name font or game icon at `url`, only from one of the accounts' media
     /// hosts and within a size cap enforced while the body streams (member cosmetics,
@@ -233,6 +255,17 @@ pub trait ImageLoader: Send + Sync {
     ) -> BoxFuture<'static, Result<RestrictedBytes, ImageError>> {
         let _ = (url, kind);
         Box::pin(async { Err(ImageError("unsupported".to_owned())) })
+    }
+
+    /// The shareable form of [`Self::load_restricted`]. A loader with a decoded image cache
+    /// overrides this to return the cached allocation; other loaders keep their owned API.
+    fn load_restricted_shared(
+        &self,
+        url: Url,
+        kind: RestrictedKind,
+    ) -> BoxFuture<'static, Result<SharedRestrictedBytes, ImageError>> {
+        let future = self.load_restricted(url, kind);
+        Box::pin(async move { future.await.map(|found| found.map_image(Arc::new)) })
     }
 
     /// The bytes of the file at `url` as the server sends them, not decoded, only from one of
@@ -318,6 +351,22 @@ pub enum Picture {
     Svg(svg::Handle),
 }
 
+/// Keeps the decoded image alive while an Iced `Bytes` handle reads one frame from it.
+struct SharedPixels {
+    image: Arc<LoadedImage>,
+    frame: usize,
+}
+
+impl AsRef<[u8]> for SharedPixels {
+    fn as_ref(&self) -> &[u8] {
+        match self.image.as_ref() {
+            LoadedImage::Still(image) => image.as_raw(),
+            LoadedImage::Animated(frames) => frames[self.frame].image.as_raw(),
+            LoadedImage::Svg(source) => source,
+        }
+    }
+}
+
 /// The frame of a [`Picture::Svg`] for callers that ask for pixels: one transparent pixel.
 fn no_pixels() -> &'static Handle {
     static EMPTY: std::sync::LazyLock<Handle> =
@@ -343,6 +392,39 @@ impl Picture {
                 let frames: Vec<(Handle, Duration)> = frames
                     .into_iter()
                     .map(|frame| (handle(frame.image), frame.delay.max(MIN_FRAME_DELAY)))
+                    .collect();
+                let period = frames.iter().map(|(_, delay)| *delay).sum();
+                Self::Animated { frames, period }
+            }
+            LoadedImage::Svg(source) => Self::Svg(svg::Handle::from_memory(source.to_vec())),
+        }
+    }
+
+    /// Makes handles backed by the pixels owned by `image`. Iced's `Bytes` retains the owner,
+    /// so a platform cache and the UI cache can share one decoded allocation.
+    #[must_use]
+    pub fn from_shared_loaded(image: Arc<LoadedImage>) -> Self {
+        let handle = |frame: usize, pixels: &RgbaImage| {
+            let (width, height) = pixels.dimensions();
+            let owner = SharedPixels {
+                image: Arc::clone(&image),
+                frame,
+            };
+            Handle::from_rgba(width, height, Bytes::from_owner(owner))
+        };
+        match image.as_ref() {
+            LoadedImage::Still(pixels) => Self::Still(handle(0, pixels)),
+            LoadedImage::Animated(frames) if frames.len() < 2 => match frames.first() {
+                Some(frame) => Self::Still(handle(0, &frame.image)),
+                None => Self::Still(Handle::from_rgba(1, 1, vec![0; 4])),
+            },
+            LoadedImage::Animated(frames) => {
+                let frames: Vec<(Handle, Duration)> = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, frame)| {
+                        (handle(index, &frame.image), frame.delay.max(MIN_FRAME_DELAY))
+                    })
                     .collect();
                 let period = frames.iter().map(|(_, delay)| *delay).sum();
                 Self::Animated { frames, period }
@@ -811,7 +893,7 @@ impl Images {
         let Some(loader) = &self.loader else {
             return Task::none();
         };
-        let future = loader.load(url.clone());
+        let future = loader.load_shared(url.clone());
         self.entries.insert(
             url.clone(),
             Entry {
@@ -822,7 +904,7 @@ impl Images {
         let url = url.clone();
         Task::perform(future, move |result| Message::Loaded {
             url: url.clone(),
-            result: result.map(Picture::from_loaded),
+            result: result.map(Picture::from_shared_loaded),
         })
     }
 
@@ -885,7 +967,7 @@ impl Images {
             }
             RestrictedKind::Font | RestrictedKind::GameIcon | RestrictedKind::GameCover => {}
         }
-        let future = loader.load_restricted(url.clone(), kind);
+        let future = loader.load_restricted_shared(url.clone(), kind);
         self.entries.insert(
             url.clone(),
             Entry {
@@ -899,7 +981,7 @@ impl Images {
             match (kind.is_image(), result) {
                 (true, Ok(RestrictedBytes::Image(image))) => Message::Loaded {
                     url,
-                    result: Ok(Picture::from_loaded(image)),
+                    result: Ok(Picture::from_shared_loaded(image)),
                 },
                 (false, Ok(RestrictedBytes::Font(font))) => Message::FontLoaded {
                     url,
@@ -1329,6 +1411,101 @@ mod tests {
         Picture::Still(Handle::from_rgba(1, 1, vec![0, 0, 0, 255]))
     }
 
+    fn rgba(handle: &Handle) -> &[u8] {
+        let Handle::Rgba { pixels, .. } = handle else {
+            panic!("expected an RGBA handle");
+        };
+        pixels
+    }
+
+    #[test]
+    fn shared_picture_handle_uses_the_loaded_pixels_without_copying() {
+        let pixels = RgbaImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("pixels");
+        let image = Arc::new(LoadedImage::Still(pixels));
+        let picture = Picture::from_shared_loaded(Arc::clone(&image));
+
+        let source = image.first().expect("a still").as_raw();
+        assert_eq!(rgba(picture.first()).as_ptr(), source.as_ptr());
+        assert_eq!(rgba(picture.first()), source.as_slice());
+    }
+
+    #[test]
+    fn each_shared_animation_frame_uses_its_own_loaded_pixels() {
+        let image = Arc::new(animation(&[5, 40, 100]));
+        let shared = Picture::from_shared_loaded(Arc::clone(&image));
+        let copied = Picture::from_loaded(image.as_ref().clone());
+        assert_eq!(shared.byte_size(), copied.byte_size());
+
+        let LoadedImage::Animated(sources) = image.as_ref() else {
+            panic!("expected an animation");
+        };
+        let (
+            Picture::Animated { frames, period },
+            Picture::Animated {
+                period: copied_period,
+                ..
+            },
+        ) = (&shared, &copied)
+        else {
+            panic!("expected animated pictures");
+        };
+        assert_eq!(period, copied_period);
+        assert_eq!(*period, Duration::from_millis(160));
+        assert_eq!(frames.len(), sources.len());
+        for ((handle, _), source) in frames.iter().zip(sources) {
+            assert_eq!(rgba(handle).as_ptr(), source.image.as_raw().as_ptr());
+        }
+    }
+
+    /// Loads `image` at `url` as a shared picture; the returned `Weak` counts what keeps its
+    /// pixels alive.
+    fn store_shared(
+        images: &mut Images,
+        url: &Url,
+        image: LoadedImage,
+    ) -> std::sync::Weak<LoadedImage> {
+        let image = Arc::new(image);
+        let owner = Arc::downgrade(&image);
+        let _ = images.request(url);
+        images.update(loaded(url, Ok(Picture::from_shared_loaded(image))));
+        owner
+    }
+
+    #[test]
+    fn evicting_or_forgetting_a_shared_picture_frees_its_pixels() {
+        // Room for one 400-byte image.
+        let mut images = Images::with_budget(Arc::new(CountingLoader::default()), 500);
+        let (a, b) = (url("a"), url("b"));
+        let first = store_shared(&mut images, &a, still(10));
+        assert_eq!((images.bytes(), first.strong_count()), (400, 1));
+
+        let second = store_shared(&mut images, &b, still(10));
+        assert_eq!(images.state(&a), ImageState::Unknown);
+        assert_eq!(first.strong_count(), 0, "evicted");
+        assert_eq!((images.bytes(), second.strong_count()), (400, 1));
+
+        images.forget(&b);
+        assert_eq!((images.bytes(), second.strong_count()), (0, 0));
+    }
+
+    #[test]
+    fn a_frame_still_in_use_outlives_its_forgotten_animation() {
+        let mut images = Images::new(Arc::new(CountingLoader::default()));
+        let a = url("a");
+        let owner = store_shared(&mut images, &a, animation(&[40, 40, 40]));
+        assert_eq!(owner.strong_count(), 3, "one per frame");
+        let frame = images
+            .picture(&a)
+            .expect("loaded")
+            .frame_at(Duration::from_millis(50))
+            .clone();
+
+        images.forget(&a);
+        assert_eq!(rgba(&frame)[..4], [1, 0, 0, 255]);
+        drop(frame);
+        assert_eq!(owner.strong_count(), 0);
+    }
+
     #[test]
     fn each_url_is_loaded_once() {
         let loader = Arc::new(CountingLoader::default());
@@ -1608,6 +1785,32 @@ mod tests {
             0,
             "never an ordinary load"
         );
+    }
+
+    #[test]
+    fn restricted_ui_requests_use_the_shared_loader_not_the_owned_or_plain_route() {
+        #[derive(Default)]
+        struct Shared(AtomicUsize);
+        impl ImageLoader for Shared {
+            fn load(&self, _url: Url) -> BoxFuture<'static, Result<LoadedImage, ImageError>> {
+                panic!("restricted picture must not use the plain loader");
+            }
+            fn load_restricted(&self, _url: Url, _kind: RestrictedKind) -> BoxFuture<'static, Result<RestrictedBytes, ImageError>> {
+                panic!("restricted UI picture must not request copied pixels");
+            }
+            fn load_restricted_shared(&self, _url: Url, kind: RestrictedKind) -> BoxFuture<'static, Result<SharedRestrictedBytes, ImageError>> {
+                assert_eq!(kind, RestrictedKind::NameplateAnimated);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(RestrictedBytes::Image(Arc::new(animation(&[40, 40])))) })
+            }
+        }
+        let loader = Arc::new(Shared::default());
+        let mut images = Images::new(loader.clone());
+        let banner = url("nameplates/shared.webp");
+        let _ = images.request_restricted(&banner, RestrictedKind::NameplateAnimated);
+        let _ = images.request_restricted(&banner, RestrictedKind::NameplateAnimated);
+        assert_eq!(loader.0.load(Ordering::Relaxed), 1, "one restricted request in flight");
+        assert_eq!(images.state(&banner), ImageState::Loading);
     }
 
     #[test]

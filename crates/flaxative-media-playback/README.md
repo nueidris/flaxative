@@ -58,8 +58,8 @@ drop(player);                                        // stops and joins its thre
   shows that frame. With `looping`, the player seeks to 0 instead (no `Ended`).
 - **Rate** changes re-base the clock; with sound, the player re-seeks to where it is so the
   queued sound made at the old rate is not heard.
-- **Limits.** At most `MAX_PLAYERS = 8` players at once, process-wide: the ninth gets
-  `Error(Unsupported("too many players"))`. Corrupt, truncated or non-media input ends in
+- **Limits.** At most `MAX_PLAYERS = 10` players at once, process-wide (eight for the store, two
+  for the video behind the client while another takes its place): the next one gets `Error(Unsupported("too many players"))`. Corrupt, truncated or non-media input ends in
   `Error`, never a panic; a file cut short whose index is whole (a faststart MP4) plays what
   is there, then ends in `Error(Decode)` rather than `Ended`. An audio-only file opened
   without an `AudioOut` is `Error(Unsupported)`. FFmpeg's own log is silenced below fatal; the player reports through

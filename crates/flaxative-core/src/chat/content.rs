@@ -64,10 +64,7 @@ pub(crate) fn wire_with(draft: &Draft, rules: &ConvertRules) -> WireContent {
     };
     let content = convert(text, mentions, rules);
     let allowed_mentions = match (&draft.edit, draft.reply) {
-        (None, Some(reply)) => Some(AllowedMentions {
-            replied_user: reply.mention,
-            ..AllowedMentions::default()
-        }),
+        (None, Some(reply)) => Some(reply.allowed_mentions()),
         _ => None,
     };
     WireContent {

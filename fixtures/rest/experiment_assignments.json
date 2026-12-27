@@ -1,0 +1,10 @@
+{
+  "poll_interval_seconds": 300,
+  "poll_jitter_percent": 15,
+  "assignments": {
+    "self_assignable_roles": {
+      "enabled": true,
+      "experiment_enabled": true
+    }
+  }
+}

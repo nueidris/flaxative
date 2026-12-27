@@ -6,8 +6,9 @@
 //! - [`ChannelType`], [`MessageType`], [`ForumSortOrder`] and [`ForumLayout`] travel as a
 //!   `u16`. A wire value that does not fit (negative, above 65535, or not an integer) is a
 //!   deserialization error for the enclosing value, not `Unknown` and not a panic.
-//! - [`VerificationLevel`], [`MfaLevel`] and [`ExplicitContentFilter`] travel as a `u8` the
-//!   same way; [`Guild`](crate::models::Guild) reads one that does not fit as the default.
+//! - [`VerificationLevel`], [`MfaLevel`], [`ExplicitContentFilter`] and
+//!   [`PollResultsVisibility`] travel as a `u8` the same way; [`Guild`](crate::models::Guild)
+//!   and [`Poll`](crate::models::Poll) read one that does not fit as the default.
 //! - [`UserStatus::Unknown`] and [`EmbedType::Unknown`] carry the raw `String`, so those types
 //!   are `Clone` but not `Copy`, and the variant is matched as `UserStatus::Unknown(_)`.
 //! - [`ForumTagSetting`] has no `Unknown`: a value it does not know reads as `match_some`, the
@@ -150,6 +151,7 @@ wire_enum_u16! {
         ThreadCreated = 18,
         Reply = 19,
         ThreadStarterMessage = 21,
+        PollResult = 46,
         ClientSystem = 99,
     }
 }
@@ -206,6 +208,16 @@ wire_enum_u8! {
         Disabled = 0,
         MembersWithoutRoles = 1,
         AllMembers = 2,
+    }
+}
+
+wire_enum_u8! {
+    /// When people see a poll's counts, its author included
+    /// (`fluxer_docs/src/content/docs/http-api/polls.mdx`). The total is always visible.
+    PollResultsVisibility {
+        Always = 0,
+        AfterVoting = 1,
+        AfterEnd = 2,
     }
 }
 

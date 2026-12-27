@@ -7,6 +7,7 @@
   "permissions": "2257297614433863",
   "hoist": true,
   "mentionable": true,
+  "managed": false,
   "icon": null,
   "unicode_emoji": "🛡️"
 }

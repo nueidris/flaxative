@@ -122,6 +122,8 @@ pub struct State {
 /// What the user did in the modal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    /// Open this modal from the active channel header.
+    Open(Snowflake),
     /// A switch, an option, a checkbox or a remove button.
     Change(GuildNotifChange),
     /// A channel or category picked in "Select a channel or category".
@@ -164,12 +166,32 @@ pub fn open_on(state: &mut State, actions: &[UserAction]) {
     }
 }
 
+/// The active channel's guild for the header bell; a stale or private channel is not a target.
+#[must_use]
+pub fn header_guild(app: &App) -> Option<Snowflake> {
+    app.session.user()?;
+    let channel = app.channels.by_id.get(&app.ui.selected_channel?)?;
+    if !flaxative_core::selectors::sidebar::can_view(app, channel) {
+        return None;
+    }
+    channel.guild_id.filter(|guild| app.guilds.by_id.contains_key(guild))
+}
+
 /// Applies `message` and says what the store has to be told.
 pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction> {
+    if let Message::Open(guild_id) = &message {
+        if header_guild(app) != Some(*guild_id) {
+            return Vec::new();
+        }
+        let actions = vec![UserAction::OpenNotificationSettings { guild_id: *guild_id }];
+        open_on(state, &actions);
+        return actions;
+    }
     let Some(guild_id) = state.guild_id else {
         return Vec::new();
     };
     let change = match message {
+        Message::Open(_) => unreachable!("handled before matching modal changes"),
         Message::Close => {
             state.guild_id = None;
             return Vec::new();

@@ -41,7 +41,7 @@ pub mod voice_note;
 
 pub use capture::Capture;
 pub use chain::{CaptureChain, CaptureProcessor, ChainConfig, ChainOutput};
-pub use chime::Chime;
+pub use chime::{Chime, ChimePack};
 pub use clip::{CLIP_CACHE_BYTES, CLIP_CACHE_CAPACITY, Clip, ClipCache, ClipError};
 pub use deep_filter::{DeepFilter, DeepFilterError};
 pub use denoise::{DenoiseStatus, Denoiser};

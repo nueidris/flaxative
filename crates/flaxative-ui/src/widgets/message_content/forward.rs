@@ -8,6 +8,7 @@
 //! own.
 
 use flaxative_core::App;
+use flaxative_core::theme_css::Part;
 use fluxer_markdown_parser::Node;
 use fluxer_proto::{ChannelType, Message as ProtoMessage, Snowflake};
 use iced::widget::text::LineHeight;
@@ -18,6 +19,7 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_ITALIC, FONT_SANS_MEDIUM};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::{dressed_button, row_states};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
 use crate::widgets::message_row::{self, RowCtx};
@@ -268,23 +270,25 @@ fn source_button<'a>(
         .padding(SOURCE_PADDING)
         .style(|theme: &Theme, status| {
             let colors = theme.colors();
-            button::Style {
-                background: Some(
-                    match status {
-                        button::Status::Hovered | button::Status::Pressed => {
-                            colors.background_secondary_alt
-                        }
-                        button::Status::Active | button::Status::Disabled => {
-                            colors.background_secondary
-                        }
-                    }
-                    .into(),
-                ),
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let background = if hovered {
+                colors.background_secondary_alt
+            } else {
+                colors.background_secondary
+            };
+            let native = button::Style {
+                background: Some(background.into()),
                 border: border::rounded(SOURCE_RADIUS)
                     .width(1)
                     .color(colors.background_modifier_accent),
                 ..button::Style::default()
-            }
+            };
+            dressed_button(
+                theme,
+                Part::ForwardSource,
+                row_states(false, hovered),
+                native,
+            )
         })
         .on_press(Message::Jump {
             channel_id: source.channel_id,

@@ -124,7 +124,8 @@ const CONTRACTS: &[Contract] = &[
         not_modelled: &[], not_in_spec: &["newly_created"]),
     contract!(Message => "MessageResponseSchema",
         fixture: ("message_default.json", ""),
-        not_modelled: &[], not_in_spec: &[]),
+        // Newer than the vendored document (fluxerapp/fluxer PR 1129).
+        not_modelled: &[], not_in_spec: &["poll"]),
     contract!(Role => "GuildRoleResponse",
         fixture: ("role.json", ""),
         not_modelled: &[], not_in_spec: &[]),
@@ -398,6 +399,8 @@ fn spec_contract_new_request_types() {
         sticker_ids: vec![id(6)],
         favorite_meme_id: Some(id(7)),
         tts: true,
+        // The spec copy has no polls; `chat_requests.rs` checks this one.
+        poll: None,
     };
     let edit = EditMessageRequest {
         content: Some("c".to_owned()),

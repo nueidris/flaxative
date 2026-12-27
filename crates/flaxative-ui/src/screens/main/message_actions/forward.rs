@@ -12,6 +12,7 @@
 //! which this client does not keep; a search looks at all of them, as here.)
 
 use flaxative_core::chat::forward_needs_token_warning;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, MediaItem, UserAction};
 use fluxer_proto::{Channel, ChannelType, Permissions, Snowflake};
 use iced::widget::text::LineHeight;
@@ -28,7 +29,8 @@ use crate::screens::main::screenshare::picker::on_escape;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::theme::icons::{self, IconName};
 use crate::theme::{Theme, palette};
-use crate::widgets::button as buttons;
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::{button as buttons, modal};
 
 /// `MAX_FORWARD_DESTINATIONS`.
 pub const LIMIT: usize = 5;
@@ -348,7 +350,7 @@ pub fn view_with<'a>(
     )
     .width(WIDTH)
     .style(card_style)
-    .into()
+    .on_glass(Part::Modal, modal::RADIUS)
 }
 
 /// A destination: its icon, its name (and guild), the checkbox.

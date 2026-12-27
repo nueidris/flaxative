@@ -141,6 +141,8 @@ pub enum DisabledReason {
     DevBuild,
     /// No release is built for this platform.
     NoPlatform,
+    /// Aurora has not configured its own release feed.
+    NoFeed,
 }
 
 /// What was going on when an [`UpdateError`] happened.
@@ -288,6 +290,8 @@ pub enum UpdateEvent {
         install_location: Option<String>,
         now_ms: u64,
     },
+    /// The runtime has no configured feed; no checks or downloads may run.
+    FeedUnavailable,
     /// The answer to [`UpdateCommand::Check`]; `Ok(None)` when the channel has no manifest
     /// (404).
     Checked {
@@ -338,6 +342,8 @@ pub enum UpdateAction {
     ShowAllChanges(bool),
     /// A changelog line's "#1541": opens [`issue_url`] in the browser.
     OpenIssue(u32),
+    /// Opens Aurora's releases listing; it may not contain assets yet.
+    OpenReleases,
 }
 
 /// What a manifest offers this build.
@@ -562,6 +568,11 @@ impl UpdateState {
             } => {
                 self.install_location.clone_from(install_location);
                 self.on_started(build, *install, effects);
+            }
+            UpdateEvent::FeedUnavailable => {
+                self.next_check = None;
+                self.pending_check = None;
+                self.status = UpdateStatus::Disabled(DisabledReason::NoFeed);
             }
             UpdateEvent::Checked {
                 channel,
@@ -1122,6 +1133,13 @@ impl UpdateState {
                 }
                 return;
             }
+            UpdateAction::OpenReleases => {
+                effects.push(Effect::OpenUrl(
+                    url::Url::parse("https://github.com/nueidris/flaxative/releases")
+                        .expect("static releases URL"),
+                ));
+                return;
+            }
             _ => {}
         }
         if !self.enabled() {
@@ -1131,6 +1149,7 @@ impl UpdateState {
             UpdateAction::OpenInstallLocation
             | UpdateAction::ShowAllChanges(_)
             | UpdateAction::OpenIssue(_) => {}
+            UpdateAction::OpenReleases => unreachable!("handled above"),
             UpdateAction::ButtonClicked => self.click(in_call, effects),
             UpdateAction::CheckNow => {
                 if !matches!(

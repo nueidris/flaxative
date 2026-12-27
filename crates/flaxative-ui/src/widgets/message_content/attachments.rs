@@ -1055,7 +1055,7 @@ fn media_view<'a>(
             .width(width)
             .height(height)
             .content_fit(fit)
-            .border_radius(RADIUS)
+            .border_radius(crate::theme::view_corner(RADIUS))
             .opacity(if media.expired { 0.5_f32 } else { 1.0 })
             .into(),
         None => container(iced::widget::space())

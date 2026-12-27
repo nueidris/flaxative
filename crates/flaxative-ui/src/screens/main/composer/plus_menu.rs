@@ -1,13 +1,14 @@
 //! The plus menu (`textarea/TextareaPlusMenu.tsx`): "Upload file", "Upload your message as a
-//! file" (with text in the composer), "Send voice message" (voice messages spec §5.3) and the
-//! "Customize" submenu that shows or hides the input buttons. It opens above the plus button;
-//! two presses of the button within [`DOUBLE_PRESS`] open the file dialog instead
-//! (`LexicalChannelTextareaContent.tsx`). "Create thread" and "Send gift" are not offered on
-//! this menu.
+//! file" (with text in the composer), "Send voice message" (voice messages spec §5.3), "Create
+//! poll" (where the user may post one) and the "Customize" submenu that shows or hides the
+//! input buttons. It opens above the plus button; two presses of the button within
+//! [`DOUBLE_PRESS`] open the file dialog instead (`LexicalChannelTextareaContent.tsx`). "Create
+//! thread" and "Send gift" are not offered on this menu.
 
 use std::time::Duration;
 
 use flaxative_core::chat::ChatSettings;
+use flaxative_core::chat::polls::PollBlock;
 use iced::{Point, Rectangle};
 
 use super::buttons::InputButton;
@@ -31,6 +32,8 @@ pub enum PlusItem {
     UploadAsFile,
     /// "Send voice message": the voice message modal (voice messages spec §5.3).
     SendVoiceMessage,
+    /// "Create poll": the form of `modals::poll_create`.
+    CreatePoll,
 }
 
 impl PlusItem {
@@ -40,6 +43,7 @@ impl PlusItem {
             Self::UploadFile => "Upload file",
             Self::UploadAsFile => "Upload your message as a file",
             Self::SendVoiceMessage => "Send voice message",
+            Self::CreatePoll => "Create poll",
         }
     }
 }
@@ -67,22 +71,39 @@ pub fn items(can_send: bool, can_attach: bool, has_text: bool, draft: bool) -> V
     items
 }
 
-/// The hint under a row: for "Send voice message", why it is disabled
-/// (`super::CANNOT_SEND`, [`CANNOT_UPLOAD`]) or else its keybind.
+/// Whether "Create poll" is under them, given what [blocks](flaxative_core::chat::poll_block) a
+/// poll: not without "Send polls" (`LexicalChannelTextareaContent.tsx:448`). A user who cannot
+/// send at all sees it [disabled]; slowmode is the form's to wait for.
 #[must_use]
-pub fn hint(item: PlusItem, can_send: bool, can_attach: bool) -> Option<&'static str> {
-    match item {
-        PlusItem::SendVoiceMessage if !can_send => Some(super::CANNOT_SEND),
-        PlusItem::SendVoiceMessage if !can_attach => Some(CANNOT_UPLOAD),
-        PlusItem::SendVoiceMessage => Some(VOICE_KEYBIND),
-        PlusItem::UploadFile | PlusItem::UploadAsFile => None,
+pub fn offers_poll(block: Option<PollBlock>, can_send: bool) -> bool {
+    match block {
+        Some(PollBlock::Channel) => false,
+        Some(PollBlock::Permission) => !can_send,
+        Some(PollBlock::Slowmode) | None => true,
     }
 }
 
-/// Whether a row is drawn disabled (`!canSendMessages || !canAttachFiles` for the voice row).
+/// The hint under a row: why it is disabled (`super::CANNOT_SEND`, [`CANNOT_UPLOAD`]), or else
+/// the keybind of "Send voice message".
+#[must_use]
+pub fn hint(item: PlusItem, can_send: bool, can_attach: bool) -> Option<&'static str> {
+    match item {
+        PlusItem::SendVoiceMessage | PlusItem::CreatePoll if !can_send => Some(super::CANNOT_SEND),
+        PlusItem::SendVoiceMessage if !can_attach => Some(CANNOT_UPLOAD),
+        PlusItem::SendVoiceMessage => Some(VOICE_KEYBIND),
+        PlusItem::UploadFile | PlusItem::UploadAsFile | PlusItem::CreatePoll => None,
+    }
+}
+
+/// Whether a row is drawn disabled (`!canSendMessages || !canAttachFiles` for the voice row,
+/// `!canSendMessages` for the poll's).
 #[must_use]
 pub fn disabled(item: PlusItem, can_send: bool, can_attach: bool) -> bool {
-    matches!(item, PlusItem::SendVoiceMessage) && !(can_send && can_attach)
+    match item {
+        PlusItem::SendVoiceMessage => !(can_send && can_attach),
+        PlusItem::CreatePoll => !can_send,
+        PlusItem::UploadFile | PlusItem::UploadAsFile => false,
+    }
 }
 
 /// What the menu tells the composer.

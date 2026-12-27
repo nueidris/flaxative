@@ -73,12 +73,12 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use flaxative_ui::images::{
     FontBytes, ForgottenSince, Frame, ImageError, ImageLoader, LoadedImage, RestrictedBytes,
-    RestrictedKind,
+    RestrictedKind, SharedRestrictedBytes,
 };
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
@@ -100,6 +100,9 @@ use crate::media_source::MediaHttp;
 
 /// Default budget of the memory tier: 64 MiB of decoded pixels.
 pub const DEFAULT_MAX_MEM_BYTES: usize = 64 * 1024 * 1024;
+/// Bound the decoded LRU's bookkeeping independently of its pixel budget. A flood of tiny
+/// pictures must not keep millions of hash keys and cache records until 64 MiB fills up.
+const MAX_MEMORY_ENTRIES: usize = 4096;
 
 /// Default budget of the disk tier: 256 MiB of downloaded files.
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 256 * 1024 * 1024;
@@ -594,11 +597,16 @@ impl ImageCache {
     /// See [`ImageCacheError`]. A failed fetch or decode leaves nothing in either tier (an
     /// expired copy stays on disk unless the server said it is gone).
     pub async fn get(&self, url: &Url) -> Result<LoadedImage, ImageCacheError> {
+        self.get_shared(url).await.map(Arc::unwrap_or_clone)
+    }
+
+    /// The UI-facing form of [`ImageCache::get`], retaining the cached pixel allocation.
+    async fn get_shared(&self, url: &Url) -> Result<Arc<LoadedImage>, ImageCacheError> {
         let family = UrlFamily::of(&self.inner.http, url);
         let key = cache_key(url, family);
         let now = (self.inner.now)();
         if let Some(image) = self.memory().get_fresh(&key, now) {
-            return Ok(image.as_ref().clone());
+            return Ok(image);
         }
         if !matches!(url.scheme(), "http" | "https") {
             return Err(ImageCacheError::UnsupportedScheme(url.scheme().to_owned()));
@@ -633,9 +641,7 @@ impl ImageCache {
         };
         let mut stale = match from_disk {
             FromDisk::Fresh(image, fetched) => {
-                let image = Arc::new(image);
-                self.keep_in_memory(key, mark, Arc::clone(&image), fetched);
-                return Ok(Arc::unwrap_or_clone(image));
+                return Ok(self.keep_in_memory(key, mark, Arc::new(image), fetched));
             }
             FromDisk::Stale(body) => Some(body),
             FromDisk::Missing => None,
@@ -681,11 +687,9 @@ impl ImageCache {
         if no_store {
             // For the view that asked only (the UI holds it while it keeps it); the next load
             // asks the server again.
-            return Ok(image);
+            return Ok(Arc::new(image));
         }
-        let image = Arc::new(image);
-        self.keep_in_memory(key, mark, Arc::clone(&image), aged);
-        Ok(Arc::unwrap_or_clone(image))
+        Ok(self.keep_in_memory(key, mark, Arc::new(image), aged))
     }
 
     /// After a refresh of an expired picture failed with `error`: the old copy (`stale`, its
@@ -700,7 +704,7 @@ impl ImageCache {
         key: &str,
         path: PathBuf,
         kind: DecodeKind,
-    ) -> Result<LoadedImage, ImageCacheError> {
+    ) -> Result<Arc<LoadedImage>, ImageCacheError> {
         let Some(body) = stale else {
             return Err(error);
         };
@@ -733,12 +737,12 @@ impl ImageCache {
         body: Vec<u8>,
         path: PathBuf,
         kind: DecodeKind,
-    ) -> Result<Option<LoadedImage>, ImageCacheError> {
+    ) -> Result<Option<Arc<LoadedImage>>, ImageCacheError> {
         let cache = self.clone();
         blocking(move || match decode(&body, false, kind) {
             Ok(image) => {
                 touch(&path);
-                Some(image)
+                Some(Arc::new(image))
             }
             Err(_) => {
                 cache.remove_file(&path);
@@ -780,11 +784,21 @@ impl ImageCache {
     }
 
     /// Keeps `image` in memory under `key`, unless `key` was forgotten since `mark`, with its
-    /// age when it ages out.
-    fn keep_in_memory(&self, key: String, mark: u64, image: Arc<LoadedImage>, aged: Option<Aged>) {
+    /// age when it ages out. Gives back the picture to use: the one an overlapping load
+    /// already published when it is at least as recent, else `image`.
+    fn keep_in_memory(
+        &self,
+        key: String,
+        mark: u64,
+        image: Arc<LoadedImage>,
+        aged: Option<Aged>,
+    ) -> Arc<LoadedImage> {
+        let now = (self.inner.now)();
         let mut memory = self.memory();
         if self.forget_mark(&key) == mark {
-            memory.insert(key, image, aged);
+            memory.publish(key, image, aged, now)
+        } else {
+            image
         }
     }
 
@@ -870,6 +884,20 @@ impl ImageCache {
         url: &Url,
         kind: RestrictedKind,
     ) -> Result<RestrictedBytes, ImageCacheError> {
+        self.get_restricted_shared(url, kind)
+            .await
+            .map(|found| found.map_image(Arc::unwrap_or_clone))
+    }
+
+    /// The same restricted loading and validation path, retaining the immutable image owner.
+    ///
+    /// # Errors
+    /// The same as [`Self::get_restricted`].
+    async fn get_restricted_shared(
+        &self,
+        url: &Url,
+        kind: RestrictedKind,
+    ) -> Result<SharedRestrictedBytes, ImageCacheError> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(ImageCacheError::UnsupportedScheme(url.scheme().to_owned()));
         }
@@ -882,7 +910,7 @@ impl ImageCache {
         if kind.is_image()
             && let Some(image) = self.memory().get(&key)
         {
-            return Ok(RestrictedBytes::Image(image.as_ref().clone()));
+            return Ok(RestrictedBytes::Image(image));
         }
         if !kind.is_image() {
             if let Some(refusal) = self.inner.refused_fonts().get(&key).copied() {
@@ -992,10 +1020,13 @@ impl ImageCache {
                 result?
             }
         };
+        // The disk/network decoder creates one owned allocation. Transfer it into the shared
+        // owner before keeping it; neither a cache miss nor a cache hit copies pixel buffers.
+        let found = found.map_image(Arc::new);
         match &found {
             RestrictedBytes::Image(image) => {
                 if !no_store {
-                    self.keep_in_memory(key, mark, Arc::new(image.clone()), None);
+                    self.keep_in_memory(key, mark, Arc::clone(image), None);
                 }
             }
             RestrictedBytes::Font(font) => {
@@ -1264,7 +1295,8 @@ impl ImageCache {
         self.memory().bytes
     }
 
-    /// Whether `url` would be answered from memory (an entry past its age would not).
+    /// Whether `url` is kept within the memory budget (an entry past its age is not). An evicted
+    /// picture still held elsewhere is not, though a load finds it (`Memory::lent`).
     #[must_use]
     pub fn is_in_memory(&self, url: &Url) -> bool {
         let key = self.plain_key(url);
@@ -1276,7 +1308,7 @@ impl ImageCache {
             .is_some_and(|entry| !entry.aged.is_some_and(|aged| aged.is_expired(now)))
     }
 
-    /// Whether a restricted load of `url` as `kind` would be answered from memory.
+    /// Whether the restricted picture of `url` as `kind` is kept within the memory budget.
     #[must_use]
     pub fn is_restricted_in_memory(&self, url: &Url, kind: RestrictedKind) -> bool {
         self.memory()
@@ -1463,6 +1495,17 @@ impl ImageLoader for ImageCache {
         })
     }
 
+    fn load_shared(
+        &self,
+        url: Url,
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<LoadedImage>, ImageError>> + Send + 'static>> {
+        let cache = self.clone();
+        let target = url.clone();
+        self.on_runtime(&url, "image", plain_error, async move {
+            cache.get_shared(&target).await
+        })
+    }
+
     fn end_run_cleanly(&self) {
         ImageCache::end_run_cleanly(self);
     }
@@ -1506,6 +1549,18 @@ impl ImageLoader for ImageCache {
         // A failure that can never succeed is final: the UI does not retry it.
         self.on_runtime(&url, "cosmetics load", final_error, async move {
             cache.get_restricted(&target, kind).await
+        })
+    }
+
+    fn load_restricted_shared(
+        &self,
+        url: Url,
+        kind: RestrictedKind,
+    ) -> Pin<Box<dyn Future<Output = Result<SharedRestrictedBytes, ImageError>> + Send + 'static>> {
+        let cache = self.clone();
+        let target = url.clone();
+        self.on_runtime(&url, "cosmetics load", final_error, async move {
+            cache.get_restricted_shared(&target, kind).await
         })
     }
 
@@ -1703,6 +1758,10 @@ struct Memory {
     max_bytes: usize,
     /// Monotonic use counter; the entry with the smallest stamp is the least recently used.
     clock: u64,
+    /// Pictures the budget dropped while someone still held them, by key: loading one again
+    /// finds its allocation instead of decoding a second one. Never a key of `entries`, not
+    /// counted in `bytes`, at most [`MAX_MEMORY_ENTRIES`].
+    lent: HashMap<String, Lent>,
 }
 
 struct Entry {
@@ -1713,6 +1772,12 @@ struct Entry {
     aged: Option<Aged>,
 }
 
+/// A picture in [`Memory::lent`].
+struct Lent {
+    image: Weak<LoadedImage>,
+    aged: Option<Aged>,
+}
+
 impl Memory {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -1720,6 +1785,7 @@ impl Memory {
             bytes: 0,
             max_bytes,
             clock: 0,
+            lent: HashMap::new(),
         }
     }
 
@@ -1730,27 +1796,60 @@ impl Memory {
 
     fn get(&mut self, key: &str) -> Option<Arc<LoadedImage>> {
         let now = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.last_used = now;
-        Some(Arc::clone(&entry.image))
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = now;
+            return Some(Arc::clone(&entry.image));
+        }
+        let lent = self.lent.remove(key)?;
+        let image = lent.image.upgrade()?;
+        self.insert(key.to_owned(), Arc::clone(&image), lent.aged);
+        Some(image)
     }
 
     /// As [`Memory::get`], but an entry past its age at `now` ([`Aged::is_expired`]) is
     /// dropped instead.
     fn get_fresh(&mut self, key: &str, now: std::time::SystemTime) -> Option<Arc<LoadedImage>> {
-        let expired = self
-            .entries
-            .get(key)?
-            .aged
-            .is_some_and(|aged| aged.is_expired(now));
-        if expired {
+        let aged = match self.entries.get(key) {
+            Some(entry) => entry.aged,
+            None => self.lent.get(key)?.aged,
+        };
+        if aged.is_some_and(|aged| aged.is_expired(now)) {
             self.remove(key);
             return None;
         }
         self.get(key)
     }
 
+    /// Keeps `image` under `key` and gives it back, unless an overlapping load already
+    /// published one at least as recent that is not expired at `now`: then that one.
+    fn publish(
+        &mut self,
+        key: String,
+        image: Arc<LoadedImage>,
+        aged: Option<Aged>,
+        now: std::time::SystemTime,
+    ) -> Arc<LoadedImage> {
+        let kept = self
+            .entries
+            .get(&key)
+            .map(|entry| entry.aged)
+            .or_else(|| self.lent.get(&key).map(|lent| lent.aged));
+        // Equal policy only: an aged and an unaged entry are not comparable.
+        if kept.is_some_and(|kept| match (kept, aged) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.max_age == new.max_age && old.fetched_at >= new.fetched_at,
+            _ => false,
+        })
+            && let Some(kept) = self.get_fresh(&key, now)
+        {
+            return kept;
+        }
+        self.insert(key, Arc::clone(&image), aged);
+        image
+    }
+
     fn remove(&mut self, key: &str) {
+        self.lent.remove(key);
         if let Some(entry) = self.entries.remove(key) {
             self.bytes -= entry.image.byte_size();
         }
@@ -1758,14 +1857,16 @@ impl Memory {
 
     fn insert(&mut self, key: String, image: Arc<LoadedImage>, aged: Option<Aged>) {
         let size = image.byte_size();
+        self.lent.remove(&key);
         if let Some(previous) = self.entries.remove(&key) {
             self.bytes -= previous.image.byte_size();
         }
-        // An image that alone exceeds the budget is not kept.
+        // An image that alone exceeds the budget is not kept, only found while it is held.
         if size > self.max_bytes {
+            self.lend(key, &image, aged);
             return;
         }
-        while self.bytes + size > self.max_bytes {
+        while self.bytes + size > self.max_bytes || self.entries.len() >= MAX_MEMORY_ENTRIES {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -1776,6 +1877,7 @@ impl Memory {
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
                 self.bytes -= evicted.image.byte_size();
+                self.lend(oldest, &evicted.image, evicted.aged);
             }
         }
         let last_used = self.tick();
@@ -1788,6 +1890,22 @@ impl Memory {
             },
         );
         self.bytes += size;
+    }
+
+    /// Remembers a picture leaving `entries` while someone besides the caller holds it. With
+    /// [`MAX_MEMORY_ENTRIES`] still held already, it is not remembered.
+    fn lend(&mut self, key: String, image: &Arc<LoadedImage>, aged: Option<Aged>) {
+        // One reference belongs to the caller.
+        if Arc::strong_count(image) < 2 {
+            return;
+        }
+        if self.lent.len() >= MAX_MEMORY_ENTRIES {
+            self.lent.retain(|_, lent| lent.image.strong_count() > 0);
+        }
+        if self.lent.len() < MAX_MEMORY_ENTRIES {
+            let image = Arc::downgrade(image);
+            self.lent.insert(key, Lent { image, aged });
+        }
     }
 }
 
@@ -2647,6 +2765,155 @@ fn write_cached(path: &Path, header: &[u8], bytes: &[u8]) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_memory_bounds_tiny_picture_metadata_as_well_as_pixels() {
+        let mut memory = Memory::new(DEFAULT_MAX_MEM_BYTES);
+        let pixel = Arc::new(LoadedImage::Still(RgbaImage::new(1, 1)));
+        for index in 0..MAX_MEMORY_ENTRIES {
+            memory.insert(index.to_string(), Arc::clone(&pixel), None);
+        }
+        assert_eq!(memory.entries.len(), MAX_MEMORY_ENTRIES);
+        assert_eq!(memory.bytes, 4 * MAX_MEMORY_ENTRIES);
+        assert!(memory.bytes < DEFAULT_MAX_MEM_BYTES);
+        let first = memory.get("0").expect("refresh the oldest");
+        assert!(Arc::ptr_eq(&pixel, &first));
+        memory.insert("new".to_owned(), Arc::clone(&pixel), None);
+        assert_eq!(memory.entries.len(), MAX_MEMORY_ENTRIES);
+        assert_eq!(memory.bytes, 4 * MAX_MEMORY_ENTRIES);
+        assert!(
+            !memory.entries.contains_key("1"),
+            "least recently used metadata gave way"
+        );
+        assert!(memory.get("0").is_some(), "recently touched entry is retained");
+        assert!(memory.get("new").is_some());
+    }
+
+    const STILL_BYTES: usize = 8 * 8 * 4;
+
+    fn still(value: u8) -> Arc<LoadedImage> {
+        let pixel = image::Rgba([value; 4]);
+        Arc::new(LoadedImage::Still(RgbaImage::from_pixel(8, 8, pixel)))
+    }
+
+    #[test]
+    fn an_evicted_animation_still_held_is_found_again() {
+        let frame = |value, millis| Frame {
+            image: RgbaImage::from_pixel(8, 4, image::Rgba([value; 4])),
+            delay: Duration::from_millis(millis),
+        };
+        let held = Arc::new(LoadedImage::Animated(vec![frame(1, 40), frame(2, 90)]));
+        let mut memory = Memory::new(STILL_BYTES);
+        memory.insert("a".to_owned(), Arc::clone(&held), None);
+        memory.insert("b".to_owned(), still(3), None);
+        assert!(!memory.entries.contains_key("a"), "evicted as before");
+        let found = memory.get("a").expect("still held");
+        assert!(Arc::ptr_eq(&held, &found), "the same allocation");
+        assert!(memory.entries.contains_key("a"), "counted again");
+        assert_eq!(memory.bytes, STILL_BYTES);
+        assert!(memory.lent.is_empty(), "nobody held b");
+    }
+
+    #[test]
+    fn an_evicted_picture_nobody_holds_is_gone() {
+        let mut memory = Memory::new(STILL_BYTES);
+        let held = still(1);
+        let pixels = Arc::downgrade(&held);
+        memory.insert("a".to_owned(), Arc::clone(&held), None);
+        memory.insert("b".to_owned(), still(2), None);
+        drop(held);
+        assert!(pixels.upgrade().is_none(), "no pixels kept alive");
+        assert!(memory.get("a").is_none());
+        assert!(memory.lent.is_empty());
+    }
+
+    #[test]
+    fn an_evicted_picture_still_held_keeps_its_age() {
+        let fetched_at = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        let max_age = Duration::from_secs(60);
+        let aged = Some(Aged {
+            fetched_at,
+            max_age,
+        });
+        let held = still(1);
+        let mut memory = Memory::new(STILL_BYTES);
+        memory.insert("a".to_owned(), Arc::clone(&held), aged);
+        memory.insert("b".to_owned(), still(2), None);
+        let last_moment = fetched_at + max_age - Duration::from_secs(1);
+        let found = memory.get_fresh("a", last_moment).expect("fresh");
+        assert!(Arc::ptr_eq(&held, &found));
+        memory.insert("b".to_owned(), still(2), None);
+        assert!(memory.get_fresh("a", fetched_at + max_age).is_none());
+        assert!(memory.lent.is_empty(), "dropped, though still held");
+    }
+
+    #[test]
+    fn the_index_of_held_pictures_is_bounded() {
+        let tiny = || Arc::new(LoadedImage::Still(RgbaImage::new(1, 1)));
+        let mut memory = Memory::new(4);
+        let held: Vec<_> = (0..MAX_MEMORY_ENTRIES + 2).map(|_| tiny()).collect();
+        for (index, image) in held.iter().enumerate() {
+            memory.insert(index.to_string(), Arc::clone(image), None);
+        }
+        assert_eq!(memory.entries.len(), 1);
+        assert_eq!(memory.lent.len(), MAX_MEMORY_ENTRIES);
+        drop(held);
+        let last = tiny();
+        memory.insert("last".to_owned(), Arc::clone(&last), None);
+        memory.insert("other".to_owned(), tiny(), None);
+        assert_eq!(memory.lent.len(), 1, "the dropped ones made room");
+        let found = memory.get("last").expect("still held");
+        assert!(Arc::ptr_eq(&last, &found));
+    }
+
+    #[test]
+    fn overlapping_loads_share_the_first_picture_unless_a_newer_one_comes() {
+        let start = std::time::UNIX_EPOCH;
+        let now = start + Duration::from_secs(1_000);
+        let max_age = Duration::from_secs(60);
+        let at = |seconds| {
+            Some(Aged {
+                fetched_at: start + Duration::from_secs(seconds),
+                max_age,
+            })
+        };
+        let mut memory = Memory::new(STILL_BYTES);
+        let first = memory.publish("a".to_owned(), still(1), None, now);
+        let second = memory.publish("a".to_owned(), still(1), None, now);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(memory.bytes, STILL_BYTES);
+
+        let newer = memory.publish("b".to_owned(), still(2), at(990), now);
+        let older = memory.publish("b".to_owned(), still(1), at(980), now);
+        assert!(Arc::ptr_eq(&newer, &older), "an older copy gives way");
+        let newest = memory.publish("b".to_owned(), still(3), at(1_000), now);
+        assert!(!Arc::ptr_eq(&newer, &newest));
+        let later = now + max_age;
+        let next = memory.publish("b".to_owned(), still(4), at(1_000), later);
+        assert!(!Arc::ptr_eq(&newest, &next), "an expired one is not used");
+        let unaged = memory.publish("b".to_owned(), still(5), None, later);
+        assert!(!Arc::ptr_eq(&next, &unaged), "policy mismatch keeps incoming unaged");
+        let aged = memory.publish("b".to_owned(), still(6), at(1_060), later);
+        assert!(!Arc::ptr_eq(&unaged, &aged), "policy mismatch keeps incoming aged");
+    }
+
+    #[test]
+    fn a_forget_drops_a_held_picture_and_what_a_load_on_its_way_brings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = ImageCache::new(dir.path(), STILL_BYTES);
+        let url = Url::parse("https://media.example/avatars/1/abc.webp").expect("url");
+        let key = cache.plain_key(&url);
+        let mark = cache.forget_mark(&key);
+        let held = cache.keep_in_memory(key.clone(), mark, still(1), None);
+        cache.keep_in_memory("other".to_owned(), 0, still(2), None);
+        assert!(cache.memory().lent.contains_key(&key), "evicted but held");
+
+        cache.forget(&url);
+        assert!(cache.memory().get(&key).is_none());
+        let late = cache.keep_in_memory(key.clone(), mark, still(1), None);
+        assert!(!Arc::ptr_eq(&held, &late));
+        assert!(cache.memory().get(&key).is_none(), "nothing kept");
+    }
 
     /// The keys before [`IMAGE_CACHE_VERSION`] (#1526): the hex SHA-256 of the URL, or of the
     /// restricted prefix and the URL.

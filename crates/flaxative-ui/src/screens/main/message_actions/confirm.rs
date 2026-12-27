@@ -40,6 +40,8 @@
 //! The token warning (fluxerapp/fluxer#4879) says that the text has a token, never which: the
 //! text itself is not shown. Its wording is this client's.
 //!
+//! "End poll now?" (`PollCommands.tsx`) shows neither the message nor the tip.
+//!
 //! "Override mention preference?" (`ChannelReplyBar.tsx`) asks before a reply goes against what
 //! its author prefers; it sends nothing.
 //!
@@ -56,21 +58,23 @@ use flaxative_core::chat::{Confirm, RelationshipConfirm, held_forward_is_current
 use flaxative_core::social::{
     ConfirmRule, confirm_accept, confirm_rule, confirm_text, friend_name,
 };
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::{App, UserAction};
 use fluxer_proto::Snowflake;
 use iced::widget::text::LineHeight;
 use iced::widget::{
     Column, column, container, mouse_area, opaque, rich_text, row, space, span, stack, text,
 };
-use iced::{Color, Fill, Padding, Pixels, border};
+use iced::{Fill, Padding, Pixels, border};
 
 use super::State;
 use crate::Element;
 use crate::screens::main::announcements::publish;
 use crate::screens::main::screenshare::picker::on_escape;
 use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_SEMIBOLD};
-use crate::theme::{Theme, palette};
-use crate::widgets::button;
+use crate::theme::{Theme, palette, skin};
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::{button, modal};
 
 /// `.root.small { width: 27.5rem }`.
 pub const WIDTH: f32 = 440.0;
@@ -93,8 +97,6 @@ const TIP_SIZE: f32 = 13.0;
 const PREVIEW_MAX_HEIGHT: f32 = 220.0;
 const PREVIEW_RADIUS: f32 = 6.0;
 const PREVIEW_PADDING_Y: f32 = 8.0;
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-pub(crate) const BACKDROP: Color = palette::BACKDROP;
 
 /// `PRO_TIP_LABEL_DESCRIPTOR`.
 pub const SHIFT_TIP_LABEL: &str = "Pro tip:";
@@ -125,6 +127,8 @@ pub enum Kind {
     ReplyMention,
     /// "Publish this message?" (Text chat 40).
     Crosspost,
+    /// "End poll now?".
+    EndPoll,
     /// A relationship action (Daily use 15).
     Relationship(RelationshipConfirm),
     /// "Open DM" with a blocked user.
@@ -225,6 +229,10 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
                 channel_id,
                 message_id,
             } => (Kind::Crosspost, *channel_id, *message_id),
+            Confirm::EndPoll {
+                channel_id,
+                message_id,
+            } => (Kind::EndPoll, *channel_id, *message_id),
             Confirm::AuthToken(_)
             | Confirm::ReplyMention { .. }
             | Confirm::Relationship { .. }
@@ -297,6 +305,14 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
             false,
             true,
         ),
+        // `PollCommands.tsx:294-307`.
+        Kind::EndPoll => (
+            "End poll now?",
+            "Voting stops right away and everyone sees the final results.",
+            "End poll",
+            false,
+            false,
+        ),
         Kind::RemoveAllReactions => (
             "Remove all reactions",
             "Clear every reaction from this message?",
@@ -332,7 +348,7 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
         primary: primary.to_owned(),
         danger,
         shift_tip,
-        preview: kind != Kind::SuppressEmbeds,
+        preview: !matches!(kind, Kind::SuppressEmbeds | Kind::EndPoll),
         alert: false,
         waiting: false,
     })
@@ -831,6 +847,11 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
                 message_id,
                 confirmed: true,
             },
+            Kind::EndPoll => UserAction::EndPoll {
+                channel_id,
+                message_id,
+                confirmed: true,
+            },
             // Answered by `accept` above.
             Kind::AuthToken
             | Kind::ReplyMention
@@ -900,15 +921,8 @@ pub fn over<'a, M: Clone + 'a>(
 pub(crate) fn backdrop_over<'a, M: Clone + 'a>(card: Element<'a, M>, close: M) -> Element<'a, M> {
     stack![
         opaque(
-            mouse_area(
-                container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                    container::Style {
-                        background: Some(BACKDROP.into()),
-                        ..container::Style::default()
-                    }
-                })
-            )
-            .on_press(close)
+            mouse_area(container(space().width(Fill).height(Fill)).style(modal::backdrop_style))
+                .on_press(close)
         ),
         container(opaque(card)).center(Fill),
     ]
@@ -918,14 +932,15 @@ pub(crate) fn backdrop_over<'a, M: Clone + 'a>(card: Element<'a, M>, close: M) -
 /// `.root`: `--background-secondary` with a `--background-header-secondary` border.
 pub(crate) fn card_style(theme: &Theme) -> container::Style {
     let colors = theme.colors();
-    container::Style {
+    let native = container::Style {
         background: Some(colors.background_secondary.into()),
         text_color: Some(colors.text_primary),
         border: border::rounded(RADIUS)
             .width(1)
             .color(colors.background_header_secondary),
         ..container::Style::default()
-    }
+    };
+    skin::dressed(theme, Part::Modal, States::NONE, native)
 }
 
 /// The modal's title (`.headerText h3`).
@@ -1039,7 +1054,7 @@ pub fn view<'a>(
     ])
     .width(WIDTH)
     .style(card_style)
-    .into()
+    .on_glass(Part::Modal, RADIUS)
 }
 
 /// The tip in `--text-primary-muted`.

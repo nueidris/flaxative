@@ -33,9 +33,9 @@ reference copy in `docs/screenshots/`; every person, address and code in them is
 The owner's decisions, as built: "Auto" time format is the `en-US` form, 12-hour everywhere
 (D5); "System" on a desktop whose colour scheme is unknown shows Dark
 (`core/appearance.rs` `effective`); "Turn on automatically when OBS or XSplit is detected" is
-built and off by default (D6); adding a passkey, custom themes, pop-out windows, multiple
-accounts, voice message recording, read aloud, the interface language and everything billing
-are out of this sub-project (Settings spec §4.2, §4.3); the recovery kit is never offered as a
+built and off by default (D6); adding a passkey, custom themes (begun since, row 4), pop-out
+windows, multiple accounts, voice message recording, read aloud, the interface language and
+everything billing are out of this sub-project (Settings spec §4.2, §4.3); the recovery kit is never offered as a
 download or for printing (§13.1); streaming privacy does not shorten user names (D11).
 
 ## Themes and Appearance
@@ -45,7 +45,7 @@ download or for printing (§13.1); streaming privacy does not shorten user names
 | Themes (1) | Base theme: Dark, Dark (legacy), Coal, Light, System (swatches; arrow keys cycle) (`app/theme_settings/components/ThemeSelector.tsx:82-133`) | done | `ui/themes.rs` (Settings 12) over the four token sets of `xtask gen-theme` (Settings 7), chosen at run time (Settings 8, 9); the switch, slider and progress bar are the original's in every theme (#1207); "System" follows the desktop's colour scheme (`flaxative-platform::appearance`, #1234) and shows Dark when the desktop says nothing. Screenshots `settings_themes`, `settings_themes_light`, `theme_swatch_dark`, `theme_swatch_dark_legacy`, `theme_swatch_coal`, `theme_swatch_light`, and the `light_*` goldens. The original's per-component `.theme-light` rules are applied where this client draws the component (`theme::palette`, #1209; inventory in its PR). Partial: the swatch group has no focus ring; left of #1209: the popout and tooltip shadows (no shadow drawn in any theme), `--message-preview-card-*` and the secondary button's `--form-surface-background` (not followed in the dark themes either), the GIF favourites' text shadow and hover backdrop, the spectators popout's shadows |
 | Themes (2) | "Sync theme across devices" (`BaseThemeSection.tsx:54-61`) | done | `ui/themes.rs`; off keeps this device's theme in the local `[appearance]` table (Settings 5, 12). Screenshot `settings_themes` |
 | Themes (3) | "This account": "Use the desktop app theme for this account", "Theme to edit" (`ThisAccountSection.tsx:87-106`) | done | deviation (multi-instance plan decision 11, Task 23): with several accounts the window follows the first account in rail order; "This account" shows "Sync theme across devices" for it, and for any other account the switch on and disabled with "The window follows {label}."; no "Theme to edit". With one account the section is not shown, as before. Screenshots `settings_themes_this_account_first`, `settings_themes_this_account_other`; `docs/parity/multi-instance.md` |
-| Themes (4) | "Your themes": import CSS, import folder, enable, reorder, link, export, delete (`YourThemesSection.tsx`) | later (18) | the Themes page says "Custom themes are not available in Flaxative yet." (D8); theme files and sharing (#1241) |
+| Themes (4) | "Your themes": import CSS, import folder, enable, reorder, link, export, delete (`YourThemesSection.tsx`) | later (18) | begun, experimental (sub-project 18, Settings spec §4.2, §6.3): one theme on this device, imported from a CSS file, turned on and off or removed (`ui/custom_theme.rs`, `user_theme.rs`; engine `flaxative-core::theme_css`). The client matches the theme's selectors against a list of the original's parts and draws the ones it can in its own widgets; the page counts what is drawn, approximated and not supported. Pictures and fonts come from files the user chooses; a picture the theme links to can also be downloaded, once for each press of "Download". A video plays behind the client without sound. `--no-custom-theme`, or a last start that did not finish, starts without it, and the tray turns it off. The theme's own options (`@property` rules and switches) are controls on the page; the community list can lie across the top or the bottom. `backdrop-filter: blur()` is drawn behind popups, with a GPU; `@keyframes` and transitions ease colours and sizes, not positions. Not there: several themes, folders, reorder, link, export, sharing (#1241), WOFF2 fonts, `transform` in animations. Not compared with the original by eye yet |
 | Themes (5) | "Colors and fonts": every variable, with reset (`ColorsAndFontsSection.tsx`) | later (18) | theme files and sharing (#1241) |
 | Themes (6) | "Assets", "Desktop window", "Share and back up", "Quick CSS", "Trusted sites" | later (18) | theme files and sharing (#1241) |
 | Appearance (7) | Theme: the sentence with the link to "Themes" (`T/appearance_tab/ThemesLinkContent.tsx:9-25`) | done | `ui/appearance.rs` (Settings 12). Screenshot `settings-appearance` |
@@ -152,7 +152,7 @@ The rows that were not `done` in `docs/parity/settings.toml` when the sub-projec
 | Chat (81) | Search engines, translators, reverse image search (`T/chat_settings_tab/SearchEnginesTab.tsx`) | later (20) | with their menu items (D10); the parity remainder (#1243) |
 | Advanced (82) | "Show new device alerts", "Connection volume controls", the Entrance sound section's rest (`AdvancedVoiceControls.tsx`) | later (2) | the voice sub-project's gaps (#142), not this sub-project's |
 | Desktop (83) | "Hardware acceleration", "Use native title bar" (`AdvancedDesktopControls.tsx:149-250`) | later (20) | hardware acceleration is the parity remainder's (D27, #1243); the title bar is theme files and sharing's (18, D14, #1241) |
-| Notifications (84) | Text-to-speech; custom sounds and per-sound volume (`T/notifications_tab/TextToSpeech.tsx`, `NotificationsTabSounds.tsx:340-430`) | later (20) | text-to-speech notifications done by read aloud (#1239, #928; `/tts` from every unmuted channel and queued, Q1, Q2; screenshot `settings_notifications_tts`); custom sounds and per-sound volume the parity remainder's (20, D15, #1243) |
+| Notifications (84) | Text-to-speech; custom sounds and per-sound volume | done | text-to-speech notifications implemented by read aloud; bounded device-local custom uploads and optional per-cue absolute gain with inheritance/reset (D15); individual previews use cue gain, whole-pack audition uses master |
 | Shortcuts (85) | Rebinding every command, "Disable built-ins", "Sync keybinds" (`T/keybinds_tab/*`) | later (19) | keyboard (#1242, #937) |
 
 ## The other tabs
@@ -183,7 +183,9 @@ The rows that were not `done` in `docs/parity/settings.toml` when the sub-projec
 - **D5.** "Auto" time and date mean the `en-US` forms: 12-hour everywhere.
 - **D6.** "Turn on automatically when OBS or XSplit is detected" is off by default.
 - **D7.** The Advanced tab is sections, not the original's searchable list.
-- **D8.** Custom themes are absent, with a sentence saying so, until sub-project 18.
+- **D8.** Custom themes were absent, with a sentence saying so, until sub-project 18. Now one
+  CSS theme can be imported (Themes, row 4); the sentence stays only where the client has
+  nowhere to keep it.
 - **D9.** The selection mode of Devices and Authorized apps (Shift+X) is check boxes.
 - **D10.** The password field accepts up to 256 characters (the server's limit), not 128.
 - **D11.** User names are not shortened by streaming privacy.
@@ -196,7 +198,7 @@ Flaxative yet." (spec §14).
 | # | Deferred item | Where it is now |
 | --- | --- | --- |
 | D1 | Light theme | built (row 1) |
-| D2 | Custom themes, custom CSS, the tray's custom CSS switch, the Quick CSS window | 18 (#1241) |
+| D2 | Custom themes, custom CSS, the tray's custom CSS switch, the Quick CSS window | 18 (#1241): importing one CSS theme and turning it off from the tray are built (row 4), the rest is not |
 | D3 | Theme links (`theme/…`) | 18 (#1241) |
 | D4 | Gift links (`gift/<code>`) | not applicable (§4.3) |
 | D5 | Typed `UserSettings` | built (Settings 1) |
@@ -209,7 +211,7 @@ Flaxative yet." (spec §14).
 | D12 | Camera backgrounds and blur | 20 (#1243), its own issue #993 |
 | D13 | Rebinding every command, keybind sync, message keyboard mode | 19 (#1242; #937) |
 | D14 | Custom title bar, "Use native title bar" | 18 (#1241) |
-| D15 | Custom notification sounds, per-sound volume | 20 (#1243) |
+| D15 | Custom notification sounds, per-sound volume | built; device-local |
 | D16 | "Activity sharing" | built (row 47) |
 | D17 | Text to speech | built by 16 (#1239; #928) |
 | D18 | Compact display, message-group spacing, zoom keys | built (rows 9, 10, 12) |
@@ -232,7 +234,8 @@ English source; each PR lists them with file and line.
 | String | Where | Why |
 | --- | --- | --- |
 | Not available in Flaxative yet. | `crates/flaxative-ui/src/screens/settings/placeholder.rs:11` (`placeholder::TEXT`), Settings 23 | a placeholder names no sub-project (§14) |
-| Custom themes are not available in Flaxative yet. | `crates/flaxative-ui/src/screens/settings/themes.rs:46` (`themes::CUSTOM_THEMES`), Settings 12 | the Themes page in place of rows 3–6 (§6.3) |
+| Custom themes are not available in Flaxative yet. | `crates/flaxative-ui/src/screens/settings/themes.rs:63` (`themes::CUSTOM_THEMES`), Settings 12 | the Themes page in place of rows 3–6 (§6.3), only where a theme cannot be kept |
+| Custom theme; "Use a CSS theme made for Fluxer. It stays on this device, and what it links to on the web is downloaded only when you ask."; the rows, buttons, counts and problems under it | `crates/flaxative-ui/src/screens/settings/custom_theme.rs:39-64` and `crates/flaxative-ui/src/user_theme.rs`, sub-project 18 | the page of this client's own import (§6.3); the original's "Your themes" lists several themes and has no report |
 | Change your password in the web app. | `crates/flaxative-core/src/settings/account.rs:44` (`account::CHANGE_PASSWORD_IN_WEB_APP`), Settings 13 | the password row on an email-identity instance (§8.2) |
 | Add passkeys in the web app. | `crates/flaxative-core/src/settings/security.rs:51` (`security::ADD_PASSKEYS_IN_WEB_APP`), Settings 13 | in place of "Add passkey" (§8.5) |
 | Your desktop does not report a reduced motion preference, so use the switch below. | `crates/flaxative-ui/src/screens/settings/accessibility.rs:125` (`accessibility::SYNC_UNAVAILABLE`), Settings 19, reworded by Settings 23 | the sync switch's description where the desktop reports nothing (§10.2; since #1234 only macOS, a portal without the key, or no portal) |

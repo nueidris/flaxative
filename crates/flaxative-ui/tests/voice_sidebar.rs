@@ -699,3 +699,220 @@ fn row_shows_the_emoji_of_a_sound_just_played() {
     let without = harness.draw(&frame, AWAY, "sidebar_no_effect");
     assert_ne!(with, without, "the sidebar draws the effect");
 }
+
+#[test]
+fn participant_hover_and_profile_share_the_channel_edges() {
+    let mut app = app();
+    voice_update(&mut app, voice_state(ADA, "amber-kestrel"));
+    let local = Local::default();
+    let rows = participants(&app, &local);
+    let ada = rows.iter().find(|p| p.user_id == ADA_ID).expect("Ada");
+    let list = voice_participants::list(
+        HANGOUT,
+        Some(GUILD),
+        std::slice::from_ref(ada),
+        &local.media,
+    )
+    .expect("one participant");
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(container(list).width(320));
+    let (_, name) = harness
+        .placed_texts(&mut frame)
+        .into_iter()
+        .find(|(text, _)| text == &ada.name)
+        .expect("voice participant name");
+    // The avatar still starts at 32 px and takes 24 px, then a 6 px gap.
+    assert!((name.x - 62.0).abs() < 0.1, "{name:?}");
+
+    let at = Point::new(12.0, 20.0);
+    let idle = harness.draw(&frame, AWAY, "participant_idle");
+    let entered = harness.event(&mut frame, at, &iced::Event::Mouse(mouse::Event::CursorMoved {
+        position: at,
+    }));
+    assert!(entered.iter().any(|event| matches!(event,
+        Message::HoverProfile { user_id: ADA_ID, hovered: true, .. }
+    )));
+    let hover = harness.draw(&frame, at, "participant_hover");
+    for x in [5, 12, 308, 315] {
+        assert_eq!(
+            headless::pixel(&idle, x, 20) != headless::pixel(&hover, x, 20),
+            (8..312).contains(&x),
+            "hover at x={x}"
+        );
+    }
+    let click = harness.click(&mut frame, at, mouse::Button::Left);
+    assert!(click.iter().any(|event| matches!(event,
+        Message::OpenProfile { user_id: ADA_ID, guild_id: Some(GUILD), bounds }
+            if (bounds.x - 8.0).abs() < 0.1 && (bounds.width - 304.0).abs() < 0.1
+    )), "{click:?}");
+    let menu = harness.click(&mut frame, at, mouse::Button::Right);
+    assert!(menu.iter().any(|event| matches!(event,
+        Message::OpenParticipantMenu { user_id: ADA_ID, connection_id: Some(id), .. }
+            if id == "amber-kestrel"
+    )));
+    let outside = harness.click(&mut frame, Point::new(5.0, 20.0), mouse::Button::Left);
+    assert!(!outside.iter().any(|event| matches!(event, Message::OpenProfile { .. })));
+}
+
+#[test]
+fn voice_row_inline_actions_are_permission_checked_and_do_not_join() {
+    use flaxative_core::CoreEvent;
+    use fluxer_proto::{GatewayEvent, Permissions};
+    use main::VoiceChannelAction;
+    let mut app = app();
+    // Synthetic user-specific permission grant for the three actions.
+    let mut voice = serde_json::to_value(&app.channels.by_id[&HANGOUT]).expect("channel");
+    let grant = Permissions::VIEW_CHANNEL
+        | Permissions::CONNECT
+        | Permissions::SEND_MESSAGES
+        | Permissions::CREATE_INSTANT_INVITE
+        | Permissions::MANAGE_CHANNELS;
+    voice["permission_overwrites"] = serde_json::json!([{"id":CHARLIE.to_string(),"type":1,"allow":grant.bits().to_string(),"deny":"0"}]);
+    app.apply(CoreEvent::Gateway(
+        GatewayEvent::from_dispatch("CHANNEL_UPDATE", voice).expect("channel update"),
+    ));
+    let model = main::model(&app);
+    let row = model
+        .sidebar
+        .sections
+        .iter()
+        .flat_map(|section| &section.channels)
+        .find(|channel| channel.id == HANGOUT)
+        .expect("voice row");
+    let allowed = row.voice_actions.expect("voice actions");
+    assert!(
+        allowed.chat && allowed.invite && allowed.edit,
+        "{allowed:?}"
+    );
+    let mut local = Local::default();
+    local
+        .media
+        .hover(main::media::Hovered::VoiceChannel(HANGOUT));
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(main::view(
+        &model,
+        &main::RailModel::solo(&app),
+        &local,
+        &app,
+    ));
+    let center = harness
+        .placed_texts(&mut frame)
+        .into_iter()
+        .find(|(text, _)| text == &row.name)
+        .expect("voice row name")
+        .1
+        .center();
+    drop(frame);
+    let presses = harness.click_each(
+        || main::view(&model, &main::RailModel::solo(&app), &local, &app),
+        (310u16..392)
+            .step_by(3)
+            .map(|x| Point::new(f32::from(x), center.y)),
+        mouse::Button::Left,
+    );
+    let mut seen = Vec::new();
+    for (_, messages) in presses {
+        for message in &messages {
+            if let Message::VoiceChannelAction { channel_id, action } = message {
+                assert_eq!(*channel_id, HANGOUT);
+                assert!(!messages.iter().any(|m| matches!(
+                    m,
+                    Message::JoinVoice { .. } | Message::AskJoinVoice { .. }
+                )));
+                if !seen.contains(action) {
+                    seen.push(*action);
+                }
+            }
+        }
+    }
+    for action in [
+        VoiceChannelAction::OpenChat,
+        VoiceChannelAction::Invite,
+        VoiceChannelAction::Edit,
+    ] {
+        assert!(seen.contains(&action), "missing {action:?}: {seen:?}");
+    }
+    let actions = main::update(
+        &mut local,
+        Message::VoiceChannelAction {
+            channel_id: HANGOUT,
+            action: VoiceChannelAction::OpenChat,
+        },
+        &app,
+    );
+    assert!(matches!(actions.as_slice(), [UserAction::SelectChannel(id)] if *id == HANGOUT));
+    for action in actions {
+        let _ = app.apply(CoreEvent::User(action));
+    }
+    assert!(
+        app.voice.connection.target().is_none(),
+        "opening text chat must not join voice"
+    );
+    assert_eq!(local.account.voice_chat_preview, Some(HANGOUT));
+    assert!(local.call.server_voice_chat_open);
+    local.account.messages.sync(&app);
+    let model = main::model(&app);
+    let mut frame = harness.frame(main::view(
+        &model,
+        &main::RailModel::solo(&app),
+        &local,
+        &app,
+    ));
+    assert!(
+        harness
+            .placed_texts(&mut frame)
+            .iter()
+            .any(|(label, _)| label == "Join voice"),
+        "the text pane stays beside the disconnected call stage"
+    );
+    assert!(harness.has_focusable(&mut frame, flaxative_ui::widgets::composer::EDITOR_ID));
+    drop(frame);
+    // Revoke the permissions while the row is open. The actual action must recheck,
+    // not trust the old button model or perform a privileged action on stale input.
+    let guild = app.guilds.by_id.get_mut(&GUILD).expect("guild");
+    guild.guild.owner_id = ADA_ID;
+    for role in guild.roles.values_mut() {
+        role.permissions = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    }
+    let mut voice = serde_json::to_value(&app.channels.by_id[&HANGOUT]).expect("channel");
+    let deny = Permissions::CREATE_INSTANT_INVITE
+        | Permissions::MANAGE_CHANNELS
+        | Permissions::UPDATE_RTC_REGION;
+    voice["permission_overwrites"] = serde_json::json!([{"id":CHARLIE.to_string(),"type":1,"allow":grant.difference(deny).bits().to_string(),"deny":deny.bits().to_string()}]);
+    app.apply(CoreEvent::Gateway(
+        GatewayEvent::from_dispatch("CHANNEL_UPDATE", voice).expect("channel update"),
+    ));
+    assert!(!flaxative_core::invites::can_invite(&app, HANGOUT));
+    assert!(!flaxative_core::menus::can_edit_channel(&app, HANGOUT));
+    for action in [VoiceChannelAction::Invite, VoiceChannelAction::Edit] {
+        assert!(
+            main::update(
+                &mut local,
+                Message::VoiceChannelAction {
+                    channel_id: HANGOUT,
+                    action
+                },
+                &app
+            )
+            .is_empty()
+        );
+    }
+    // An unknown/stale voice row cannot open either privileged action.
+    for action in [
+        VoiceChannelAction::Invite,
+        VoiceChannelAction::Edit,
+        VoiceChannelAction::OpenChat,
+    ] {
+        assert!(
+            main::update(
+                &mut local,
+                Message::VoiceChannelAction {
+                    channel_id: Snowflake(1),
+                    action
+                },
+                &app
+            )
+            .is_empty()
+        );
+    }
+}

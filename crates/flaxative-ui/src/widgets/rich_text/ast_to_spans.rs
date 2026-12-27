@@ -4,6 +4,7 @@
 //! it. Both are pure: names, colours, the time zone, the time formats and the revealed
 //! spoilers come from the [`RenderCtx`].
 
+use flaxative_core::theme_css::{ListMarker, Part, States};
 use flaxative_core::time::TimeSettings;
 use flaxative_core::time::format::{self, Style as TimeStyle};
 use fluxer_markdown_parser::Node;
@@ -83,15 +84,19 @@ pub enum Block {
 }
 
 /// The marker of item `index` of a list (`.markup ul` / `ol` and their nested
-/// `list-style-type`s): a disc, a circle, then a square; decimal, lower-alpha, then
-/// lower-roman numbers, each with its dot.
+/// `list-style-type`s): a disc, a circle, then a square, or the one a CSS theme gives every
+/// item; decimal, lower-alpha, then lower-roman numbers, each with its dot.
 #[must_use]
 pub fn list_marker(ordered: bool, start: usize, depth: usize, index: usize) -> String {
     if !ordered {
-        return match depth {
-            0 => "\u{2022}",
-            1 => "\u{25e6}",
-            _ => "\u{25aa}",
+        let themed = crate::theme::view_theme()
+            .skin()
+            .and_then(|skin| skin.style(Part::ListItem, States::NONE).list_marker);
+        return match (themed, depth) {
+            (Some(ListMarker::None), _) => "",
+            (Some(ListMarker::Disc), _) | (None | Some(ListMarker::Other), 0) => "\u{2022}",
+            (Some(ListMarker::Circle), _) | (None | Some(ListMarker::Other), 1) => "\u{25e6}",
+            (Some(ListMarker::Square), _) | (None | Some(ListMarker::Other), _) => "\u{25aa}",
         }
         .to_owned();
     }

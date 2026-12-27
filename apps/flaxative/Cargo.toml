@@ -17,8 +17,6 @@ path = "src/main.rs"
 # Version resource of `flaxative.exe` (Explorer's "Details" tab), read by `winresource` in
 # `build.rs`, which also embeds the icon; the version numbers are the package version.
 [package.metadata.winresource]
-ProductName = "Flaxative"
-FileDescription = "Flaxative"
 OriginalFilename = "flaxative.exe"
 
 [features]

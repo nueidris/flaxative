@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use flaxative_core::chat::FileRef;
+use flaxative_core::shell::notif_prefs::NotificationSound;
 use flaxative_core::voice::SoundBytes;
 use iced::futures::future::BoxFuture;
 use image::RgbaImage;
@@ -77,6 +78,35 @@ pub trait SoundFileReader: Send + Sync {
         path: PathBuf,
         max_bytes: usize,
     ) -> BoxFuture<'static, Result<SoundBytes, FileError>>;
+
+    /// Lists only cue keys and sanitized display filenames; never reads audio blobs.
+    fn custom_notification_sounds(
+        &self,
+    ) -> Result<Vec<CustomNotificationSoundInfo>, FileError> {
+        Ok(Vec::new())
+    }
+
+    /// Saves one validated, device-local custom notification sound. Implementations decode
+    /// the bytes before replacing an existing cue; no source path is retained.
+    fn save_custom_notification_sound(
+        &self,
+        sound: NotificationSound,
+        file_name: String,
+        content_type: String,
+        bytes: SoundBytes,
+    ) -> BoxFuture<'static, Result<(), FileError>> {
+        let _ = (sound, file_name, content_type, bytes);
+        Box::pin(async { Err(FileError::Unsupported) })
+    }
+
+    /// Removes one cue's custom notification sound. A missing cue is successful.
+    fn delete_custom_notification_sound(
+        &self,
+        sound: NotificationSound,
+    ) -> BoxFuture<'static, Result<(), FileError>> {
+        let _ = sound;
+        Box::pin(async { Err(FileError::Unsupported) })
+    }
 
     /// The waveform of the sound `bytes` (its type, when known, helps the decoder), for the
     /// trimmer. [`FileError::Unsupported`] by default, and when it cannot be decoded.
@@ -195,6 +225,17 @@ pub const SECRET_CLEARED_NOTE: &str = "Copies are cleared from the clipboard aft
 
 /// An encoded PNG image.
 pub type PngBytes = Vec<u8>;
+
+/// The verified custom notification sound file limit (2 MiB).
+pub const MAX_CUSTOM_NOTIFICATION_SOUND_BYTES: usize = 2 * 1024 * 1024;
+
+/// Safe metadata for one persisted device-local sound. The original source path and audio
+/// bytes are intentionally absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomNotificationSoundInfo {
+    pub sound: NotificationSound,
+    pub file_name: String,
+}
 
 /// Images on the system clipboard. Implemented outside this crate.
 ///

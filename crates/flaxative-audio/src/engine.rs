@@ -32,7 +32,7 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::capture::Capture;
 use crate::chain::{CaptureChain, CaptureProcessor, ChainConfig, ChainOutput};
-use crate::chime::Chime;
+use crate::chime::{Chime, ChimePack};
 use crate::clip::{self, CLIP_CACHE_BYTES, CLIP_CACHE_CAPACITY, Clip, ClipCache, ClipError};
 use crate::denoise::DenoiseStatus;
 use crate::frame::{FRAME_LEN, FRAME_MS, Frame, SAMPLE_RATE};
@@ -602,7 +602,29 @@ impl AudioEngine {
     /// each other and everything else, report no [`EngineEvent::ClipFinished`] and are not
     /// stopped by [`stop_clips`](Self::stop_clips).
     pub fn play_chime(&self, chime: Chime, gain: f32) -> Result<Duration, ClipError> {
-        let clip = chime.clip()?;
+        self.play_chime_clip(chime, chime.clip()?, gain)
+    }
+
+    /// Play a bundled cue in a notification pack, retaining the same chime identity so
+    /// `stop_chime` and the existing event registry continue to apply.
+    pub fn play_chime_in_pack(
+        &self,
+        chime: Chime,
+        pack: ChimePack,
+        gain: f32,
+    ) -> Result<Duration, ClipError> {
+        self.play_chime_clip(chime, chime.clip_in(pack)?, gain)
+    }
+
+    /// Plays an already-decoded local sound under the same chime identity as the bundled
+    /// cue. Used for device-local custom notification sounds so `stop_chime` and the
+    /// existing registry continue to apply, without retaining the decoded clip in the cache.
+    pub fn play_chime_clip(
+        &self,
+        chime: Chime,
+        clip: Clip,
+        gain: f32,
+    ) -> Result<Duration, ClipError> {
         let duration = clip.duration();
         let number = self.chimes.fetch_add(1, Ordering::Relaxed);
         self.send(Command::PlayClip(

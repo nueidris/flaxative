@@ -14,6 +14,7 @@ repository.workspace = true
 preview = []
 
 [dependencies]
+bytes.workspace = true
 # Decodes ThumbHash placeholders (`images::placeholder_from_thumbhash`): pure computation.
 base64.workspace = true
 flaxative-core = { path = "../flaxative-core" }

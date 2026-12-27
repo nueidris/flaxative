@@ -15,10 +15,10 @@ use iced::widget::{Row, button, container, mouse_area, svg, text};
 use iced::{Color, Element as IcedElement, Padding, Pixels};
 
 use crate::Element;
-use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
+use crate::theme::{Theme, view_message_line};
 use crate::widgets::popout;
 
 // The text builders live in core so narration says the same words (read aloud plan Task 2).
@@ -30,9 +30,8 @@ const ICON_SIZE: f32 = 18.0;
 const ICON_OPACITY: f32 = 0.6;
 /// `.systemMessageIconWrapper { padding-block-start: 0.15em }`.
 const ICON_TOP: f32 = 2.4;
-/// The message text size and `--message-line-height`.
+/// The message text size.
 const TEXT_SIZE: f32 = 16.0;
-const LINE: f32 = 22.0;
 /// The width of a space of the 16 px text, between the words of the sentence.
 const SPACE: f32 = 4.4;
 /// `.systemMessageTimestamp { margin-inline-start: 0.25rem }`, 0.75rem at 60 %.
@@ -57,6 +56,7 @@ pub fn icon_name(icon: SystemIcon) -> IconName {
         SystemIcon::Call => IconName::Phone,
         SystemIcon::MissedCall => IconName::PhoneMirrored,
         SystemIcon::ThreadCreated => IconName::ChatsBold,
+        SystemIcon::Poll => IconName::Poll,
     }
 }
 
@@ -71,7 +71,8 @@ pub fn icon_color(icon: SystemIcon, theme: &Theme) -> Option<Color> {
         SystemIcon::Pin
         | SystemIcon::NameChange
         | SystemIcon::IconChange
-        | SystemIcon::ThreadCreated => None,
+        | SystemIcon::ThreadCreated
+        | SystemIcon::Poll => None,
     }
 }
 
@@ -209,7 +210,7 @@ pub fn content<'a>(model: &SystemModel, time: &str, full_date: &str) -> Element<
     }
     let time = text(time.to_owned())
         .size(TIME_SIZE)
-        .line_height(LineHeight::Absolute(Pixels(LINE)))
+        .line_height(LineHeight::Absolute(Pixels(view_message_line())))
         .style(|theme: &Theme| text::Style {
             color: Some(theme.colors().text_primary_muted.scale_alpha(TIME_OPACITY)),
         });
@@ -231,7 +232,7 @@ pub fn content<'a>(model: &SystemModel, time: &str, full_date: &str) -> Element<
 fn words<'a>(word: &str) -> Element<'a, Message> {
     text(word.to_owned())
         .size(TEXT_SIZE)
-        .line_height(LineHeight::Absolute(Pixels(LINE)))
+        .line_height(LineHeight::Absolute(Pixels(view_message_line())))
         .wrapping(text::Wrapping::None)
         .style(|theme: &Theme| text::Style {
             color: Some(theme.colors().text_tertiary),
@@ -243,7 +244,7 @@ fn words<'a>(word: &str) -> Element<'a, Message> {
 fn strong<'a>(label: String, color: impl Fn(&Theme) -> Color + 'a) -> Element<'a, Message> {
     text(label)
         .size(TEXT_SIZE)
-        .line_height(LineHeight::Absolute(Pixels(LINE)))
+        .line_height(LineHeight::Absolute(Pixels(view_message_line())))
         .font(FONT_SANS_MEDIUM)
         .wrapping(text::Wrapping::None)
         .style(move |theme: &Theme| text::Style {

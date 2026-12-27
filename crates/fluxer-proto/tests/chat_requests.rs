@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use fluxer_proto::models::{
     AllowedMentions, AttachmentPayload, AttachmentPayloadId, Channel, CompleteUpload,
     CompleteUploadsRequest, CreateGroupDmRequest, EditChannelRequest, EditMessageRequest,
-    MentionParse, MentionsQuery, Message, MessageReferenceRequest, PinsPage, PinsQuery,
-    PresignItem, PresignRequest, PresignResponse, ReactionUsersPage, Relationship,
-    RelationshipType, RenderSpoilers, SavedMessage, SavedMessageStatus, SearchHas, SearchRequest,
+    MentionParse, MentionsQuery, Message, MessageReferenceRequest, PinsPage, PinsQuery, PollCreate,
+    PollCreateAnswer, PollMedia, PollQuestion, PollVoteRequest, PresignItem, PresignRequest,
+    PresignResponse, ReactionEmoji, ReactionUsersPage, Relationship, RelationshipType,
+    RenderSpoilers, SavedMessage, SavedMessageStatus, SavedState, SearchHas, SearchRequest,
     SearchResponse, SearchScope, SearchSortBy, SearchSortOrder, SendMessageRequest, UploadMode,
     UserSettings, UserSettingsPatch,
 };
-use fluxer_proto::{Snowflake, Timestamp};
+use fluxer_proto::{PollResultsVisibility, Snowflake, Timestamp};
 use secrecy::ExposeSecret;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -136,6 +137,63 @@ fn reply_and_forward_reference_shapes() {
             "favorite_meme_id": "1554260000000000030",
             "tts": true
         })
+    );
+}
+
+#[test]
+fn poll_send_and_vote_shapes() {
+    // `fluxer_docs/src/content/docs/http-api/polls.mdx`, "Poll create object".
+    let request = SendMessageRequest {
+        nonce: "11".to_owned(),
+        poll: Some(PollCreate {
+            question: PollQuestion {
+                text: "Lunch?".to_owned(),
+            },
+            answers: vec![
+                PollCreateAnswer {
+                    poll_media: PollMedia {
+                        text: "Pizza".to_owned(),
+                        emoji: Some(ReactionEmoji {
+                            id: None,
+                            name: "🍕".to_owned(),
+                            animated: false,
+                        }),
+                    },
+                },
+                PollCreateAnswer {
+                    poll_media: PollMedia {
+                        text: "Sushi".to_owned(),
+                        emoji: None,
+                    },
+                },
+            ],
+            duration: PollCreate::DEFAULT_DURATION_HOURS,
+            allow_multiselect: true,
+            anonymous_voting: false,
+            results_visibility: PollResultsVisibility::Always,
+        }),
+        ..SendMessageRequest::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({
+            "nonce": "11",
+            "poll": {
+                "question": {"text": "Lunch?"},
+                "answers": [
+                    {"poll_media": {"text": "Pizza", "emoji": {"name": "🍕"}}},
+                    {"poll_media": {"text": "Sushi"}}
+                ],
+                "duration": 24,
+                "allow_multiselect": true,
+                "results_visibility": 0
+            }
+        })
+    );
+    // Removing the votes sends an empty list, not an empty body.
+    assert_eq!(
+        serde_json::to_value(PollVoteRequest { answer_ids: vec![] }).unwrap(),
+        json!({"answer_ids": []})
     );
 }
 
@@ -570,6 +628,19 @@ fn saved_messages_and_mentions_parse() {
     );
     assert_eq!(saved[1].status, SavedMessageStatus::MissingPermissions);
     assert!(saved[1].message.is_none());
+
+    // One message asked for `with_saved=true`; without the field, or with one that is no
+    // boolean, the state is not known.
+    let mut message = fixture_value("message_with_saved");
+    let state = |message: &Value| -> SavedState {
+        serde_json::from_value(message.clone()).expect("saved state")
+    };
+    assert_eq!(state(&message).id, sf("1554250000000000002"));
+    assert_eq!(state(&message).saved, Some(true));
+    message["saved"] = json!("yes");
+    assert_eq!(state(&message).saved, None);
+    message.as_object_mut().expect("message").remove("saved");
+    assert_eq!(state(&message).saved, None);
 
     let mentions: Vec<Message> = fixture("mentions");
     assert_eq!(mentions.len(), 1);

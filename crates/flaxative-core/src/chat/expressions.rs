@@ -593,7 +593,7 @@ impl Expressions {
                     name: reference.name,
                     animated: reference.animated,
                 }],
-                attachments: Vec::new(),
+                ..PendingPreview::default()
             };
             Self::send(composer, channel_id, request, preview);
         }
@@ -613,8 +613,8 @@ impl Expressions {
         };
         // The pending row shows the file (`UploadingAttachment.fromDescriptor`).
         let preview = PendingPreview {
-            sticker_items: Vec::new(),
             attachments: vec![meme_attachment(meme)],
+            ..PendingPreview::default()
         };
         let now = self.now(ctx);
         self.meme_frecency.record(&meme_id.0.to_string(), now);
@@ -1502,6 +1502,16 @@ pub fn usable(app: &App, emoji: &EmojiRef, channel: Option<Snowflake>) -> Usabil
         .chat
         .expressions
         .emoji_guild(*id)
+        .or_else(|| {
+            app.guilds.by_id.iter().find_map(|(guild_id, record)| {
+                record
+                    .guild
+                    .emojis
+                    .iter()
+                    .any(|known| known.id == *id)
+                    .then_some(*guild_id)
+            })
+        })
         .unwrap_or(Snowflake(0));
     availability(
         &app.session,

@@ -75,6 +75,17 @@ fn swash_image(
     })
     // Render the image
     .render(&mut scaler, cache_key.glyph_id)
+    .map(|mut image| {
+        if let (Content::Mask, Some(table)) = (
+            &image.content,
+            font_system.mask_transfers.get(&cache_key.font_id),
+        ) {
+            for alpha in &mut image.data {
+                *alpha = table[usize::from(*alpha)];
+            }
+        }
+        image
+    })
 }
 
 fn swash_outline_commands(

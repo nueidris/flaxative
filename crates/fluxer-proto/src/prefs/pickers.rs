@@ -74,7 +74,7 @@ pub(crate) trait Message: Default {
     clippy::cast_possible_truncation,
     reason = "protobuf's uint32 semantics"
 )]
-fn uint32(value: u64) -> u32 {
+pub(super) fn uint32(value: u64) -> u32 {
     value as u32
 }
 
@@ -90,7 +90,7 @@ fn int64_to_wire(value: i64) -> u64 {
     value as u64
 }
 
-fn string(bytes: &[u8]) -> String {
+pub(super) fn string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 

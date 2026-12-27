@@ -306,7 +306,7 @@ async fn extra_fluxer_headers_present() {
         };
         assert_eq!(
             value("x-fluxer-features"),
-            "view_channel_members_permission,channel_threads"
+            "view_channel_members_permission,channel_threads,polls"
         );
         assert_eq!(value("x-fluxer-capabilities"), "guild_visits");
         assert_eq!(value("x-fluxer-client-installation-id"), INSTALLATION_ID);

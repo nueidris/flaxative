@@ -7,7 +7,8 @@
 //! gateway holds reaction adds for 650 ms and sends each message's batch as one
 //! `MESSAGE_REACTION_ADD_MANY` ([`ReactionAddMany`]), or as a plain `MESSAGE_REACTION_ADD` when
 //! the batch has one entry. A remove that arrives while its add is still buffered cancels the
-//! add: neither is sent.
+//! add: neither is sent. Poll votes are held under the same flag and come as
+//! `MESSAGE_POLL_VOTE_ADD_MANY` and `MESSAGE_POLL_VOTE_REMOVE_MANY` ([`PollVotesEvent`]).
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -64,6 +65,55 @@ pub struct ReactionAddManyEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub member: Option<Box<GuildMember>>,
+}
+
+/// `d` of `MESSAGE_POLL_VOTE_ADD` and `MESSAGE_POLL_VOTE_REMOVE`
+/// (`fluxer_docs/src/content/docs/gateway/events.md`, "Message poll vote add"): one vote.
+///
+/// What the poll keeps secret is left out: an anonymous poll names no `user_id`; one whose
+/// counts are not always visible names no `answer_id` either, and only the total changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVoteEvent {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    /// Guild channels only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(flatten)]
+    pub vote: PollVote,
+}
+
+/// `d` of `MESSAGE_POLL_VOTE_ADD_MANY` and `MESSAGE_POLL_VOTE_REMOVE_MANY`: the votes the
+/// gateway held for one message, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVotesEvent {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<Snowflake>,
+    /// Entries that do not parse are dropped.
+    #[serde(deserialize_with = "lenient_vec")]
+    pub votes: Vec<PollVote>,
+}
+
+/// One vote, as far as the poll lets everyone see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Snowflake>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_id: Option<u32>,
+}
+
+/// `d` of `MESSAGE_POLL_OWN_VOTES_UPDATE`: the user's own votes in a poll whose vote events do
+/// not say who voted. Comes with those events in either order, and changes no count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOwnVotes {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<Snowflake>,
+    pub answer_ids: Vec<u32>,
 }
 
 /// Reads the `d` of `SAVED_MESSAGE_CREATE`, which is the saved message itself

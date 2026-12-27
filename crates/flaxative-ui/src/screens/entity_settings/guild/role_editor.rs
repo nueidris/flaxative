@@ -170,6 +170,14 @@ pub fn view<'a>(editor: &RoleEditorModel) -> Element<'a, Message> {
                         editor.mentionable,
                         edit.then_some(Message::Mentionable as fn(bool) -> Message),
                     ),
+                    switch(
+                        "Allow members to choose this role",
+                        "Members can add or remove this role from their own profile when self-assignable roles are enabled.".to_owned(),
+                        editor.self_assignable,
+                        editor
+                            .can_edit_self_assignable
+                            .then_some(Message::ToggleSelfAssignable as fn(bool) -> Message),
+                    ),
                 ]
                 .spacing(SWITCHES_GAP),
             )
@@ -179,6 +187,9 @@ pub fn view<'a>(editor: &RoleEditorModel) -> Element<'a, Message> {
                 ..Padding::ZERO
             }),
         );
+    }
+    if editor.can_edit_self_assignable_sections {
+        page = page.push(self_assignable_sections(editor));
     }
     page = page
         .push(clear_row(edit))
@@ -196,6 +207,106 @@ pub fn view<'a>(editor: &RoleEditorModel) -> Element<'a, Message> {
             ..Padding::ZERO
         })
         .into()
+}
+
+/// Advanced section fields use the same complete replacement request staged by the role
+/// editor. Ordering is the vector order; all mutations remain behind the existing Save bar.
+fn self_assignable_sections<'a>(editor: &RoleEditorModel) -> Element<'a, Message> {
+    let mut body = Column::new().spacing(SWITCHES_GAP).width(Fill);
+    body = body.push(subtitle("Member-selectable role sections"));
+    let mut sections = editor.self_assignable_sections.clone();
+    let role_is_assigned = editor.self_assignable_sections.iter().any(|section| {
+        section.roles.iter().any(|choice| choice.id == editor.role_id)
+    });
+    let add = editor.self_assignable_sections.len() < 10
+        && editor.can_edit_self_assignable
+        && !role_is_assigned;
+    let add_button = button(text("Add section").size(BUTTON_LABEL_SIZE))
+        .height(SMALL_HEIGHT)
+        .padding([0, 10])
+        .on_press_maybe(add.then(|| {
+            sections.push(fluxer_proto::models::SelfAssignableRoleSectionUpdate {
+                id: None,
+                content: String::new(),
+                roles: vec![fluxer_proto::models::SelfAssignableRoleUpdate {
+                    id: editor.role_id,
+                    description: String::new(),
+                }],
+                max_roles: None,
+                required_role_ids: Vec::new(),
+            });
+            Message::SelfAssignableSections(sections.clone())
+        }))
+        .style(palette::button::secondary);
+    body = body.push(add_button);
+    for index in 0..editor.self_assignable_sections.len() {
+        let section = &editor.self_assignable_sections[index];
+        let title = text(format!("Section {}", index + 1)).font(FONT_SANS_SEMIBOLD);
+        let mut controls = row![title].spacing(HEADER_GAP).align_y(Center);
+        if index > 0 {
+            let mut moved = editor.self_assignable_sections.clone();
+            moved.swap(index, index - 1);
+            controls = controls.push(button(text("Move up").size(BUTTON_LABEL_SIZE))
+                .on_press(Message::SelfAssignableSections(moved))
+                .style(palette::button::secondary));
+        }
+        if index + 1 < editor.self_assignable_sections.len() {
+            let mut moved = editor.self_assignable_sections.clone();
+            moved.swap(index, index + 1);
+            controls = controls.push(button(text("Move down").size(BUTTON_LABEL_SIZE))
+                .on_press(Message::SelfAssignableSections(moved))
+                .style(palette::button::secondary));
+        }
+        let mut removed = editor.self_assignable_sections.clone();
+        removed.remove(index);
+        controls = controls.push(button(text("Remove").size(BUTTON_LABEL_SIZE))
+            .on_press(Message::SelfAssignableSections(removed))
+            .style(palette::button::secondary));
+        let content = synced("", &section.content).on_input({
+            let sections = editor.self_assignable_sections.clone();
+            move |value| {
+                let mut updated = sections.clone();
+                updated[index].content = value.chars().take(1000).collect();
+                Message::SelfAssignableSections(updated)
+            }
+        });
+        let limit = match section.max_roles {
+            None => "No selection limit".to_owned(),
+            Some(1) => "Choose one role".to_owned(),
+            Some(n) => format!("Choose up to {n} roles"),
+        };
+        let max = section.roles.len().saturating_sub(1).max(1).min(25) as u32;
+        let next_limit = match section.max_roles {
+            None => Some(1),
+            Some(1) if max > 1 => Some(2),
+            Some(n) if n < max => Some(n + 1),
+            _ => None,
+        };
+        let mut updated = editor.self_assignable_sections.clone();
+        updated[index].max_roles = next_limit;
+        let limit_button = button(text(limit).size(BUTTON_LABEL_SIZE))
+            .on_press(Message::SelfAssignableSections(updated))
+            .style(palette::button::secondary);
+        let mut section_view = Column::new().spacing(HEADER_GAP)
+            .push(controls)
+            .push(field("Section text", content, None))
+            .push(limit_button);
+        for (id, name) in &editor.section_role_options {
+            let selected = section.required_role_ids.contains(id);
+            let mut required = editor.self_assignable_sections.clone();
+            if selected {
+                required[index].required_role_ids.retain(|role| role != id);
+            } else if required[index].required_role_ids.len() < 25 {
+                required[index].required_role_ids.push(*id);
+            }
+            section_view = section_view.push(toggler(selected)
+                .label(format!("Visible to members with {name}"))
+                .on_toggle_maybe((selected || section.required_role_ids.len() < 25)
+                    .then_some(move |_| Message::SelfAssignableSections(required.clone()))));
+        }
+        body = body.push(container(section_view).padding(10));
+    }
+    body.into()
 }
 
 /// A `.sectionSubtitle`: uppercase, `--text-tertiary`, `margin: 1rem 0 0.625rem`.

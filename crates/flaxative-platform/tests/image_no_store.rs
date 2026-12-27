@@ -8,10 +8,11 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flaxative_platform::images::{DEFAULT_MAX_MEM_BYTES, ImageCache, ImageCacheError};
 use flaxative_platform::media_source::MediaHttp;
-use flaxative_ui::images::{LoadedImage, RestrictedBytes, RestrictedKind};
+use flaxative_ui::images::{ImageLoader, LoadedImage, RestrictedBytes, RestrictedKind};
 use image::{ImageFormat, Rgba, RgbaImage};
 use url::Url;
 use wiremock::matchers::{method, path};
@@ -106,6 +107,30 @@ async fn a_no_store_answer_is_shown_but_kept_nowhere() {
     let (requests, written) = load_three_times(&[("cache-control", "no-store")]).await;
     assert_eq!(written, 0, "nothing on disk");
     assert_eq!(requests, 3, "every load asks the server again");
+}
+
+#[tokio::test]
+async fn a_shared_no_store_answer_is_kept_nowhere() {
+    let media = MockServer::start().await;
+    let route = "/media/avatars/1/abc.webp";
+    serve(
+        &media,
+        route,
+        encode(&picture(16), ImageFormat::Png),
+        "image/png",
+        &[("cache-control", "no-store")],
+    )
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = Url::parse(&format!("{}{route}?size=64", media.uri())).expect("url");
+    let cache = cache_for(dir.path(), &media);
+    let first = cache.load_shared(url.clone()).await.expect("first");
+    let second = cache.load_shared(url).await.expect("second");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(Arc::strong_count(&first), 1, "only the caller holds it");
+    assert_eq!(cache.mem_bytes(), 0);
+    assert!(files(dir.path()).is_empty());
+    assert_eq!(hits(&media).await, 2);
 }
 
 #[tokio::test]

@@ -294,13 +294,13 @@ fn ctrl_enter_answers_and_escape_declines_only_while_ringing() {
 }
 
 #[test]
-fn soundboard_and_compact_only_in_voice() {
+fn soundboard_and_server_chat_only_in_voice() {
     let mut booted = Booted::new(logged_in());
-    let chat_open = booted.daemon.local().call.chat_open;
+    let chat_open = booted.daemon.local().call.server_voice_chat_open;
     ctrl_shift_tap(&mut booted, "b", key::Code::KeyB);
     ctrl_shift_tap(&mut booted, "v", key::Code::KeyV);
     assert!(!booted.daemon.local().soundboard.open);
-    assert_eq!(booted.daemon.local().call.chat_open, chat_open);
+    assert_eq!(booted.daemon.local().call.server_voice_chat_open, chat_open);
     assert!(!has(&booted.actions(), |action| matches!(
         action,
         UserAction::OpenSoundboard
@@ -321,16 +321,16 @@ fn soundboard_and_compact_only_in_voice() {
     // In voice but another channel open: the compact call view's toggle is the open
     // voice channel's (`GuildChannelView.tsx:263-271`), so nothing changes.
     ctrl_shift_tap(&mut booted, "v", key::Code::KeyV);
-    assert_eq!(booted.daemon.local().call.chat_open, chat_open);
+    assert_eq!(booted.daemon.local().call.server_voice_chat_open, chat_open);
 
     // The voice channel open: its chat toggles.
     let mut app = in_voice();
     user(&mut app, UserAction::SelectChannel(HANGOUT));
     let mut booted = Booted::new(app);
     ctrl_shift_tap(&mut booted, "v", key::Code::KeyV);
-    assert_eq!(booted.daemon.local().call.chat_open, !chat_open);
+    assert_eq!(booted.daemon.local().call.server_voice_chat_open, !chat_open);
     ctrl_shift_tap(&mut booted, "v", key::Code::KeyV);
-    assert_eq!(booted.daemon.local().call.chat_open, chat_open);
+    assert_eq!(booted.daemon.local().call.server_voice_chat_open, chat_open);
 }
 
 #[test]

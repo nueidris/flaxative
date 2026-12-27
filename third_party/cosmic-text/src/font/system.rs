@@ -89,6 +89,10 @@ pub struct FontSystem {
     /// The underlying font database.
     db: fontdb::Database,
 
+    /// Optional transfer from coverage to display alpha for newly installed faces.
+    #[cfg(feature = "swash")]
+    pub(crate) mask_transfers: HashMap<fontdb::ID, &'static [u8; 256]>,
+
     /// Cache for loaded fonts from the database.
     font_cache: HashMap<(fontdb::ID, fontdb::Weight), Option<Arc<Font>>>,
 
@@ -213,6 +217,8 @@ impl FontSystem {
             db,
             monospace_font_ids,
             per_script_monospace_font_ids,
+            #[cfg(feature = "swash")]
+            mask_transfers: HashMap::default(),
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
@@ -244,6 +250,18 @@ impl FontSystem {
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
         &mut self.db
+    }
+
+    /// Set a grayscale mask transfer on a new face before its first use, or
+    /// remove it when retiring that face. Glyph atlases key by ID, so changing
+    /// the transfer requires a fresh face ID.
+    #[cfg(feature = "swash")]
+    pub fn set_mask_transfer(&mut self, id: fontdb::ID, table: Option<&'static [u8; 256]>) {
+        if let Some(table) = table {
+            self.mask_transfers.insert(id, table);
+        } else {
+            self.mask_transfers.remove(&id);
+        }
     }
 
     /// Consume this [`FontSystem`] and return the locale and database.

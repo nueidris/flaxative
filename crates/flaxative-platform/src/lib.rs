@@ -5,8 +5,8 @@
 //! [`Store`] is what the runtime needs for persistence: [`Store::load`] produces the
 //! [`PersistResult::Loaded`] the store expects as its first event, and [`Store::execute`]
 //! carries out a [`PersistOp`]. The parts are usable on their own: [`Paths`], [`settings`],
-//! [`Secrets`], [`Cache`], [`ImageCache`], [`SoundFiles`]; the per-account layout
-//! ([`accounts`]) and the upgrade to it ([`upgrade`]). [`notify`] shows the desktop notifications the
+//! [`Secrets`], [`Cache`], [`ImageCache`], [`SoundFiles`], [`ThemeFiles`], [`ThemeDownloads`]; the
+//! per-account layout ([`accounts`]) and the upgrade to it ([`upgrade`]). [`notify`] shows the desktop notifications the
 //! store asks for. For text chat: [`RfdDialogs`] (open and save dialogs), [`ArboardClipboard`]
 //! (clipboard images), [`upload_files::open`] (a file to upload as a stream of chunks) and
 //! [`thumbhash::decode`] (media placeholders). For presence: [`idle::system_idle`] (how long the
@@ -35,6 +35,7 @@ pub mod badge;
 pub mod cache;
 pub mod clipboard;
 pub mod cosmetic_fonts;
+pub mod custom_notification_sounds;
 pub mod decode_pool;
 pub mod desktop_entry;
 pub mod dialogs;
@@ -42,6 +43,8 @@ pub mod disk;
 pub mod display_check;
 pub mod displays;
 pub mod files;
+#[cfg(windows)]
+pub mod fullscreen;
 pub mod games;
 pub mod idle;
 pub mod images;
@@ -57,6 +60,8 @@ pub mod shortcuts;
 pub mod single_instance;
 pub mod svg_guard;
 pub mod template;
+pub mod theme_downloads;
+pub mod themes;
 pub mod thumbhash;
 pub mod tray;
 pub mod update;
@@ -74,6 +79,9 @@ use secrecy::SecretString;
 
 pub use cache::{Cache, CacheError};
 pub use clipboard::ArboardClipboard;
+pub use custom_notification_sounds::{
+    CustomNotificationSound, CustomNotificationSounds, CustomSoundError,
+};
 pub use dialogs::RfdDialogs;
 pub use files::SoundFiles;
 pub use images::{DEFAULT_MAX_MEM_BYTES, ImageCache, ImageCacheError};
@@ -84,6 +92,8 @@ pub use notify::{
 pub use paths::{Migration, Paths};
 pub use secrets::{KeyringStore, MemoryTokenStore, Secrets, SecretsError, TokenCall, TokenStore};
 pub use settings::SettingsError;
+pub use theme_downloads::ThemeDownloads;
+pub use themes::ThemeFiles;
 
 /// The name the client's directories and keyring entries are filed under.
 #[cfg(not(feature = "preview"))]
@@ -97,12 +107,12 @@ pub const APP_NAME: &str = "flaxative-preview";
 /// renamed to Flaxative; [`paths::migrate_legacy`] and [`Secrets::load_token`] move them.
 pub const LEGACY_APP_NAME: &str = "fluxer-native";
 
-/// The product name people see: notifications, the window title, the packages.
-#[cfg(not(feature = "preview"))]
-pub const APP_DISPLAY_NAME: &str = "Flaxative";
-/// The Preview build's product name.
-#[cfg(feature = "preview")]
-pub const APP_DISPLAY_NAME: &str = "Flaxative Preview";
+/// The shared product display name for this build.
+pub use flaxative_core::APP_DISPLAY_NAME;
+
+/// The selected colour app logo. The packaged Linux icon carries the same image under
+/// the legacy desktop ID; individual state markers and monochrome tray modes stay intact.
+pub(crate) const APP_ICON_SVG: &[u8] = include_bytes!("../../../packaging/logo/flaxative.svg");
 
 /// The application id the desktop knows the client by: the Wayland `app_id`, the X11
 /// `WM_CLASS` (instance `flaxative`, class `Flaxative`), and the basename of the desktop file

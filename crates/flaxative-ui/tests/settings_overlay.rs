@@ -241,7 +241,7 @@ fn each_control_emits_its_change() {
     assert_eq!(
         labels(&model.whens),
         [
-            "Only while Flaxative is not focused",
+            "Only while Aurora is not focused",
             "Whenever I am in a call",
             "Only while a game is running"
         ]

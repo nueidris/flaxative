@@ -4,9 +4,12 @@
 
 use std::path::PathBuf;
 
-use fluxer_proto::gateway::{ReactionAddMany, ReactionEvent};
+use fluxer_proto::gateway::{PollVote, PollVoteEvent, ReactionAddMany, ReactionEvent};
+use fluxer_proto::models::favorites::Item;
 use fluxer_proto::models::{RelationshipType, SavedMessageStatus};
-use fluxer_proto::{Envelope, GatewayEvent, Opcode, ReactionEmoji, Snowflake, Timestamp};
+use fluxer_proto::{
+    Envelope, GatewayEvent, MessageType, Opcode, ReactionEmoji, Snowflake, Timestamp,
+};
 use serde_json::{Value, json};
 
 fn dispatch(name: &str) -> GatewayEvent {
@@ -103,6 +106,15 @@ fn each_new_dispatch_fixture_parses() {
         }),
         ("relationship_remove", |e| {
             matches!(e, GatewayEvent::RelationshipRemove { .. })
+        }),
+        ("message_poll_vote_add", |e| {
+            matches!(e, GatewayEvent::PollVoteAdd(_))
+        }),
+        ("message_poll_vote_remove_many", |e| {
+            matches!(e, GatewayEvent::PollVoteRemoveMany(_))
+        }),
+        ("message_poll_own_votes_update", |e| {
+            matches!(e, GatewayEvent::PollOwnVotesUpdate(_))
         }),
         ("message_update_unfurl", |e| {
             matches!(e, GatewayEvent::MessageUpdate(_))
@@ -229,6 +241,59 @@ fn reaction_remove_all_and_emoji() {
 }
 
 #[test]
+fn poll_votes_say_only_what_the_poll_shows() {
+    let place = |guild_id| PollVoteEvent {
+        channel_id: sf(CHANNEL),
+        message_id: sf(MESSAGE),
+        guild_id,
+        vote: PollVote::default(),
+    };
+    assert_eq!(
+        dispatch("message_poll_vote_add"),
+        GatewayEvent::PollVoteAdd(PollVoteEvent {
+            vote: PollVote {
+                user_id: Some(sf(ADA)),
+                answer_id: Some(1),
+            },
+            ..place(Some(sf(GUILD)))
+        })
+    );
+
+    // While the counts are hidden the event names neither the voter nor the answer.
+    assert_eq!(
+        GatewayEvent::from_dispatch(
+            "MESSAGE_POLL_VOTE_REMOVE",
+            json!({"channel_id": CHANNEL, "message_id": MESSAGE})
+        )
+        .expect("hidden vote"),
+        GatewayEvent::PollVoteRemove(place(None))
+    );
+
+    let GatewayEvent::PollVoteRemoveMany(many) = dispatch("message_poll_vote_remove_many") else {
+        panic!("MESSAGE_POLL_VOTE_REMOVE_MANY")
+    };
+    assert_eq!(
+        many.votes,
+        [
+            PollVote {
+                user_id: Some(sf(ADA)),
+                answer_id: Some(1),
+            },
+            PollVote {
+                user_id: None,
+                answer_id: Some(2),
+            },
+            PollVote::default(),
+        ]
+    );
+
+    let GatewayEvent::PollOwnVotesUpdate(own) = dispatch("message_poll_own_votes_update") else {
+        panic!("MESSAGE_POLL_OWN_VOTES_UPDATE")
+    };
+    assert_eq!((own.message_id, own.answer_ids), (sf(MESSAGE), vec![2]));
+}
+
+#[test]
 fn bulk_delete_pins_and_recipients() {
     assert_eq!(
         dispatch("message_delete_bulk"),
@@ -306,6 +371,109 @@ fn saved_messages_and_mentions() {
         dispatch("recent_mention_delete"),
         GatewayEvent::RecentMentionDelete {
             message_id: sf("1554250000000000003")
+        }
+    );
+}
+
+/// A bookmark as the server sends it (`http-api/favorites.mdx`), with a reply as its copy.
+fn bookmark() -> Value {
+    let author = json!({"id": ADA, "username": "ada", "discriminator": "0001"});
+    json!({
+        "id": "900",
+        "kind": "message",
+        "name": "Mine",
+        "tags": ["later"],
+        "saved_at": "2026-11-12T10:00:00.000Z",
+        "snapshot_at": "2026-11-12T10:00:00.000Z",
+        "snapshot": "full",
+        "source": {"type": "message", "guild_id": GUILD, "channel_id": CHANNEL, "message_id": MESSAGE},
+        "available": true,
+        "message": {
+            "id": MESSAGE,
+            "channel_id": CHANNEL,
+            "author": author,
+            "type": 19,
+            "content": "private words",
+            "timestamp": "2026-11-12T09:00:00.000Z",
+            "message_reference": {"channel_id": CHANNEL, "message_id": "5", "type": 0},
+        },
+        "origin": null,
+    })
+}
+
+fn favorite(item: Value) -> Box<Item> {
+    let event = GatewayEvent::from_dispatch(
+        "FAVORITE_ITEM_CREATE",
+        json!({"item": item, "version": null, "nonce": null}),
+    )
+    .expect("FAVORITE_ITEM_CREATE");
+    assert!(!format!("{event:?}").contains("private"));
+    let GatewayEvent::FavoriteItemCreate { item } = event else {
+        panic!("FAVORITE_ITEM_CREATE")
+    };
+    item
+}
+
+#[test]
+fn a_bookmark_keeps_its_source_and_a_copy_that_may_be_shown() {
+    let item = favorite(bookmark());
+    let source = item.source.expect("source");
+    assert_eq!(
+        (source.guild_id, source.channel_id, source.message_id),
+        (Some(sf(GUILD)), sf(CHANNEL), sf(MESSAGE))
+    );
+    // The copy has no reply target, so it is not shown as a reply.
+    let copy = item.message.as_ref().expect("copy");
+    assert_eq!(copy.content, "private words");
+    assert_eq!(copy.r#type, MessageType::Default);
+    assert!(copy.message_reference.is_none() && copy.referenced_message.is_none());
+
+    for (field, value) in [
+        ("content_hidden", json!(true)),
+        ("available", json!(false)),
+        ("available", json!(null)),
+        ("message", json!(null)),
+        ("message", json!({"id": "broken"})),
+    ] {
+        let mut wire = bookmark();
+        wire[field] = value;
+        let item = favorite(wire);
+        assert!(item.message.is_none(), "{field}");
+        assert!(item.source.is_some(), "{field}");
+    }
+
+    let media = json!({"id": "901", "kind": "image", "tags": [], "source": {"type": "url", "url": "https://example.invalid"}});
+    assert!(favorite(media).source.is_none());
+}
+
+#[test]
+fn removed_favorites_name_items_and_messages() {
+    let delete = |d| GatewayEvent::from_dispatch("FAVORITE_ITEM_DELETE", d).expect("delete");
+    assert_eq!(
+        delete(json!({"kind": "message", "item_ids": ["900"], "message_ids": [MESSAGE]})),
+        GatewayEvent::FavoriteItemDelete {
+            kind: Some("message".to_owned()),
+            item_ids: vec![Snowflake(900)],
+            message_ids: vec![sf(MESSAGE)],
+            resync: false,
+        }
+    );
+    assert_eq!(
+        delete(json!({"kind": "message", "item_ids": [], "message_ids": [], "resync": true})),
+        GatewayEvent::FavoriteItemDelete {
+            kind: Some("message".to_owned()),
+            item_ids: vec![],
+            message_ids: vec![],
+            resync: true,
+        }
+    );
+    assert_eq!(
+        delete(json!({"item_ids": ["901"], "version": "v"})),
+        GatewayEvent::FavoriteItemDelete {
+            kind: None,
+            item_ids: vec![Snowflake(901)],
+            message_ids: vec![],
+            resync: false,
         }
     );
 }
@@ -393,6 +561,11 @@ fn malformed_chat_dispatches_are_errors_not_panics() {
         "MESSAGE_REACTION_REMOVE",
         "MESSAGE_REACTION_REMOVE_ALL",
         "MESSAGE_REACTION_REMOVE_EMOJI",
+        "MESSAGE_POLL_VOTE_ADD",
+        "MESSAGE_POLL_VOTE_ADD_MANY",
+        "MESSAGE_POLL_VOTE_REMOVE",
+        "MESSAGE_POLL_VOTE_REMOVE_MANY",
+        "MESSAGE_POLL_OWN_VOTES_UPDATE",
         "CHANNEL_PINS_UPDATE",
         "CHANNEL_PINS_ACK",
         "CHANNEL_RECIPIENT_ADD",
@@ -403,6 +576,9 @@ fn malformed_chat_dispatches_are_errors_not_panics() {
         "RELATIONSHIP_ADD",
         "RELATIONSHIP_UPDATE",
         "RELATIONSHIP_REMOVE",
+        "FAVORITE_ITEM_CREATE",
+        "FAVORITE_ITEM_UPDATE",
+        "FAVORITE_ITEM_DELETE",
     ] {
         for d in [
             json!(null),

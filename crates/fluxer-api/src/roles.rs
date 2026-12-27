@@ -4,7 +4,10 @@
 //! a refusal keeps its code (`MISSING_PERMISSIONS`, `MAX_GUILD_ROLES`, `UNKNOWN_ROLE`, the
 //! validation codes such as `CANNOT_REORDER_EVERYONE_ROLE`).
 
-use fluxer_proto::models::{RoleCreateRequest, RolePosition, RoleUpdateRequest};
+use fluxer_proto::models::{
+    RoleCreateRequest, RolePosition, RoleUpdateRequest, SelfAssignableRoleSection,
+    SelfAssignableRoleSectionsUpdateRequest,
+};
 use fluxer_proto::{Role, Snowflake};
 use reqwest::Method;
 
@@ -12,6 +15,21 @@ use crate::client::{ApiClient, Retry};
 use crate::error::Result;
 
 impl ApiClient {
+    /// `PUT /guilds/{id}/self-assignable-roles` (200): replaces configured sections.
+    pub async fn update_self_assignable_role_sections(
+        &self,
+        guild: Snowflake,
+        request_body: &SelfAssignableRoleSectionsUpdateRequest,
+    ) -> Result<Vec<SelfAssignableRoleSection>> {
+        let request = self
+            .request(
+                Method::PUT,
+                self.api_url(&format!("/guilds/{guild}/self-assignable-roles")),
+            )
+            .json(request_body);
+        self.execute_invalid_form_json(request, Retry::Never).await
+    }
+
     /// `POST /guilds/{id}/roles` (`GuildRoleController.ts:45-73`): `{name}` for "Create
     /// role", plus colour, permissions and `icon_source_role_id` for "Duplicate role"; the
     /// role as created.

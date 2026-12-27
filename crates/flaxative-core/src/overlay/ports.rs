@@ -125,7 +125,7 @@ impl Unavailable {
     #[must_use]
     pub const fn sentence(self) -> &'static str {
         match self {
-            Self::Forbidden => "The overlay is turned off for this run of Flaxative.",
+            Self::Forbidden => crate::product_text!("The overlay is turned off for this run of ", "."),
             Self::Off => "The overlay is turned off by the --no-overlay option.",
             Self::GamescopeSession => {
                 "The overlay does not work in a gamescope session (Steam Deck Game Mode) yet."

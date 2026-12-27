@@ -1171,11 +1171,10 @@ fn debug_info_has_an_updates_section() {
         "{text}"
     );
     assert!(
-        text.contains(
-            "update feed: https://git.forked.io/charles/fluxer-native/releases/download/update-feed"
-        ),
+        text.contains("update feed: http://127.0.0.1:0/updates-unconfigured"),
         "{text}"
     );
+    assert!(!text.contains("git.forked.io/charles/fluxer-native/releases/download/update-feed"), "{text}");
     assert!(
         text.contains("install: AppImage /home/someone/Applications/Flaxative.AppImage"),
         "{text}"

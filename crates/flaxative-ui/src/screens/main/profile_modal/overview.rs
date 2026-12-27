@@ -4,6 +4,7 @@
 
 use flaxative_core::App;
 use flaxative_core::selectors::profile::ProfileModalModel;
+use flaxative_core::theme_css::Part;
 use iced::widget::text::LineHeight;
 use iced::widget::text_editor as editor;
 use iced::widget::{Column, column, container, mouse_area, text};
@@ -15,6 +16,7 @@ use crate::screens::main::media;
 use crate::screens::main::profile_popout;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
+use crate::widgets::panel::boxed;
 
 /// `.profileContent { padding: 1rem; padding-top: 0 }`, `.profileContentHeader { gap: 0.75rem }`
 /// (scaled by `--profile-modal-scale`).
@@ -54,29 +56,34 @@ pub fn view<'a>(
         );
     }
     if let Some(bio) = &model.header.bio {
-        sections.push(
-            profile_popout::bio_view(
-                bio,
-                app,
-                Some(media),
-                None,
-                state.bio_revealed(model.header.user_id),
-            )
-            .map(popout_message),
+        let bio = profile_popout::bio_view(
+            bio,
+            app,
+            Some(media),
+            None,
+            state.bio_revealed(model.header.user_id),
         );
+        sections.push(boxed(Part::ProfileBio, bio.map(popout_message)));
     }
     if let Some(time) = &overview.local_time {
         sections.push(profile_popout::local_time(time).map(popout_message));
     }
     sections.push(profile_popout::member_since(&overview.member_since, media).map(popout_message));
     // Also without roles for whoever may manage them (`UserProfileRoles`, #217).
-    if !overview.roles.is_empty() || overview.can_manage_roles {
+    if !overview.roles.is_empty() || overview.can_manage_roles || overview.can_self_assign_roles {
         let manage = model
             .header
             .guild_id
             .filter(|_| overview.can_manage_roles)
             .map(|guild_id| (guild_id, model.header.user_id));
-        sections.push(profile_popout::roles(&overview.roles, manage).map(popout_message));
+        let self_assignable = model
+            .header
+            .guild_id
+            .filter(|_| overview.can_self_assign_roles)
+            .map(|guild_id| (guild_id, model.header.user_id));
+        sections.push(
+            profile_popout::roles(&overview.roles, manage, self_assignable).map(popout_message),
+        );
     }
     // `UserProfileConnections` draws nothing while streaming privacy hides personal
     // information (`UserProfileShared.tsx:515-517`; #1244).

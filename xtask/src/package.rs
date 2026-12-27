@@ -50,6 +50,8 @@
 //! Packaging does not cross-compile: each target is built on its own operating system, as
 //! `.forgejo/workflows/release.yaml` does.
 
+#[path = "../../crates/flaxative-core/src/branding.rs"]
+mod branding;
 mod libs;
 mod notices;
 pub(crate) mod velopack;
@@ -119,14 +121,14 @@ impl Channel {
 }
 
 /// Which client a package carries (multi-instance plan, Task 0; spec §13): the daily build, or
-/// the Flaxative Preview, which is built with the client's `preview` feature and packaged under
+/// the Aurora Preview, which is built with the client's `preview` feature and packaged under
 /// its own ids, file names, AppDir and desktop file, so it installs beside the daily build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Variant {
     /// Flaxative (the default).
     #[default]
     Standard,
-    /// Flaxative Preview.
+    /// Aurora Preview.
     Preview,
 }
 
@@ -145,7 +147,7 @@ impl Variant {
     pub fn pack_title(self) -> &'static str {
         match self {
             Self::Standard => velopack::PACK_TITLE,
-            Self::Preview => "Flaxative Preview",
+            Self::Preview => branding::name(true),
         }
     }
 
@@ -171,6 +173,8 @@ impl Variant {
     /// The first part of the package file names and of the AppDir.
     fn file_prefix(self) -> &'static str {
         match self {
+            // Keep the asset prefix until the release workflows and updater manifest contract
+            // are migrated together; these names are consumed by CI and existing feeds.
             Self::Standard => "Flaxative",
             Self::Preview => "Flaxative-Preview",
         }
@@ -276,7 +280,7 @@ pub fn run(
 
     let what = match variant {
         Variant::Standard => "flaxative",
-        Variant::Preview => "flaxative (Flaxative Preview)",
+        Variant::Preview => "flaxative (Aurora Preview)",
     };
     match release_env(&version, channel) {
         Some(_) => eprintln!(
@@ -1535,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn package_file_names_are_flaxative() {
+    fn package_file_names_match_release_contract() {
         assert_eq!(
             Target::Linux.package_name(Variant::Standard, "2026.1111.0"),
             "Flaxative-2026.1111.0-linux-x86_64.AppImage"
@@ -1546,6 +1550,9 @@ mod tests {
         );
         assert_eq!(Target::Linux.binary_name(), "flaxative");
         assert_eq!(Target::Windows.binary_name(), "flaxative.exe");
+        assert_eq!(Variant::Standard.pack_title(), "Aurora");
+        assert_eq!(Variant::Standard.app_id(), "flaxative");
+        assert_eq!(Variant::Standard.pack_id(), velopack::PACK_ID);
     }
 
     #[test]
@@ -1962,6 +1969,7 @@ mod tests {
             Some("x-scheme-handler/flaxative;")
         );
         assert_eq!(value("Desktop Entry", "Exec"), Some("flaxative %U"));
+        assert_eq!(value("Desktop Entry", "Name"), Some("Aurora"));
         assert_eq!(
             value("Desktop Entry", "Actions"),
             Some("open-settings;new-dm;")

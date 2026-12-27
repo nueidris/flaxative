@@ -1070,6 +1070,7 @@ fn channel_of(thread: &MessageThread) -> Channel {
         permission_overwrites: Vec::new(),
         recipients: Vec::new(),
         nsfw: false,
+        moderators_see_anonymous_votes: false,
         rate_limit_per_user: thread.rate_limit_per_user,
         owner_id: thread.owner_id,
         icon: None,

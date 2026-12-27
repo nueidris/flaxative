@@ -17,7 +17,9 @@
 //! bottom of the sidebar, [`user_area`] has the mute, deafen and settings buttons, and above
 //! them, while in voice, the connection panel ([`voice_panel`]) whose status line opens the
 //! connection details ([`voice_details`]). A selected voice channel shows the [`call`] view
-//! in place of the message view, or the compact call over the channel's chat; the call's
+//! in place of the message view. In a server voice call, its chat button opens the existing
+//! channel messages in the right sidebar beside the call stage; DM calls retain their compact
+//! call-over-chat layout. The call's
 //! soundboard button opens the [`soundboard`] popout over it, the voice panel's opens it
 //! above the panel. A right-click on a voice
 //! participant opens the [`participant_menu`] over everything, and one on a stream tile the
@@ -51,6 +53,7 @@ pub mod call;
 pub mod calls;
 pub mod camera_preview;
 mod cards;
+pub mod channel_typing;
 pub mod composer;
 pub mod cosmetics_picker;
 pub mod dms;
@@ -82,6 +85,7 @@ pub mod screenshare;
 pub mod search;
 mod sidebar;
 pub mod soundboard;
+mod spaces;
 pub mod status_popout;
 pub mod stream_hover;
 pub mod stream_menu;
@@ -92,11 +96,14 @@ pub mod update_button;
 pub mod streamer_bar;
 pub mod user_area;
 pub mod voice_details;
+pub(crate) mod voice_chat;
 pub mod voice_note;
 pub mod voice_panel;
+
 pub mod voice_participants;
 
 use flaxative_core::settings::Popout;
+use flaxative_core::theme_css::Part;
 use flaxative_core::ui::{SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 use flaxative_core::{App, SettingsTab, UserAction};
 use fluxer_proto::Snowflake;
@@ -119,17 +126,60 @@ pub use self::sidebar::{
     BannerGeometry, State as SidebarState, banner_collapse_progress, banner_geometry,
     banner_glass_opacity,
 };
+use self::spaces::Spaces;
 use crate::Element;
 use crate::app::Local;
 use crate::theme::DARK;
+use crate::theme::skin::RailSide;
 use crate::widgets::covered::alone;
 use crate::widgets::popout;
 use crate::widgets::resizable_split::resizable_split;
 use crate::widgets::{rich_text, text_selection};
 
+/// Permission-aware actions distinct from joining the voice row itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceChannelAction {
+    OpenChat,
+    Invite,
+    Edit,
+}
+
+/// Render-time identity of account-scoped Favorites interactions. Same channel and category
+/// IDs on another instance or for another signed-in viewer must never receive a stale drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavoriteActor {
+    instance: String,
+    user: Snowflake,
+}
+impl FavoriteActor {
+    #[must_use]
+    pub fn of(app: &App) -> Option<Self> {
+        Some(Self { instance: app.session.instance.as_str().to_owned(), user: app.session.user()?.id })
+    }
+
+    #[must_use]
+    pub fn matches(&self, app: &App) -> bool {
+        app.session.instance.as_str() == self.instance && app.session.user().is_some_and(|user| user.id == self.user)
+    }
+}
+
 /// What the user did on the main screen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    /// Select the dedicated Favorites workspace without changing the routed channel.
+    SelectFavorites,
+    /// Desired membership captured from the actual rendered control, scoped to its account.
+    SetFavoriteChannel {
+        actor: FavoriteActor,
+        edit: fluxer_proto::prefs::FavoriteChannelEdit,
+    },
+    /// A message-view event in the split pane, routed to that tab's independent scroll state.
+    SplitMessages {
+        tab_id: u64,
+        message: messages::Message,
+    },
+    /// A native split-view control or resize.
+    SplitAction(flaxative_core::desktop_tabs::DesktopTabAction),
     /// A guild of the rail was clicked; `None` is the DM button.
     SelectGuild(Option<Snowflake>),
     /// What was done in the rail group of another account than the one shown (multi-instance
@@ -137,6 +187,8 @@ pub enum Message {
     InAccount(flaxative_core::AccountKey, Box<Message>),
     /// The "Add an account" button at the end of a grouped rail (multi-instance spec §6.3).
     AddAccount,
+    /// Expand or collapse a folder without switching accounts or writing settings.
+    ToggleGuildFolder(flaxative_core::AccountKey, i64),
     /// A press on a rail group's label (#1576): collapse (`true`) or expand account `key`'s
     /// group. Never wrapped in [`Message::InAccount`]: the account stays where it is.
     SetRailCollapsed {
@@ -152,6 +204,12 @@ pub enum Message {
     /// A channel (or DM) of the sidebar was clicked: a text channel, or the voice channel
     /// the user is in.
     SelectChannel(Snowflake),
+    /// Open a visible account Favorite shortcut through its owning guild.
+    SelectFavoriteChannel(Snowflake),
+    VoiceChannelAction {
+        channel_id: Snowflake,
+        action: VoiceChannelAction,
+    },
     /// A voice channel the user is not in was clicked.
     JoinVoice {
         guild_id: Option<Snowflake>,
@@ -181,6 +239,33 @@ pub enum Message {
     },
     /// A category of the sidebar was clicked: collapse it, or expand it again.
     ToggleCategory(Snowflake),
+    /// A Favorite category's name editor or collapse control.
+    BeginFavoriteCategoryEdit {
+        category_id: Option<String>,
+        name: String,
+    },
+    /// Delete a Favorite category; its channels remain favorited and become ungrouped.
+    DeleteFavoriteCategory { actor: FavoriteActor, category_id: String },
+    RenameFavoriteCategory { actor: FavoriteActor, category_id: String },
+    OpenFavoriteCategoryMenu { actor: FavoriteActor, category_id: String, position: iced::Point },
+    /// Reorder an account-synced Favorite category by stable neighbor ID.
+    ReorderFavoriteCategory {
+        actor: FavoriteActor,
+        category_id: String,
+        before_category_id: Option<String>,
+    },
+    /// Reorder or regroup an account-synced Favorite channel by stable neighbor ID.
+    ReorderFavoriteChannel { actor: FavoriteActor, edit: fluxer_proto::prefs::FavoriteChannelReorderEdit },
+    /// A refused Favorites drop (stale or incompatible source/target pair).
+    FavoriteDropIgnored,
+    FavoriteCategoryDraftChanged(String),
+    SaveFavoriteCategoryDraft,
+    CancelFavoriteCategoryDraft,
+    SetFavoriteCategoryCollapsed {
+        actor: FavoriteActor,
+        category_id: String,
+        collapsed: bool,
+    },
     /// A channel or category was dragged to another place in the sidebar (Server
     /// administration 32).
     MoveChannel(flaxative_core::admin::ChannelMove),
@@ -201,6 +286,8 @@ pub enum Message {
     InviteAccept(modals::invite_accept::Message),
     /// The sidebar's edge is being dragged to this width, in logical pixels.
     SidebarResized(u16),
+    /// The trailing server voice chat uses the shared resize divider.
+    VoiceChatResized(u16),
     /// The channel list was scrolled this far down: the guild banner collapses (#208).
     ChannelListScrolled(f32),
     /// The member list button of the header was clicked.
@@ -392,10 +479,12 @@ impl Message {
     #[must_use]
     pub fn into_action(self) -> Option<UserAction> {
         Some(match self {
+            Self::SelectFavorites | Self::SetFavoriteChannel { .. } => return None,
             // A guild opens on its last, else its first channel (#645).
             Self::SelectGuild(Some(guild)) => UserAction::OpenGuild(guild),
             Self::SelectGuild(None) => UserAction::SelectGuild(None),
             Self::SelectChannel(channel) => UserAction::SelectChannel(channel),
+            Self::SelectFavoriteChannel(_) | Self::VoiceChannelAction { .. } => return None,
             Self::TurnOffStreamingPrivacy => streamer_bar::turn_off(),
             Self::ChannelRowHover {
                 channel_id,
@@ -413,6 +502,7 @@ impl Message {
             },
             Self::OpenExternal(url) => UserAction::OpenExternal { url },
             Self::SidebarResized(width) => UserAction::SidebarResized(width),
+            Self::VoiceChatResized(_) => return None,
             Self::ToggleMembers => UserAction::ToggleMemberList,
             // The tab that was open last.
             Self::OpenSettings => UserAction::OpenSettings(None),
@@ -458,12 +548,23 @@ impl Message {
             Self::Update(action) => UserAction::Update(action),
             // Synced with the guild settings since Daily use 17.
             Self::ToggleCategory(channel_id) => UserAction::ToggleCategory { channel_id },
+            Self::SetFavoriteCategoryCollapsed { .. } => return None,
             Self::MoveChannel(mv) => {
                 UserAction::Admin(flaxative_core::AdminAction::MoveChannel(mv))
             }
             Self::InviteAccept(message) => UserAction::Invite(message.into()),
             Self::ChannelCreate(message) => UserAction::ChannelCreate(message.into()),
             Self::Messages(_)
+            | Self::BeginFavoriteCategoryEdit { .. }
+            | Self::DeleteFavoriteCategory { .. }
+            | Self::RenameFavoriteCategory { .. }
+            | Self::OpenFavoriteCategoryMenu { .. }
+            | Self::ReorderFavoriteCategory { .. }
+            | Self::ReorderFavoriteChannel { .. }
+            | Self::FavoriteDropIgnored
+            | Self::FavoriteCategoryDraftChanged(_)
+            | Self::SaveFavoriteCategoryDraft
+            | Self::CancelFavoriteCategoryDraft
             | Self::TextSelection(_)
             | Self::Expressions(_)
             | Self::Threads(_)
@@ -520,7 +621,9 @@ impl Message {
             | Self::ForAccount(..)
             | Self::ChannelListScrolled(_)
             | Self::AddAccount
+            | Self::ToggleGuildFolder(..)
             | Self::SetRailCollapsed { .. } => return None,
+            Self::SplitMessages { .. } | Self::SplitAction(_) => return None,
         })
     }
 
@@ -539,12 +642,13 @@ impl Message {
     }
 }
 
-/// A DM row or a guild icon hovered or left: a rest of 220 ms on it loads the DM
-/// (`DMListItem.tsx:490-491`, `useChannelHoverPreload`, #1259), or the channel a click on
-/// the guild would open (`GuildListItem.tsx`, #1323).
+/// A DM row, guild icon, or profile trigger hovered or left: a rest of 220 ms loads the DM
+/// (`DMListItem.tsx:490-491`, `useChannelHoverPreload`, #1259), the channel a click on the
+/// guild would open (`GuildListItem.tsx`, #1323), or the profile of a member row/activity card.
 fn row_hover(app: &App, target: media::Hovered, hovered: bool) -> Vec<UserAction> {
-    // A member list row is a profile trigger: resting on it fetches the profile (#218).
-    if let media::Hovered::MemberRow(user_id) = target {
+    // Member rows and activity cards are profile triggers: resting on either fetches the
+    // same guild-scoped profile through the shared hover preload (#218).
+    if let Some(user_id) = profile_hover_user(target) {
         return vec![UserAction::HoverProfile {
             user_id,
             guild_id: app.ui.selected_guild,
@@ -565,6 +669,13 @@ fn row_hover(app: &App, target: media::Hovered, hovered: bool) -> Vec<UserAction
         channel_id,
         hovered,
     }]
+}
+
+fn profile_hover_user(target: media::Hovered) -> Option<Snowflake> {
+    match target {
+        media::Hovered::MemberRow(user_id) | media::Hovered::ActivityCard(user_id) => Some(user_id),
+        _ => None,
+    }
 }
 
 /// When one of `actions` is "Mention" (Daily use 18; Shift+click on a user, Daily use 38),
@@ -732,7 +843,7 @@ fn attachment_event(
 /// A right press on a picture, GIF or video (an attachment or an embed of either message
 /// view, the media viewer's picture) as the menus' `Open` of its media menu (#1211).
 fn media_menu_message(message: Message, app: &App) -> Result<menus::Message, Message> {
-    use crate::widgets::message_content::{attachments, embed};
+    use crate::widgets::message_content::{attachments, embed, reactions};
     use flaxative_core::MediaItem;
     let in_view = |panel: bool, message_id: Snowflake, media: MediaItem| {
         let channel = if panel {
@@ -747,6 +858,24 @@ fn media_menu_message(message: Message, app: &App) -> Result<menus::Message, Mes
         })
     };
     let (target, position) = match &message {
+        Message::Messages(messages::Message::Reactions {
+            message: id, event: reactions::Message::Context(emoji, point),
+        }) => (
+            app.ui.selected_channel
+                .and_then(|ch| menus::Reaction::at(app, ch, *id, *emoji))
+                .map(menus::Target::Reaction),
+            *point,
+        ),
+        Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
+            messages::Message::Reactions {
+                message: id, event: reactions::Message::Context(emoji, point),
+            },
+        ))) => (
+            app.chat.threads.open_panel
+                .and_then(|ch| menus::Reaction::at(app, ch, *id, *emoji))
+                .map(menus::Target::Reaction),
+            *point,
+        ),
         Message::Messages(messages::Message::Attachment {
             message: message_id,
             event:
@@ -901,6 +1030,17 @@ fn gifv_views(local: &mut Local, app: &App, visible: Option<Vec<Snowflake>>) -> 
     };
     let visible = visible.unwrap_or_else(|| local.media.videos.visible().to_vec());
     local.media.videos.gifv_views(app, &visible, hovered)
+}
+
+/// What the store is told when a hover bar of the channel's list shows or changes with Shift
+/// ([`message_actions::bar_bookmark`]).
+fn bar_bookmark(local: &Local, app: &App) -> Option<UserAction> {
+    let view = &local.account.messages;
+    let message_id = match local.media.hovered {
+        Some(media::Hovered::Message(id)) => id,
+        _ => view.actions.bar_hovered?,
+    };
+    message_actions::bar_bookmark(&view.actions, app, view.channel()?, message_id)
 }
 
 /// The thread shown in the side panel, if any.
@@ -1179,6 +1319,18 @@ pub fn update(local: &mut Local, message: Message, app: &App) -> Vec<UserAction>
             local.account.messages.actions.shift,
         );
     }
+    // A join really emitted after any confirmation transitions out of a disconnected
+    // preview. The matching channel keeps its open chat; a different join closes it.
+    if let Some(channel_id) = actions.iter().find_map(|action| match action {
+        UserAction::JoinVoice { channel_id, .. } => Some(*channel_id),
+        _ => None,
+    }) {
+        if local.account.voice_chat_preview == Some(channel_id) {
+            local.account.voice_chat_preview = None;
+        } else {
+            close_voice_chat_preview(local);
+        }
+    }
     // Whatever closes the full profile saves its note first (Daily use 38).
     local
         .account
@@ -1256,6 +1408,31 @@ fn open_reaction_picker(
     actions
 }
 
+fn open_poll_emoji_picker(
+    local: &mut Local,
+    app: &App,
+    channel_id: Snowflake,
+    answer: Option<usize>,
+) -> Vec<UserAction> {
+    let target = match answer {
+        Some(answer) => flaxative_core::chat::PickTarget::PollAnswer {
+            channel_id,
+            answer,
+        },
+        None => flaxative_core::chat::PickTarget::PollQuestion { channel_id },
+    };
+    let actions = expressions::update(
+        &mut local.expressions,
+        expressions::Message::Open {
+            target,
+            anchor: None,
+        },
+        app,
+    );
+    expression_buttons(local);
+    actions
+}
+
 fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
     let message = match video_message(message) {
         Ok(video) => return local.media.videos.update(video, app),
@@ -1270,6 +1447,275 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         Err(message) => message,
     };
     match message {
+        Message::SelectFavorites => {
+            if std::mem::replace(&mut local.account.favorites_open, true) {
+                return Vec::new();
+            }
+            let (ungrouped, categories) = model::favorite_sidebar(app);
+            let first = ungrouped.first().or_else(|| {
+                categories
+                    .iter()
+                    .filter(|category| !category.collapsed)
+                    .find_map(|category| category.channels.first())
+            });
+            let actions = first.map_or_else(Vec::new, |channel| favorite_navigation(app, channel.id));
+            if !actions.is_empty() {
+                close_voice_chat_preview(local);
+            }
+            actions
+        }
+        Message::SelectGuild(guild) => {
+            local.account.favorites_open = false;
+            local.account.favorite_category_draft = None;
+            local.account.menus.open = None;
+            close_voice_chat_preview(local);
+            Message::SelectGuild(guild)
+                .into_action()
+                .into_iter()
+                .collect()
+        }
+        Message::SetFavoriteChannel { actor, edit } => {
+            if !actor.matches(app) || !flaxative_core::settings::favorite_channel_change(app, &edit) {
+                return Vec::new();
+            }
+            local.account.menus.open = None;
+            vec![UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteChannel(edit))]
+        }
+        Message::SetFavoriteCategoryCollapsed { actor, category_id, collapsed } => {
+            if !local.account.favorites_open || !actor.matches(app) {
+                return Vec::new();
+            }
+            let Some(prefs) = app.user_settings.queue.prefs() else { return Vec::new(); };
+            let favorites = &prefs.favorites;
+            if !favorites.categories.iter().any(|category| category.id == category_id)
+                || favorites.collapsed_category_ids.contains(&category_id) == collapsed
+            {
+                return Vec::new();
+            }
+            vec![UserAction::Settings(flaxative_core::settings::SettingsAction::SetFavoriteCategoryCollapsed(
+                fluxer_proto::prefs::FavoriteCategoryCollapse { category_id, collapsed }
+            ))]
+        }
+        Message::SelectFavoriteChannel(channel) => {
+            let actions = favorite_navigation(app, channel);
+            if !actions.is_empty() {
+                close_voice_chat_preview(local);
+            }
+            actions
+        }
+        Message::VoiceChannelAction { channel_id, action } => {
+            voice_channel_action(local, app, channel_id, action)
+        }
+        Message::SelectChannel(channel) => {
+            // An ordinary rail DM/channel is not a Favorites shortcut.
+            if local.account.favorites_open && favorite_navigation(app, channel).is_empty() {
+                local.account.favorites_open = false;
+                local.account.favorite_category_draft = None;
+            }
+            close_voice_chat_preview(local);
+            vec![UserAction::SelectChannel(channel)]
+        }
+        Message::VoiceChatResized(width) => {
+            if local.call.server_voice_chat_open
+                && voice_chat::uses_server_chat(app, local.account.voice_chat_preview)
+            {
+                local.call.voice_chat_width = Some(voice_chat::clamp_width(width));
+            }
+            Vec::new()
+        }
+        Message::OpenFavoriteCategoryMenu { actor, category_id, position } => {
+            if local.account.favorites_open && actor.matches(app)
+                && app.user_settings.queue.prefs().is_some_and(|prefs| prefs.favorites.categories.iter().any(|category| category.id == category_id))
+            {
+                local.account.menus.favorite_category = Some((actor, category_id));
+                route(local, Message::Menus(menus::Message::Open { target: menus::Target::FavoriteCategory, position }), app)
+            } else { Vec::new() }
+        }
+        Message::DeleteFavoriteCategory { actor, category_id } => {
+            local.account.menus.open = None;
+            local.account.menus.favorite_category = None;
+            if local.account.favorites_open && actor.matches(app)
+                && app.user_settings.queue.prefs().is_some_and(|prefs| prefs.favorites.categories.iter().any(|category| category.id == category_id))
+            {
+                if local.account.favorite_category_draft.as_ref().is_some_and(|draft| draft.category_id.as_ref() == Some(&category_id)) {
+                    local.account.favorite_category_draft = None;
+                }
+                vec![delete_favorite_category_action(category_id)]
+            } else { Vec::new() }
+        }
+        Message::RenameFavoriteCategory { actor, category_id } => {
+            local.account.menus.open = None;
+            local.account.menus.favorite_category = None;
+            if local.account.favorites_open && actor.matches(app)
+                && let Some(category) = app.user_settings.queue.prefs().and_then(|prefs| prefs.favorites.categories.iter().find(|category| category.id == category_id))
+            {
+                route(local, Message::BeginFavoriteCategoryEdit { category_id: Some(category_id), name: category.name.clone() }, app)
+            } else { Vec::new() }
+        }
+        Message::ReorderFavoriteCategory { actor, category_id, before_category_id } => {
+            if !local.account.favorites_open || !actor.matches(app) { return Vec::new(); }
+            app.user_settings.queue.prefs()
+                .and_then(|prefs| favorite_category_reorder_action(&prefs.favorites, category_id, before_category_id))
+                .into_iter().collect()
+        }
+        Message::ReorderFavoriteChannel { actor, edit } => {
+            if !local.account.favorites_open || !actor.matches(app)
+                || flaxative_core::settings::favorite_channel(app, &edit.channel_id, &edit.guild_id).is_none()
+            { return Vec::new(); }
+            app.user_settings.queue.prefs()
+                .and_then(|prefs| {
+                    if let Some(before) = &edit.before_channel_id {
+                        let anchor = prefs.favorites.channels.iter().find(|channel| &channel.channel_id == before)?;
+                        flaxative_core::settings::favorite_channel(app, &anchor.channel_id, &anchor.guild_id)?;
+                    }
+                    favorite_channel_reorder_action(&prefs.favorites, edit)
+                }).into_iter().collect()
+        }
+        Message::FavoriteDropIgnored => Vec::new(),
+        Message::BeginFavoriteCategoryEdit { category_id, name } => {
+            local.account.menus.open = None;
+            if app.user_settings.queue.prefs().is_some_and(|prefs| {
+                category_id.as_ref().is_none_or(|id| {
+                    prefs
+                        .favorites
+                        .categories
+                        .iter()
+                        .any(|category| &category.id == id)
+                })
+            }) {
+                local.account.favorite_category_draft =
+                    Some(crate::account_ui::FavoriteCategoryDraft {
+                        category_id,
+                        value: name,
+                    });
+            }
+            Vec::new()
+        }
+        Message::FavoriteCategoryDraftChanged(value) => {
+            if let Some(draft) = &mut local.account.favorite_category_draft {
+                draft.value = value.chars().take(100).collect();
+            }
+            Vec::new()
+        }
+        Message::CancelFavoriteCategoryDraft => {
+            local.account.favorite_category_draft = None;
+            Vec::new()
+        }
+        Message::SaveFavoriteCategoryDraft => {
+            let Some(draft) = local.account.favorite_category_draft.take() else {
+                return Vec::new();
+            };
+            let Some(prefs) = app.user_settings.queue.prefs() else {
+                local.account.favorite_category_draft = Some(draft);
+                return Vec::new();
+            };
+            let name = draft.value.trim();
+            if name.is_empty() || name.chars().count() > 100 {
+                local.account.favorite_category_draft = Some(draft);
+                return Vec::new();
+            }
+            let edit = if let Some(category_id) = draft.category_id {
+                if !prefs
+                    .favorites
+                    .categories
+                    .iter()
+                    .any(|category| category.id == category_id)
+                {
+                    return Vec::new();
+                }
+                fluxer_proto::prefs::FavoriteCategoryEdit::Rename {
+                    category_id,
+                    name: name.to_owned(),
+                }
+            } else {
+                // Canonical Fluxer uses favorite-category-<Date.now()>; advance on a collision.
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let category_id = (stamp..)
+                    .map(|value| format!("favorite-category-{value}"))
+                    .find(|id| {
+                        !prefs
+                            .favorites
+                            .categories
+                            .iter()
+                            .any(|category| &category.id == id)
+                    })
+                    .expect("unused category identifier");
+                fluxer_proto::prefs::FavoriteCategoryEdit::Upsert {
+                    category_id,
+                    name: Some(name.to_owned()),
+                    position: None,
+                }
+            };
+            vec![UserAction::Settings(
+                flaxative_core::settings::SettingsAction::EditFavoriteCategory(edit),
+            )]
+        }
+        Message::ToggleGuildFolder(key, id) => {
+            let folders = &mut local.media.expanded_folders;
+            if !folders.remove(&(key, id)) {
+                folders.insert((key, id));
+            }
+            Vec::new()
+        }
+        Message::Messages(messages::Message::Composer(composer::Message::PollModal(
+            modals::poll_create::Message::PickQuestionEmoji,
+        ))) => match local
+            .account
+            .messages
+            .composer
+            .poll_form()
+            .map(|(channel_id, _)| channel_id)
+        {
+            Some(channel_id) => open_poll_emoji_picker(local, app, channel_id, None),
+            None => Vec::new(),
+        },
+        Message::Messages(messages::Message::Composer(composer::Message::PollModal(
+            modals::poll_create::Message::PickAnswerEmoji(answer),
+        ))) => match local
+            .account
+            .messages
+            .composer
+            .poll_form()
+            .map(|(channel_id, _)| channel_id)
+        {
+            Some(channel_id) => open_poll_emoji_picker(local, app, channel_id, Some(answer)),
+            None => Vec::new(),
+        },
+        Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
+            messages::Message::Composer(composer::Message::PollModal(
+                modals::poll_create::Message::PickQuestionEmoji,
+            )),
+        ))) => match local
+            .account
+            .threads
+            .panel
+            .chat
+            .composer
+            .poll_form()
+            .map(|(channel_id, _)| channel_id)
+        {
+            Some(channel_id) => open_poll_emoji_picker(local, app, channel_id, None),
+            None => Vec::new(),
+        },
+        Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
+            messages::Message::Composer(composer::Message::PollModal(
+                modals::poll_create::Message::PickAnswerEmoji(answer),
+            )),
+        ))) => match local
+            .account
+            .threads
+            .panel
+            .chat
+            .composer
+            .poll_form()
+            .map(|(channel_id, _)| channel_id)
+        {
+            Some(channel_id) => open_poll_emoji_picker(local, app, channel_id, Some(answer)),
+            None => Vec::new(),
+        },
         // "Join this voice channel?" (Settings plan Task 20, `usePendingVoiceConnection.tsx:
         // 88-105`): the question waits in the view; its primary button joins.
         Message::AskJoinVoice {
@@ -1297,7 +1743,11 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             } else {
                 local.media.unhover(target);
             }
-            gifv_views(local, app, None)
+            let mut actions = gifv_views(local, app, None);
+            if entered {
+                actions.extend(bar_bookmark(local, app));
+            }
+            actions
         }
         // A reaction pill's animated emoji plays while it is hovered (or its tooltip open),
         // in the channel's view or the thread panel's.
@@ -1362,7 +1812,13 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
             messages::Message::Composer(composer::Message::OpenExpressions { button, anchor }),
         ))) => open_expressions(local, app, panel_thread(app), button, anchor),
-        // Ctrl+E / Ctrl+G / Ctrl+S toggle the picker on the composer in use.
+        // Ctrl+E / Ctrl+G / Ctrl+S toggle the picker on the composer in use, unless "Disable
+        // built-ins" is on.
+        Message::Expressions(expressions::Message::Shortcut(_))
+            if app.machine.shell.keybinds.builtins_disabled =>
+        {
+            Vec::new()
+        }
         Message::Expressions(expressions::Message::Shortcut(tab))
             if active_composer(app, local) == Some(ComposerAt::Panel) =>
         {
@@ -1376,13 +1832,16 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         Message::Expressions(message) => {
             // Shift also expands the hover bar and skips the message confirms; in a forum it
             // opens a post in full view and makes Enter in the search start a post.
+            let mut bookmark = None;
             if let expressions::Message::Modifiers(modifiers) = &message {
                 local.account.messages.actions.shift = modifiers.shift();
                 local.account.forum.shift = modifiers.shift();
                 local.account.profile_modal.shift_only = modifiers.shift()
                     && !(modifiers.control() || modifiers.alt() || modifiers.logo());
+                bookmark = bar_bookmark(local, app);
             }
-            let actions = expressions::update(&mut local.expressions, message, app);
+            let mut actions = expressions::update(&mut local.expressions, message, app);
+            actions.extend(bookmark);
             // The custom status modal's emoji, picked in the pick-one mode (Daily use 32).
             if let Some(emoji) = local.expressions.take_picked() {
                 modals::custom_status::pick(&mut local.account.status.custom_status, emoji);
@@ -1402,6 +1861,35 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
                             view.composer.expect_store_change();
                         }
                     }
+                }
+                if let UserAction::PickEmoji {
+                    target,
+                    emoji,
+                    ..
+                } = action
+                {
+                    let (channel_id, answer) = match target {
+                        flaxative_core::chat::PickTarget::PollAnswer {
+                            channel_id,
+                            answer,
+                        } => (*channel_id, Some(*answer)),
+                        flaxative_core::chat::PickTarget::PollQuestion { channel_id } => {
+                            (*channel_id, None)
+                        }
+                        _ => continue,
+                    };
+                    local.account.messages.composer.pick_poll_emoji(
+                        channel_id,
+                        answer,
+                        emoji,
+                        app,
+                    );
+                    local.account.threads.panel.chat.composer.pick_poll_emoji(
+                        channel_id,
+                        answer,
+                        emoji,
+                        app,
+                    );
                 }
             }
             expression_buttons(local);
@@ -1447,7 +1935,16 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         }) => menus::update(
             &mut local.account.menus,
             menus::Message::Open {
-                target: menus::Target::ManageRoles { guild_id, user_id },
+                target: if app.session.user().is_some_and(|me| me.id == user_id)
+                    && !app
+                        .guilds
+                        .guild_permissions(user_id, guild_id)
+                        .contains(fluxer_proto::Permissions::MANAGE_ROLES)
+                {
+                    menus::Target::SelfAssignableRoles { guild_id, user_id }
+                } else {
+                    menus::Target::ManageRoles { guild_id, user_id }
+                },
                 position: iced::Point::new(bounds.x, bounds.y + bounds.height),
             },
             app,
@@ -1700,12 +2197,16 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             Message::Messages(messages::Message::Hovered { message, entered }),
             app,
         ),
-        // The reactors modal is the screen's, opened from either message view.
+        // The reactors and poll voters modals are the screen's, opened from either message view.
         Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
-            message @ messages::Message::Reactions {
+            message @ (messages::Message::Reactions {
                 event: crate::widgets::message_content::reactions::Message::OpenReactors(_),
                 ..
-            },
+            }
+            | messages::Message::Poll {
+                event: crate::widgets::message_content::poll::Message::Voters(_),
+                ..
+            }),
         ))) => match app.chat.threads.open_panel {
             Some(thread) => messages::update_in(&mut local.account.messages, message, app, thread),
             None => Vec::new(),
@@ -1884,6 +2385,7 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         // A channel, category, guild (Daily use 29), user or DM menu (Daily use 31) opens
         // alone.
         Message::Menus(message) => {
+            let target = local.account.menus.open.as_ref().map(|open| open.target);
             if matches!(message, menus::Message::Open { .. }) {
                 local.participant_menu = None;
                 local.stream_menu = None;
@@ -1909,7 +2411,22 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             // "Edit community profile" opens its sheet (member cosmetics plan Task 30); the
             // store fetches what the picker lists.
             modals::community_profile::open_on(&mut local.account.community_profile, &actions);
+            // The voice channel context-menu "Open chat" and the hover icon use one
+            // nonjoining action, including shortcuts whose owning guild differs.
             actions
+                .into_iter()
+                .flat_map(|action| match action {
+                    UserAction::SelectChannel(channel)
+                        if target == Some(menus::Target::Channel(channel))
+                            && app.channels.by_id.get(&channel).is_some_and(|channel| {
+                                channel.r#type == fluxer_proto::ChannelType::GuildVoice
+                            }) =>
+                    {
+                        voice_channel_action(local, app, channel, VoiceChannelAction::OpenChat)
+                    }
+                    other => vec![other],
+                })
+                .collect()
         }
         Message::FriendNickname(message) => {
             modals::friend_nickname::update(&mut local.account.menus.nickname, message)
@@ -2077,13 +2594,34 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
         }
         Message::Soundboard(message) => soundboard::update(&mut local.soundboard, message, app),
         Message::Call(call::Message::ToggleChat) => {
-            local.call.chat_open = !local.call.chat_open;
+            if voice_chat::preview_channel(app, local.account.voice_chat_preview).is_some() {
+                close_voice_chat_preview(local);
+            } else {
+                local
+                    .call
+                    .toggle_chat(voice_chat::is_server_voice_call(app));
+            }
             Vec::new()
         }
         // The shell turns the window's fullscreen on and off to match.
         Message::Call(call::Message::ToggleFullscreen) => {
             local.call.fullscreen = !local.call.fullscreen;
             Vec::new()
+        }
+        Message::ToggleMembers
+            if local.call.server_voice_chat_open
+                && voice_chat::uses_server_chat(app, local.account.voice_chat_preview) =>
+        {
+            // The chat and member list share the same right sidebar in a server voice call.
+            // Selecting the member-list button closes chat before opening the list.
+            let (chat_open, toggle_members) = voice_chat::toggle_members(app.ui.member_list_open);
+            close_voice_chat_preview(local);
+            local.call.server_voice_chat_open = chat_open;
+            if toggle_members {
+                vec![UserAction::ToggleMemberList]
+            } else {
+                Vec::new()
+            }
         }
         // The bar's "More options" menu (#935).
         Message::Call(call::Message::OpenMoreOptions(at))
@@ -2239,7 +2777,9 @@ pub enum Modal {
     /// The group settings, with its "Crop group icon".
     GroupSettings,
     Reactors,
+    PollVoters,
     AttachmentEdit,
+    PollCreate,
     VoiceRefusal,
     /// A developer-mode "Debug …" dialog (#1243).
     RecordDebug,
@@ -2302,11 +2842,13 @@ pub enum Modal {
 
 impl Modal {
     /// Every modal layer.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::FriendPicker,
         Self::GroupSettings,
         Self::Reactors,
+        Self::PollVoters,
         Self::AttachmentEdit,
+        Self::PollCreate,
         Self::VoiceRefusal,
         Self::RecordDebug,
         Self::VoiceConnectionConfirm,
@@ -2358,8 +2900,12 @@ impl Modal {
             Self::Reactors => {
                 modals::reactors::model(app).is_some() && local.account.messages.reactors_open()
             }
+            Self::PollVoters => {
+                modals::poll_voters::model(app).is_some() && local.account.messages.voters_open()
+            }
             // Either composer's tray (#621).
             Self::AttachmentEdit => attachment_form(local).is_some(),
+            Self::PollCreate => local.account.messages.composer.poll_form().is_some(),
             Self::VoiceRefusal => modals::voice_refusal::model(app).is_some(),
             Self::RecordDebug => modals::record_debug::model(app).is_some(),
             Self::VoiceConnectionConfirm => modals::voice_connection_confirm::model(app).is_some(),
@@ -2428,21 +2974,45 @@ pub fn open_modals(local: &Local, app: &App) -> Vec<Modal> {
 /// So does the sidebar for who is in its voice channels and its collapsed categories, with
 /// the shown devices in `local`.
 ///
-/// A selected voice channel shows the call view instead of the message view: the call, the
-/// compact call over the chat when the header's chat button is on, or "Join voice". A DM
-/// with a call shows who is in it above the chat, and its header has the call button.
+/// A selected voice channel shows the call view instead of the message view: the call with
+/// its chat in the right sidebar when the header's chat button is on, or "Join voice". A DM
+/// with a call keeps the compact call above its chat.
 pub fn view<'a>(
     model: &MainModel,
     rail: &RailModel,
     local: &'a Local,
     app: &'a App,
 ) -> Element<'a, Message> {
+    view_with_split(model, rail, local, app, None)
+}
+
+/// Draws the main screen with an optional second existing desktop tab beside its channel
+/// view. Both panes use the existing message and composer widgets.
+pub fn view_with_split<'a>(
+    model: &MainModel,
+    rail: &RailModel,
+    local: &'a Local,
+    app: &'a App,
+    split: Option<(
+        u16,
+        flaxative_core::desktop_tabs::DesktopTabSide,
+        Element<'a, Message>,
+    )>,
+) -> Element<'a, Message> {
     let call = call::model(app);
-    let chat_open = local.call.chat_open;
-    let chat_button = match &call {
-        Some(call::CallViewModel::Call(_)) => Some(chat_open),
-        _ => None,
-    };
+    let channel_type = voice_chat::selected_kind(app);
+    let preview = matches!(&call, Some(call::CallViewModel::Join(_)))
+        && voice_chat::preview_channel(app, local.account.voice_chat_preview).is_some();
+    let server_voice_chat = channel_type == Some(fluxer_proto::ChannelType::GuildVoice)
+        && (matches!(&call, Some(call::CallViewModel::Call(_))) || preview);
+    let chat_open = local.call.chat_open_for(server_voice_chat);
+    let chat_placement = voice_chat::placement(
+        channel_type,
+        matches!(&call, Some(call::CallViewModel::Call(_))) || preview,
+        chat_open,
+    );
+    let chat_button = (matches!(&call, Some(call::CallViewModel::Call(_))) || preview)
+        .then_some(chat_open);
     let messages = || {
         messages::view_with_media(app, &local.account.messages, Some(&local.media))
             .map(Message::Messages)
@@ -2467,19 +3037,26 @@ pub fn view<'a>(
             .into(),
             None => messages(),
         },
+        Some(call::CallViewModel::Join(join)) if preview && chat_open => {
+            call::preview_view(join, app, &local.media).map(Message::Call)
+        }
         Some(call::CallViewModel::Join(join)) => {
             call::join_view(join, media::name_images(app, &local.media).as_ref()).map(Message::Call)
         }
-        Some(call::CallViewModel::Call(model)) if chat_open => with_soundboard(
-            column![
-                call::compact::view(model, &local.media).map(Message::Call),
-                messages()
-            ]
-            .into(),
-            local,
-            app,
-            true,
-        ),
+        Some(call::CallViewModel::Call(model))
+            if chat_placement == voice_chat::Placement::Stacked =>
+        {
+            with_soundboard(
+                column![
+                    call::compact::view(model, &local.media).map(Message::Call),
+                    messages()
+                ]
+                .into(),
+                local,
+                app,
+                true,
+            )
+        }
         Some(call::CallViewModel::Call(model)) => with_soundboard(
             call::view(model, &local.media, &local.call).map(Message::Call),
             local,
@@ -2489,7 +3066,10 @@ pub fn view<'a>(
     };
     // Fullscreen: the call view alone, with the menus its bar opens and the camera's
     // preview and notices (the preview shows whenever the camera is open for it).
-    if local.call.fullscreen && !chat_open && matches!(call, Some(call::CallViewModel::Call(_))) {
+    if local.call.fullscreen
+        && chat_placement != voice_chat::Placement::Stacked
+        && matches!(call, Some(call::CallViewModel::Call(_)))
+    {
         let middle = more_options_over(middle, local, app);
         let middle = match (
             &local.screenshare.menu,
@@ -2539,36 +3119,48 @@ pub fn view<'a>(
     };
     // The search results replace the member list while they are open; the member list
     // makes way for the thread panel (`GuildChannelView.tsx:566`).
-    let right: Option<Element<'a, Message>> = if app.chat.search.open {
-        Some(
+    let sidebar = voice_chat::sidebar(
+        chat_placement,
+        app.chat.search.open,
+        model.members.is_some() && panel.is_none() && forum_open.is_none(),
+    );
+    let right: Option<Element<'a, Message>> = match sidebar {
+        voice_chat::Sidebar::VoiceChat => {
+            Some(container(messages()).width(Fill).height(Fill).into())
+        }
+        voice_chat::Sidebar::Search => Some(
             search::results::view(
                 &search::results::model(app),
                 &local.account.search,
                 card_ctx(local, app),
             )
             .map(Message::Search),
-        )
-    } else {
-        // A forum has no member list (`showMembersToggle={false}`).
-        model
-            .members
-            .as_ref()
-            .filter(|_| panel.is_none() && forum_open.is_none())
-            .map(|members| {
-                member_list::view(
-                    app,
-                    members,
-                    &local.media,
-                    &local.fonts,
-                    &local.member_list,
-                    app.ui.selected_guild,
-                    app.ui.selected_channel,
-                )
-            })
+        ),
+        voice_chat::Sidebar::Members => model.members.as_ref().map(|members| {
+            member_list::view(
+                app,
+                members,
+                &local.media,
+                &local.fonts,
+                &local.member_list,
+                app.ui.selected_guild,
+                app.ui.selected_channel,
+            )
+        }),
+        voice_chat::Sidebar::Empty => None,
     };
+    let mut header_model = model.header.clone();
+    if server_voice_chat && chat_open {
+        // Chat replaces the member-list presentation in this call-local sidebar without
+        // changing the user's ordinary member-list preference.
+        header_model.members_open = false;
+    }
     let channel_header = |tools: header::Tools<'_>| {
         header::view(
-            &model.header,
+            &header_model,
+            app.ui.selected_channel.and_then(|channel| {
+                Some((FavoriteActor::of(app)?, flaxative_core::settings::favorite_channel_toggle(app, channel)?))
+            }),
             chat_button,
             &calls::dm_header::buttons(app),
             tools,
@@ -2594,9 +3186,99 @@ pub fn view<'a>(
             }),
         )
     } else {
-        channel_header(tools)
+        crate::widgets::width_switch::width_switch(
+            header::COMPACT_MAX,
+            channel_header(tools),
+            channel_header(header::Tools { compact: true, ..tools }),
+        )
     };
-    let content = column![channel_header, row![middle].push(right)];
+    let spaces = Spaces::of(
+        crate::theme::view_theme().skin().as_deref(),
+        model.sidebar.dms.is_some() && !local.account.favorites_open,
+        sidebar == voice_chat::Sidebar::Search,
+    );
+    let conversation: Element<'a, Message> = match right {
+        Some(right) if sidebar == voice_chat::Sidebar::VoiceChat => {
+            let manual = local
+                .settings
+                .custom_theme
+                .as_ref()
+                .and_then(|theme| theme.voice_chat_width);
+            resizable_split(
+                middle,
+                right,
+                voice_chat::width(manual, local.call.voice_chat_width),
+                (voice_chat::WIDTH_MIN, voice_chat::WIDTH_MAX),
+                Message::VoiceChatResized,
+            )
+            .trailing()
+            .gap(spaces.side)
+            .narrow_fallback(false)
+            .into()
+        }
+        right => row![middle].push(right).spacing(spaces.side).into(),
+    };
+    let content = column![channel_header, conversation].spacing(spaces.header);
+    let content: Element<'a, Message> = if let Some((ratio, focused, right_pane)) = split {
+        let content: Element<'a, Message> = iced::widget::mouse_area(content)
+            .on_press(Message::SplitAction(
+                flaxative_core::desktop_tabs::DesktopTabAction::FocusSplit(
+                    flaxative_core::desktop_tabs::DesktopTabSide::Left,
+                ),
+            ))
+            .into();
+        let right_pane: Element<'a, Message> = iced::widget::mouse_area(right_pane)
+            .on_press(Message::SplitAction(
+                flaxative_core::desktop_tabs::DesktopTabAction::FocusSplit(
+                    flaxative_core::desktop_tabs::DesktopTabSide::Right,
+                ),
+            ))
+            .into();
+        let window_width = app
+            .machine
+            .settings
+            .as_ref()
+            .map_or(1280_u32, |settings| settings.window.w);
+        let width = window_width
+            .saturating_sub(u32::from(model.sidebar.width))
+            .saturating_sub(120);
+        let width = width.clamp(560, 2400);
+        let right_width = (width.saturating_mul(u32::from(ratio.clamp(200, 800))) / 1000)
+            .clamp(280, width.saturating_sub(280));
+        let right_width = u16::try_from(right_width).unwrap_or(640);
+        resizable_split(
+            content,
+            right_pane,
+            right_width,
+            (280, u16::try_from(width.saturating_sub(280)).unwrap_or(2000)),
+            move |asked| {
+                let ratio = (u32::from(asked).saturating_mul(1000) / width).clamp(200, 800);
+                Message::SplitAction(
+                    flaxative_core::desktop_tabs::DesktopTabAction::SetSplitRatio(
+                        u16::try_from(ratio).unwrap_or(500),
+                    ),
+                )
+            },
+        )
+        .trailing()
+        .gap(spaces.thread)
+        .narrow_fallback(focused == flaxative_core::desktop_tabs::DesktopTabSide::Right)
+        .window_width(u16::try_from(window_width).unwrap_or(1280))
+        .known_narrow(
+            app.machine
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.desktop_tabs.split_is_narrow),
+        )
+        .on_narrow_change(|narrow| {
+            Message::SplitAction(
+                flaxative_core::desktop_tabs::DesktopTabAction::SetSplitNarrow(narrow),
+            )
+        })
+        .into()
+    } else {
+        content.into()
+    };
     // A community's members page takes the channel view's place, header included (Server
     // administration 28); the friends page too (Daily use 33).
     let members_shown = members_page::shown(app)
@@ -2621,11 +3303,12 @@ pub fn view<'a>(
             )
             .map(Message::MembersPage),
         ]
+        .spacing(spaces.header)
         .into()
     } else if friends::shown(app, &local.account.friends) {
         friends::view(app, &local.account.friends, &local.media).map(Message::Friends)
     } else {
-        content.into()
+        content
     };
     let panel_open = panel.is_some();
     let content: Element<'a, Message> = match panel {
@@ -2641,45 +3324,72 @@ pub fn view<'a>(
             },
         )
         .trailing()
+        .gap(spaces.thread)
         .into(),
         None => content,
     };
-    let screen_row = row![
-        guild_rail::view(
-            rail,
-            &local.media,
-            local.account.add_guild.menu.is_some(),
-            media::name_images(app, &local.media).as_ref(),
-            // Enter and Space are the layer's over the rail (#1576 review).
-            !app.switcher.open && open_modals(local, app).is_empty(),
-        ),
+    let rail = guild_rail::view(
+        rail,
+        &local.media,
+        local.account.add_guild.menu.is_some(),
+        media::name_images(app, &local.media).as_ref(),
+        // Enter and Space are the layer's over the rail (#1576 review).
+        !app.switcher.open && open_modals(local, app).is_empty(),
+        local.account.favorites_open,
+    );
+    let (lists, user_area) = sidebar::view(
+        &model.sidebar,
+        &model.user,
+        app,
+        &local.sidebar,
+        local.account.favorite_category_draft.as_ref(),
+        local.account.favorites_open,
+        &local.media,
+        local.account.messages.now_unix.checked_mul(1000),
+        local.soundboard.open && local.soundboard.anchor.is_some(),
+        model.call_elsewhere.as_ref(),
+        local
+            .account
+            .menus
+            .open
+            .as_ref()
+            .map(|open| open.target),
+        friends::shown(app, &local.account.friends),
+    );
+    let split = |navigation: Element<'a, Message>| {
         resizable_split(
-            sidebar::view(
-                &model.sidebar,
-                &model.user,
-                app,
-                &local.sidebar,
-                &local.media,
-                local.account.messages.now_unix.checked_mul(1000),
-                local.soundboard.open && local.soundboard.anchor.is_some(),
-                model.call_elsewhere.as_ref(),
-                local
-                    .account
-                    .menus
-                    .open
-                    .as_ref()
-                    .and_then(|open| match open.target {
-                        menus::Target::Channel(id) => Some(id),
-                        _ => None,
-                    }),
-                friends::shown(app, &local.account.friends),
-            ),
+            navigation,
             content,
             model.sidebar.width,
             (SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
             Message::SidebarResized,
-        ),
-    ];
+        )
+        .gap(spaces.lists)
+    };
+    let areas: Element<'a, Message> = if spaces.user_area_spans {
+        let navigation =
+            column![row![rail, lists].spacing(spaces.rail), user_area].spacing(spaces.user_area);
+        split(navigation.into()).beside(spaces.rail_beside()).into()
+    } else {
+        let lists = column![lists, user_area].spacing(spaces.user_area);
+        match spaces.rail_side {
+            RailSide::Left => split(row![rail, lists].spacing(spaces.rail).into())
+                .beside(spaces.rail_beside())
+                .into(),
+            RailSide::Right => row![split(lists.into()), rail].spacing(spaces.rail).into(),
+            RailSide::Top => column![rail, split(lists.into())]
+                .spacing(spaces.rail)
+                .into(),
+            RailSide::Bottom => column![split(lists.into()), rail]
+                .spacing(spaces.rail)
+                .into(),
+        }
+    };
+    let screen_row = container(areas)
+        .padding(spaces.outer)
+        .style(crate::theme::skin::surface(Part::AppLayout, |_| {
+            container::Style::default()
+        }));
     // The streaming privacy bar across the top (Settings plan Task 22). The column always
     // has its two children, so the screen keeps its widget state when the bar comes and goes.
     let bar: Element<'a, Message> = match streamer_bar::view(app) {
@@ -2828,11 +3538,11 @@ pub fn view<'a>(
                 .panel
                 .width
                 .clamp(threads::panel::WIDTH_MIN, threads::panel::WIDTH_MAX),
-        )
+        ) + spaces.thread
     } else {
         0.0
     };
-    let screen = header_popouts(screen, model, local, app, beside);
+    let screen = header_popouts(screen, model, local, app, beside, spaces);
     // The thread browser, the members popout, the thread menu, the settings modal and the
     // thread confirms (Text chat 44).
     let screen = threads::full_view::over(
@@ -2841,6 +3551,7 @@ pub fn view<'a>(
         &local.account.threads,
         &local.media,
         local.account.messages.now_unix,
+        spaces,
         Message::Threads,
     );
     // The forum's "Sort & view" popout, post menu, "Edit tags" modal and toast.
@@ -2907,11 +3618,54 @@ pub fn view<'a>(
         }),
         None => alone(screen),
     };
+    // Who voted for the answers of a poll.
+    let screen =
+        match modals::poll_voters::model(app).filter(|_| local.account.messages.voters_open()) {
+            Some(voters) => modals::poll_voters::over(screen, &voters, &local.media, |event| {
+                Message::Messages(messages::Message::PollVoters(event))
+            }),
+            None => alone(screen),
+        };
     // The upload tray's "Edit attachment" and the alert about refused files (Text chat 26).
     let screen = match attachment_form(local) {
         Some((at, form)) => modals::attachment_edit::over(screen, form, move |event| {
             at.message(composer::Message::EditModal(event))
         }),
+        None => alone(screen),
+    };
+    // The plus menu's "Create poll" can belong to either composer, including the thread
+    // side panel (`CreatePollModal` is available in threads).
+    let poll_form = local
+        .account
+        .messages
+        .composer
+        .poll_form()
+        .map(|(channel, form)| (channel, form, false))
+        .or_else(|| {
+            local
+                .account
+                .threads
+                .panel
+                .chat
+                .composer
+                .poll_form()
+                .map(|(channel, form)| (channel, form, true))
+        });
+    let screen = match poll_form {
+        Some((channel, form, thread_panel)) => modals::poll_create::over(
+            screen,
+            &modals::poll_create::model(app, channel, form),
+            move |event| {
+                let message = composer::Message::PollModal(event);
+                if thread_panel {
+                    Message::Threads(threads::Message::Panel(threads::panel::Message::Chat(
+                        messages::Message::Composer(message),
+                    )))
+                } else {
+                    Message::Messages(messages::Message::Composer(message))
+                }
+            },
+        ),
         None => alone(screen),
     };
     // Why a voice join was refused, and a refused moderation action (Daily use 36).
@@ -3112,6 +3866,11 @@ pub fn view<'a>(
             &local.media,
             local.account.profile_modal.bio_revealed(popout.user_id),
             Message::Profile,
+            move |user_id, bounds| Message::OpenProfile {
+                user_id,
+                guild_id: app.ui.selected_guild,
+                bounds,
+            },
         ),
         None => alone(screen),
     };
@@ -3312,6 +4071,270 @@ fn tag_card_over<'a>(
     tag_card::over(screen, app, state, images.as_ref(), Message::TagCard)
 }
 
+/// Ordinary navigation or hiding chat closes only the disconnected preview, not an
+/// active call's chat state. Explicit Join keeps the open sidebar while changing mode.
+fn close_voice_chat_preview(local: &mut Local) {
+    if local.account.voice_chat_preview.take().is_some() {
+        local.call.server_voice_chat_open = false;
+    }
+}
+
+/// Open only a shortcut still present in this account and accessible now.
+fn voice_channel_action(
+    local: &mut Local,
+    app: &App,
+    channel_id: Snowflake,
+    action: VoiceChannelAction,
+) -> Vec<UserAction> {
+    let Some(channel) = app.channels.by_id.get(&channel_id).filter(|channel| {
+        channel.r#type == fluxer_proto::ChannelType::GuildVoice
+            && flaxative_core::selectors::sidebar::can_view(app, channel)
+    }) else {
+        return Vec::new();
+    };
+    let Some(guild) = channel
+        .guild_id
+        .filter(|guild| app.guilds.by_id.contains_key(guild))
+    else {
+        return Vec::new();
+    };
+    match action {
+        VoiceChannelAction::OpenChat => {
+            local.account.voice_join_confirm = None;
+            local.call.server_voice_chat_open = true;
+            local.account.voice_chat_preview =
+                (!call::in_channel(app, channel_id)).then_some(channel_id);
+            let mut actions = Vec::new();
+            if app.ui.selected_guild != Some(guild) {
+                actions.push(UserAction::SelectGuild(Some(guild)));
+            }
+            // SelectChannel loads only the text history. Never JoinVoice or open microphone/transport.
+            actions.push(UserAction::SelectChannel(channel_id));
+            actions
+        }
+        VoiceChannelAction::Invite if flaxative_core::invites::can_invite(app, channel_id) => {
+            let actions = vec![UserAction::Invite(
+                flaxative_core::event::InviteAction::Create { channel_id },
+            )];
+            modals::invite::open_on(&mut local.account.invite, &actions);
+            actions
+        }
+        VoiceChannelAction::Edit if flaxative_core::menus::can_edit_channel(app, channel_id) => {
+            vec![UserAction::Admin(
+                flaxative_core::AdminAction::OpenChannelSettings {
+                    channel_id,
+                    tab: None,
+                },
+            )]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn favorite_navigation(app: &App, channel_id: Snowflake) -> Vec<UserAction> {
+    let Some(channel) = app.user_settings.queue.prefs().and_then(|prefs| {
+        prefs.favorites.channels.iter().find_map(|favorite| {
+            (favorite.channel_id == channel_id.to_string())
+                .then(|| flaxative_core::settings::favorite_channel(app, &favorite.channel_id, &favorite.guild_id))
+                .flatten()
+        })
+    }) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    if channel.guild_id != app.ui.selected_guild {
+        actions.push(UserAction::SelectGuild(channel.guild_id));
+    }
+    actions.push(UserAction::SelectChannel(channel.id));
+    actions
+}
+
+/// The existing account-scoped synced-preferences operation used by Favorites category UI.
+fn delete_favorite_category_action(category_id: String) -> UserAction {
+    UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteCategory(
+        fluxer_proto::prefs::FavoriteCategoryEdit::Delete { category_id },
+    ))
+}
+
+fn favorite_category_reorder_action(
+    favorites: &fluxer_proto::prefs::FavoritesState,
+    category_id: String,
+    before_category_id: Option<String>,
+) -> Option<UserAction> {
+    (favorites.categories.iter().any(|category| category.id == category_id)
+        && before_category_id.as_ref().is_none_or(|before| {
+            before != &category_id
+                && favorites.categories.iter().any(|category| &category.id == before)
+        }))
+        .then(|| {
+            UserAction::Settings(
+                flaxative_core::settings::SettingsAction::EditFavoriteCategory(
+                    fluxer_proto::prefs::FavoriteCategoryEdit::Move {
+                        category_id,
+                        before_category_id,
+                    },
+                ),
+            )
+        })
+}
+
+fn favorite_channel_reorder_action(
+    favorites: &fluxer_proto::prefs::FavoritesState,
+    edit: fluxer_proto::prefs::FavoriteChannelReorderEdit,
+) -> Option<UserAction> {
+    let channel_exists = favorites.channels.iter().any(|channel| {
+        channel.channel_id == edit.channel_id && channel.guild_id == edit.guild_id
+    });
+    let category_exists = edit.category_id.as_ref().is_none_or(|category_id| {
+        favorites.categories.iter().any(|category| &category.id == category_id)
+    });
+    let anchor_matches = edit.before_channel_id.as_ref().is_none_or(|before_id| {
+        before_id != &edit.channel_id && favorites.channels.iter().any(|channel| {
+            &channel.channel_id == before_id
+                && channel.parent_id.as_deref() == edit.category_id.as_deref()
+        })
+    });
+    (channel_exists && category_exists && anchor_matches).then(|| {
+        UserAction::Settings(flaxative_core::settings::SettingsAction::ReorderFavoriteChannel(
+            edit,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod favorite_category_tests {
+    use super::delete_favorite_category_action;
+    use flaxative_core::UserAction;
+    use fluxer_proto::prefs::{
+        FavoriteCategory, FavoriteCategoryEdit, FavoriteChannel, FavoritesState,
+    };
+
+    #[test]
+    fn deleting_favorite_category_ungroups_but_keeps_its_channels() {
+        let action = delete_favorite_category_action("work".to_owned());
+        let UserAction::Settings(
+            flaxative_core::settings::SettingsAction::EditFavoriteCategory(edit),
+        ) = action
+        else {
+            panic!("category delete should use the synced category edit");
+        };
+        assert_eq!(
+            edit,
+            FavoriteCategoryEdit::Delete {
+                category_id: "work".to_owned()
+            }
+        );
+
+        let mut favorites = FavoritesState {
+            categories: vec![FavoriteCategory {
+                id: "work".to_owned(),
+                name: "Work".to_owned(),
+                position: 0,
+                ..FavoriteCategory::default()
+            }],
+            channels: vec![FavoriteChannel {
+                channel_id: "channel".to_owned(),
+                guild_id: "guild".to_owned(),
+                parent_id: Some("work".to_owned()),
+                ..FavoriteChannel::default()
+            }],
+            collapsed_category_ids: vec!["work".to_owned()],
+            ..FavoritesState::default()
+        };
+        assert!(favorites.apply_category(&edit));
+        assert!(favorites.categories.is_empty());
+        assert!(favorites.collapsed_category_ids.is_empty());
+        assert_eq!(favorites.channels.len(), 1);
+        assert_eq!(favorites.channels[0].parent_id, None);
+    }
+}
+
+#[cfg(test)]
+mod favorite_reorder_route_tests {
+    use super::{favorite_category_reorder_action, favorite_channel_reorder_action};
+    use flaxative_core::{UserAction, settings::SettingsAction};
+    use fluxer_proto::prefs::{
+        FavoriteCategory, FavoriteCategoryEdit, FavoriteChannel, FavoriteChannelReorderEdit,
+        FavoritesState,
+    };
+
+    fn favorites() -> FavoritesState {
+        FavoritesState {
+            categories: vec![
+                FavoriteCategory {
+                    id: "work".into(),
+                    position: 0,
+                    ..FavoriteCategory::default()
+                },
+                FavoriteCategory {
+                    id: "home".into(),
+                    position: 1,
+                    ..FavoriteCategory::default()
+                },
+            ],
+            channels: vec![
+                FavoriteChannel {
+                    channel_id: "channel-a".into(),
+                    guild_id: "guild-a".into(),
+                    ..FavoriteChannel::default()
+                },
+                FavoriteChannel {
+                    channel_id: "channel-b".into(),
+                    guild_id: "guild-b".into(),
+                    parent_id: Some("work".into()),
+                    ..FavoriteChannel::default()
+                },
+            ],
+            ..FavoritesState::default()
+        }
+    }
+
+    #[test]
+    fn category_drop_routes_to_existing_synced_category_move() {
+        let action = favorite_category_reorder_action(
+            &favorites(),
+            "work".into(),
+            Some("home".into()),
+        )
+        .expect("valid category drag should route");
+        let UserAction::Settings(SettingsAction::EditFavoriteCategory(edit)) = action else {
+            panic!("category drag should use the synced category edit");
+        };
+        assert_eq!(
+            edit,
+            FavoriteCategoryEdit::Move {
+                category_id: "work".into(),
+                before_category_id: Some("home".into()),
+            }
+        );
+        assert!(favorite_category_reorder_action(&favorites(), "missing".into(), None).is_none());
+    }
+
+    #[test]
+    fn channel_drop_routes_only_when_source_and_anchor_still_match() {
+        let edit = FavoriteChannelReorderEdit {
+            channel_id: "channel-a".into(),
+            guild_id: "guild-a".into(),
+            category_id: Some("work".into()),
+            before_channel_id: Some("channel-b".into()),
+        };
+        let action = favorite_channel_reorder_action(&favorites(), edit.clone())
+            .expect("valid channel drag should route");
+        let UserAction::Settings(SettingsAction::ReorderFavoriteChannel(actual)) = action else {
+            panic!("channel drag should use the account settings queue");
+        };
+        assert_eq!(actual, edit);
+        assert!(favorite_channel_reorder_action(
+            &favorites(),
+            FavoriteChannelReorderEdit {
+                before_channel_id: Some("removed".into()),
+                ..edit
+            }
+        )
+        .is_none());
+    }
+}
+
 /// What the header shows of search, pins and the inbox: pins in text channels (not in voice
 /// channels; a DM's pins button is one of its DM buttons, Text chat 32), the search bar and
 /// the inbox while a channel is open.
@@ -3329,13 +4352,25 @@ fn header_tools<'q>(model: &MainModel, app: &'q App) -> header::Tools<'q> {
         search: open.then_some(app.chat.search.text.as_str()),
         search_scope: None,
         inbox_open: app.chat.inbox.open.is_some(),
+        notification_settings: modals::notification_settings::header_guild(app),
         follow: app
             .ui
             .selected_channel
             .filter(|channel| open && announcements::follow::shows_button(app, *channel)),
+        thread_browser: threads::selected_browser_parent(app).map(|parent| {
+            (
+                parent,
+                app.chat
+                    .thread_admin
+                    .browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.parent == parent),
+            )
+        }),
         keyboard_hints: !flaxative_core::selectors::settings_pages::accessibility(app)
             .hide_keyboard_hints,
         thread_panel: None,
+        compact: false,
     }
 }
 
@@ -3368,7 +4403,6 @@ fn in_message_view(app: &App, channel_id: Snowflake, message: messages::Message)
 /// The header's padding and the gap between its tools (`--channel-header-padding-inline`,
 /// `--channel-header-gap`), and a tool button's width: where each tool's right edge is.
 const HEADER_EDGE: f32 = 16.0;
-const HEADER_GAP: f32 = 16.0;
 const HEADER_TOOL: f32 = 32.0;
 /// The popouts' distance from what opens them (`offsetMainAxis`).
 const POPOUT_OFFSET: f32 = 8.0;
@@ -3383,8 +4417,10 @@ fn header_popouts<'a>(
     local: &'a Local,
     app: &'a App,
     beside: f32,
+    spaces: Spaces,
 ) -> Element<'a, Message> {
-    let top = DARK.layout.header_height + POPOUT_OFFSET;
+    let top = spaces.over_content() + DARK.layout.header_height + POPOUT_OFFSET;
+    let edge = spaces.after_content() + beside + HEADER_EDGE;
     // From the right: the inbox button, the update button while there is one, the search
     // bar, the member list toggle, the pins.
     // Under the client's title bar (#1500) the update and inbox buttons are the bar's: the
@@ -3394,39 +4430,33 @@ fn header_popouts<'a>(
     let (inbox_top, inbox_right) = if in_bar {
         (POPOUT_OFFSET, crate::widgets::title_bar::inbox_right())
     } else {
-        (top, beside + HEADER_EDGE)
+        (top, edge)
     };
-    let update = if has_update && !in_bar {
-        HEADER_TOOL + HEADER_GAP
-    } else {
-        0.0
-    };
-    let search_right = if in_bar {
-        beside + HEADER_EDGE
-    } else {
-        inbox_right + HEADER_TOOL + HEADER_GAP + update
-    };
-    let members = if model.header.has_members {
-        HEADER_TOOL + HEADER_GAP
-    } else {
-        0.0
-    };
-    // Beside the thread panel the search bar is narrower, by the header's width (#656): the
-    // window less the rail, the channel list and the panel.
-    let left = DARK.layout.guild_list_width
-        + f32::from(
-            model
-                .sidebar
-                .width
-                .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
-        );
-    let pins_right = move |window: f32| {
-        let search_width = if beside > 0.0 {
-            header::search_width(Some(header::panel_header(window - left - beside)))
+    // The same width query and spacing as the actual channel header. Keep the ordinary
+    // and thread-panel variants aligned even when the available viewport is narrow.
+    let around = spaces.outer.left
+        + spaces.outer.right
+        + spaces.rail_beside()
+        + spaces.lists
+        + f32::from(model.sidebar.width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX));
+    let metrics = move |window: f32| {
+        let width = window - around - beside;
+        let panel = (beside > 0.0).then(|| header::panel_header(width));
+        let compact = panel.is_none() && header::compact(width);
+        let gap = header::toolbar_gap(compact);
+        let search_width = header::laid_out_search_width(panel, compact);
+        let search_right = if in_bar {
+            edge
         } else {
-            search::bar::WIDTH
+            inbox_right + (HEADER_TOOL + gap) * if has_update { 2.0 } else { 1.0 }
         };
-        search_right + search_width + HEADER_GAP + members
+        (search_right, search_width, gap)
+    };
+    let has_members = model.header.has_members;
+    let pins_right = move |window: f32| {
+        let (search_right, search_width, gap) = metrics(window);
+        let members = if has_members { HEADER_TOOL + gap } else { 0.0 };
+        search_right + search_width + gap + members
     };
     // `content` right-aligned `right` from the window's edge, under the header. A click on
     // it stays in it: the backdrop under it closes the popout only for a click elsewhere
@@ -3489,11 +4519,7 @@ fn header_popouts<'a>(
         // The scope menu opens under the bar, from its left edge (`openFromElementBottomRight`
         // of the glass, #395).
         let popout = iced::widget::responsive(move |size| {
-            let search_width = if beside > 0.0 {
-                header::search_width(Some(header::panel_header(size.width - left - beside)))
-            } else {
-                search::bar::WIDTH
-            };
+            let (search_right, search_width, _) = metrics(size.width);
             let right = (search_right + search_width - search::results::MENU_WIDTH).max(0.0);
             at(
                 search::results::bar_scope_menu(app).map(Message::Search),
@@ -3506,25 +4532,25 @@ fn header_popouts<'a>(
         (!sections.is_empty()).then(|| {
             let selected = local.account.search.selected;
             // ↑ and ↓ step through the rows wherever the focus is (#395).
-            let popout = crate::widgets::key_intercept::intercept(
-                search::suggestions::view(&sections, selected),
-                |key, modifiers| {
-                    use iced::keyboard::{Key, key::Named};
-                    if modifiers.command() || modifiers.alt() || modifiers.shift() {
-                        return None;
-                    }
-                    match key {
-                        Key::Named(Named::ArrowDown) => Some(search::Message::Step(true)),
-                        Key::Named(Named::ArrowUp) => Some(search::Message::Step(false)),
-                        _ => None,
-                    }
-                },
-            )
-            .map(Message::Search);
-            (
-                at(popout, search_right),
-                Message::Search(search::Message::Dismiss),
-            )
+            let popout = iced::widget::responsive(move |size| {
+                let (search_right, _, _) = metrics(size.width);
+                let content = crate::widgets::key_intercept::intercept(
+                    search::suggestions::view(&sections, selected),
+                    |key, modifiers| {
+                        use iced::keyboard::{Key, key::Named};
+                        if modifiers.command() || modifiers.alt() || modifiers.shift() {
+                            return None;
+                        }
+                        match key {
+                            Key::Named(Named::ArrowDown) => Some(search::Message::Step(true)),
+                            Key::Named(Named::ArrowUp) => Some(search::Message::Step(false)),
+                            _ => None,
+                        }
+                    },
+                ).map(Message::Search);
+                at(content, search_right)
+            });
+            (popout.into(), Message::Search(search::Message::Dismiss))
         })
     } else {
         None
@@ -3754,4 +4780,18 @@ fn more_options_over<'a>(
         None => screen,
     };
     call::more_options::modal_over(screen, &local.call, Message::Call)
+}
+
+#[cfg(test)]
+mod profile_hover_mapping_tests {
+    use super::{media::Hovered, profile_hover_user};
+    use fluxer_proto::Snowflake;
+
+    #[test]
+    fn member_rows_and_activity_cards_share_profile_preload_mapping() {
+        let user = Snowflake(42);
+        assert_eq!(profile_hover_user(Hovered::MemberRow(user)), Some(user));
+        assert_eq!(profile_hover_user(Hovered::ActivityCard(user)), Some(user));
+        assert_eq!(profile_hover_user(Hovered::Guild(Snowflake(7))), None);
+    }
 }

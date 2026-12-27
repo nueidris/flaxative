@@ -20,6 +20,18 @@ pub const AFK_TIMEOUT_MAX: u32 = 600;
 /// Lower bound of `afk_timeout`, in seconds.
 pub const AFK_TIMEOUT_MIN: u32 = 60;
 
+/// One rail run from user settings. Uncategorized runs have no folder header.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuildFolder {
+    pub id: Option<i64>,
+    pub name: Option<String>,
+    pub color: Option<u32>,
+    pub icon: Option<String>,
+    /// GuildFolderFlags.SHOW_ICON_WHEN_COLLAPSED, otherwise preview the first four guilds.
+    pub show_icon_when_collapsed: bool,
+    pub guild_ids: Vec<Snowflake>,
+}
+
 /// The signed-in user's settings, as the server sent them.
 ///
 /// The JSON is private: read it through the accessors, change it with
@@ -46,10 +58,6 @@ impl UserSettings {
     pub const NOT_READ: &'static [&'static str] = &[
         // Bitfield of settings flags; nothing in the original's settings reads it.
         "flags",
-        // The interface language and regional format are out of scope (spec §4.2).
-        "regional_format",
-        // Guild folders are the guild rail's, not a setting of this sub-project.
-        "guild_folders",
         // Sensitive media filters: out of scope (spec §4.2).
         "sensitive_content_friend_dm_filter",
         "sensitive_content_non_friend_dm_filter",
@@ -81,7 +89,35 @@ impl UserSettings {
         }
     }
 
-    /// Guild ids in the order of the guild rail. Empty if the setting is missing; entries
+    /// Saved folders in rail order. An empty array differs from an older
+    /// payload without the field. Negative one marks an uncategorized run.
+    #[must_use]
+    pub fn guild_folders(&self) -> Option<Vec<(i64, Vec<Snowflake>)>> {
+        Some(self.guild_folder_runs()?.into_iter()
+            .map(|run| (run.id.unwrap_or(-1), run.guild_ids))
+            .collect())
+    }
+
+    /// Preserve the header alongside its ordered members for the guild rail.
+    #[must_use]
+    pub fn guild_folder_runs(&self) -> Option<Vec<GuildFolder>> {
+        let folders = self.0.get("guild_folders")?.as_array()?;
+        Some(folders.iter().filter_map(|folder| {
+            let ids = folder.get("guild_ids")?.as_array()?;
+            Some(GuildFolder {
+                id: folder.get("id").and_then(Value::as_i64).filter(|id| *id != -1),
+                name: folder.get("name").and_then(Value::as_str).map(str::to_owned),
+                color: folder.get("color").and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= 0xff_ffff),
+                icon: folder.get("icon").and_then(Value::as_str).map(str::to_owned),
+                show_icon_when_collapsed: folder.get("flags").and_then(Value::as_u64)
+                    .is_some_and(|flags| flags & 1 != 0),
+                guild_ids: ids.iter().filter_map(|v| v.as_str()?.parse().ok()).collect(),
+            })
+        }).collect())
+    }
+
+    /// Legacy rail positions. Empty if the setting is missing; entries
     /// that are not ids are skipped.
     #[must_use]
     pub fn guild_positions(&self) -> Vec<Snowflake> {
@@ -103,6 +139,15 @@ impl UserSettings {
     #[must_use]
     pub fn locale(&self) -> Option<&str> {
         self.0.get("locale")?.as_str()
+    }
+
+    /// Preferred formatting locale, or the device default.
+    #[must_use]
+    pub fn regional_format(&self) -> Option<&str> {
+        self.0
+            .get("regional_format")?
+            .as_str()
+            .filter(|locale| !locale.is_empty())
     }
 
     /// `time_format`. [`TimeFormat::Auto`] when missing or out of range.

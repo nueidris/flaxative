@@ -29,3 +29,7 @@ were changed:
 The `gasp` table was normalised, and the JP, KR, SC and TC families were split
 into subsets. The copyright, licence, trademark, manufacturer, designer and
 vendor name records are unchanged.
+
+## DM theme fonts
+
+DM Sans and DM Mono under `dm-theme/` are licensed under SIL Open Font License 1.1, with their accompanying OFL notices. DM Sans was pinned from Google Fonts commit `5b35b7208dd4100571326fdf37f030b32a524232`, then instanced locally at optical size 12 and weights 300/400/500/600/700 using fontTools 4.63.0; family and weight metadata identify the static instances. DM Mono regular/medium and italic assets are unmodified from commit `986a8089ce76db1064d1baf745dcde8cde756f45`. No runtime network request or OS font installation is required.

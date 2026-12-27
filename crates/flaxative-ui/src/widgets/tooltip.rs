@@ -6,13 +6,15 @@
 //! caps, which "Keyboard hints" (the synced `hide_keyboard_hints`, Settings plan Task 20)
 //! leaves out ([`shown_keys`]).
 
+use flaxative_core::theme_css::{Part, States};
 use iced::widget::tooltip::Position;
 use iced::widget::{Tooltip, container, text, tooltip};
-use iced::{Center, Padding, Pixels, border};
+use iced::{Background, Center, Color, Padding, Pixels, border};
 
 use crate::Element;
-use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
+use crate::theme::{Theme, skin};
+use crate::widgets::glass::OnGlass as _;
 
 /// `.tooltip { max-width: 11.875rem }`.
 const MAX_WIDTH: f32 = 190.0;
@@ -51,7 +53,7 @@ pub fn tooltip_for<'a, Message: 'a>(
         .max_width(MAX_WIDTH)
         .padding(PADDING)
         .style(card_style)
-        .into()
+        .on_glass(Part::Tooltip, RADIUS)
     };
     tooltip(content, card, position).gap(GAP).padding(0)
 }
@@ -77,7 +79,8 @@ pub fn tooltip_with<'a, Message: 'a>(
     )
     .max_width(MAX_WIDTH)
     .padding(PADDING)
-    .style(card_style);
+    .style(card_style)
+    .on_glass(Part::Tooltip, RADIUS);
     tooltip(content, card, position).gap(GAP).padding(0)
 }
 
@@ -123,7 +126,8 @@ pub fn name_tooltip_for<'a, Message: Clone + 'a>(
     let card = container(name_label(label, images))
         .max_width(MAX_WIDTH)
         .padding(PADDING)
-        .style(card_style);
+        .style(name_card_style)
+        .on_glass(Part::Tooltip, RADIUS);
     tooltip(content, card, position).gap(GAP).padding(0)
 }
 
@@ -139,7 +143,8 @@ pub fn name_tooltip_with<'a, Message: Clone + 'a>(
     let card = container(iced::widget::column![name_label(label, images), below].spacing(gap))
         .max_width(MAX_WIDTH)
         .padding(PADDING)
-        .style(card_style);
+        .style(name_card_style)
+        .on_glass(Part::Tooltip, RADIUS);
     tooltip(content, card, position).gap(GAP).padding(0)
 }
 
@@ -189,7 +194,8 @@ pub fn tooltip_with_keybind<'a, Message: 'a>(
     )
     .max_width(MAX_WIDTH)
     .padding(PADDING)
-    .style(card_style);
+    .style(card_style)
+    .on_glass(Part::Tooltip, RADIUS);
     tooltip(content, card, position).gap(GAP).padding(0)
 }
 
@@ -229,12 +235,41 @@ fn key_cap<'a, Message: 'a>(key: &str) -> Element<'a, Message> {
 /// shadow as part of what a widget draws, so it stays on screen after the tooltip is gone.
 fn card_style(theme: &Theme) -> container::Style {
     let colors = theme.colors();
-    container::Style {
+    let native = container::Style {
         background: Some(crate::theme::palette::form_surface(theme).into()),
         text_color: Some(colors.text_primary),
         border: border::rounded(RADIUS)
             .width(1)
             .color(colors.background_modifier_accent),
         ..container::Style::default()
+    };
+    skin::dressed(theme, Part::Tooltip, States::NONE, native)
+}
+
+/// Keep rail labels readable even when a theme clears the tooltip surface.
+fn name_card_style(theme: &Theme) -> container::Style {
+    let mut card = card_style(theme);
+    let base = crate::theme::palette::form_surface(theme);
+    let mut background = match card.background {
+        Some(Background::Color(color)) => color,
+        Some(Background::Gradient(_)) => return card,
+        None => base,
+    };
+    background.a = background.a.max(0.9);
+    card.background = Some(background.into());
+    let foreground = card.text_color.unwrap_or(theme.colors().text_primary);
+    let luminance = |color: Color| {
+        let [r, g, b, _] = color.into_linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let bg = luminance(skin::over(background, base));
+    let fg = luminance(skin::over(foreground, background));
+    if (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) < 4.5 {
+        card.text_color = Some(if bg > 0.179 {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        });
     }
+    card
 }

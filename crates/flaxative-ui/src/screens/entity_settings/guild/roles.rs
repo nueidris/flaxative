@@ -144,6 +144,10 @@ pub enum Message {
     Color(u32),
     Hoist(bool),
     Mentionable(bool),
+    /// Include or remove this role from a member-selectable section.
+    ToggleSelfAssignable(bool),
+    /// Edit the verified advanced section configuration as one staged replacement.
+    SelfAssignableSections(Vec<fluxer_proto::models::SelfAssignableRoleSectionUpdate>),
     /// The editor's "Delete role": asks first.
     Delete,
     /// A permission switch of the editor (Server administration 26).
@@ -233,6 +237,20 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
             mentionable: Some(mentionable),
             ..RoleEdit::default()
         }),
+        Message::ToggleSelfAssignable(allow) => {
+            if editor.is_some_and(|editor| editor.can_edit_self_assignable) {
+                role_action(RoleAction::SetSelfAssignable(allow))
+            } else {
+                Vec::new()
+            }
+        }
+        Message::SelfAssignableSections(sections) => {
+            if editor.is_some_and(|editor| editor.can_edit_self_assignable_sections) {
+                role_action(RoleAction::SetSelfAssignableSections(sections))
+            } else {
+                Vec::new()
+            }
+        }
         Message::Delete => match editor {
             Some(editor) if editor.can_delete => role_action(RoleAction::Delete {
                 role_id: editor.role_id,

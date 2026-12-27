@@ -124,20 +124,28 @@ pub enum VoiceFailure {
     /// The channel is end-to-end encrypted and this client did not announce that it can
     /// take part (`VOICE_E2EE_REQUIRED`).
     E2eeRequired,
+    /// The call needs what this client does not have: the FluxerVoice engine, or an
+    /// encryption it was refused for although it announced its own (`VOICE_E2EE_REQUIRED`
+    /// with the experimental setting on).
+    Unsupported,
 }
 
 /// What a join refused with `VOICE_E2EE_REQUIRED` says under "Connection failed".
 pub const E2EE_REQUIRED_MESSAGE: &str = "This channel requires end-to-end encryption, which is \
      experimental in this client. Enable it in Advanced settings.";
 
+/// What [`VoiceFailure::Unsupported`] says under "Connection failed".
+pub const UNSUPPORTED_MESSAGE: &str = "This call uses a voice engine or encryption that this \
+     client does not support yet.";
+
 impl VoiceFailure {
-    /// The explanation shown with "Connection failed", for the failures that have one the
-    /// user can act on; `None` for the others, which show only the status line as the
-    /// original does.
+    /// The explanation shown with "Connection failed", for the failures that have one;
+    /// `None` for the others, which show only the status line as the original does.
     #[must_use]
     pub const fn message(&self) -> Option<&'static str> {
         match self {
             Self::E2eeRequired => Some(E2EE_REQUIRED_MESSAGE),
+            Self::Unsupported => Some(UNSUPPORTED_MESSAGE),
             Self::Timeout | Self::Gateway(_) | Self::Room(_) => None,
         }
     }
@@ -290,7 +298,7 @@ impl Voice {
             CoreEvent::Gateway(event) => {
                 self.on_gateway(machine, event, me, channels, guilds, effects);
             }
-            CoreEvent::GatewayError(error) => self.on_gateway_error(error, effects),
+            CoreEvent::GatewayError(error) => self.on_gateway_error(machine, error, effects),
             CoreEvent::Timer(id) => self.on_timer(*id, effects),
             CoreEvent::Voice(event) => self.on_room(machine, event, channels, clock, effects),
             _ => {}
@@ -397,7 +405,7 @@ impl Voice {
     /// Whether joining `target` would go over its user limit: the connections in it other
     /// than this client's own reach the limit. A channel the connection is in or heading for
     /// is never full to it.
-    fn is_full(&self, target: VoiceTarget, channels: &Channels) -> bool {
+    pub(crate) fn is_full(&self, target: VoiceTarget, channels: &Channels) -> bool {
         let heading_there = !matches!(
             self.connection,
             VoiceConnection::Idle | VoiceConnection::Failed { .. }
@@ -762,17 +770,21 @@ impl Voice {
         guilds: &Guilds,
         effects: &mut Effects<'_>,
     ) {
-        let VoiceServerUpdate::Sfu {
-            token,
-            endpoint,
-            connection_id,
-            guild_id: _,
-            channel_id,
-            e2ee_key,
-        } = update
-        else {
-            tracing::debug!("ignoring a peer-to-peer voice server update");
-            return;
+        let (connection_id, channel_id) = match update {
+            VoiceServerUpdate::Sfu {
+                connection_id,
+                channel_id,
+                ..
+            }
+            | VoiceServerUpdate::FluxerVoice {
+                connection_id,
+                channel_id,
+                ..
+            } => (connection_id, channel_id),
+            VoiceServerUpdate::P2p => {
+                tracing::debug!("ignoring a peer-to-peer voice server update");
+                return;
+            }
         };
         let target = match &self.connection {
             VoiceConnection::AwaitingServer {
@@ -825,6 +837,32 @@ impl Voice {
                 tracing::debug!("ignoring a voice server update outside a connection");
                 return;
             }
+        };
+
+        let VoiceServerUpdate::Sfu {
+            token,
+            endpoint,
+            e2ee_key,
+            ..
+        } = update
+        else {
+            tracing::warn!("the call is on a voice engine this client does not support");
+            // Holds the server's connection id, so that closing gives the connection back.
+            self.connection = VoiceConnection::Connecting {
+                target,
+                connection_id: connection_id.clone(),
+                endpoint: String::new(),
+            };
+            self.fail(
+                VoiceFailure::Unsupported,
+                Close {
+                    leave_room: true,
+                    tell_gateway: true,
+                    chime: true,
+                },
+                effects,
+            );
+            return;
         };
 
         // The original's self-join chime: when the room of a fresh join is joined, never for
@@ -945,11 +983,18 @@ impl Voice {
         }
     }
 
-    fn on_gateway_error(&mut self, error: &GatewayError, effects: &mut Effects<'_>) {
-        let reason = if error.code == GatewayErrorCode::VoiceE2eeRequired {
-            VoiceFailure::E2eeRequired
-        } else {
-            VoiceFailure::Gateway(error.code.clone())
+    fn on_gateway_error(
+        &mut self,
+        machine: &MachineVoice,
+        error: &GatewayError,
+        effects: &mut Effects<'_>,
+    ) {
+        let reason = match &error.code {
+            GatewayErrorCode::VoiceE2eeRequired if machine.settings.experimental_e2ee => {
+                VoiceFailure::Unsupported
+            }
+            GatewayErrorCode::VoiceE2eeRequired => VoiceFailure::E2eeRequired,
+            code => VoiceFailure::Gateway(code.clone()),
         };
         let silent = error.code == GatewayErrorCode::VoicePermissionDenied;
         match &self.connection {

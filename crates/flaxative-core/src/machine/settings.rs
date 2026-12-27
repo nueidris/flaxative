@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::chat::search::RecentSearches;
 use crate::chat::{ChatSettings, ForumFilters, LocalChatSettings, MediaVolume, PlaybackRates};
 use crate::client::AccountKey;
+use crate::desktop_tabs::DesktopTabs;
 use crate::games::GamesSettings;
 use crate::overlay::OverlaySettings;
 use crate::persist::{
@@ -44,6 +45,7 @@ pub struct MachineSettings {
     pub installation_id: Uuid,
     pub sidebar_width: u16,
     pub window: WindowSettings,
+    pub desktop_tabs: Box<DesktopTabs>,
     pub notifications_enabled: bool,
     pub status_api: StatusApiSettings,
     pub voice: LocalVoiceState,
@@ -138,6 +140,7 @@ impl LocalSettings {
             installation_id,
             sidebar_width,
             window,
+            desktop_tabs,
             notifications_enabled,
             status_api,
             voice,
@@ -177,6 +180,7 @@ impl LocalSettings {
             installation_id,
             sidebar_width,
             window,
+            desktop_tabs,
             notifications_enabled,
             status_api,
             voice,
@@ -225,6 +229,7 @@ impl LocalSettings {
             installation_id,
             sidebar_width,
             window,
+            desktop_tabs,
             notifications_enabled,
             status_api,
             voice,
@@ -268,6 +273,7 @@ impl LocalSettings {
             installation_id,
             sidebar_width,
             window,
+            desktop_tabs,
             notifications_enabled,
             status_api,
             voice,
@@ -421,6 +427,11 @@ mod tests {
             },
             sidebar_width: Machine => |s: &mut LocalSettings| s.sidebar_width += 1,
             window: Machine => |s: &mut LocalSettings| s.window.maximized = !s.window.maximized,
+            desktop_tabs: Machine => |s: &mut LocalSettings| {
+                let left = s.desktop_tabs.open(AccountKey::FIRST, Snowflake(10)).unwrap();
+                let right = s.desktop_tabs.open(AccountKey::FIRST, Snowflake(11)).unwrap();
+                s.desktop_tabs.open_split(left, right);
+            },
             notifications_enabled: Machine => |s: &mut LocalSettings| {
                 s.notifications_enabled = !s.notifications_enabled;
             },
@@ -609,6 +620,32 @@ mod tests {
     }
 
     #[test]
+    fn smooth_scrolling_defaults_on_and_round_trips_independently_of_reduced_motion() {
+        let mut settings = fresh();
+        assert!(settings.accessibility.smooth_scrolling);
+        let key = "smooth_scrolling";
+        assert!(
+            !settings
+                .accessibility
+                .stored()
+                .iter()
+                .any(|(name, _)| *name == key)
+        );
+        settings.accessibility.smooth_scrolling = false;
+        let (machine, account) = settings.clone().split();
+        assert_eq!(account, fresh().split().1);
+        assert_eq!(LocalSettings::join(machine, account), settings);
+        let mut restored = read_accessibility(settings.accessibility.stored());
+        assert!(!restored.smooth_scrolling);
+        assert!(restored.sync_reduced_motion);
+        assert!(!restored.reduced_motion);
+        restored.apply_stored([(key, StoredValue::Int(1))]);
+        assert!(!restored.smooth_scrolling);
+        restored.apply_stored([(key, StoredValue::Bool(true))]);
+        assert_eq!(restored, AccessibilityLocal::default());
+    }
+
+    #[test]
     fn defaults_to_on() {
         assert!(AccessibilityLocal::default().show_member_name_styles);
         let (machine, _) = fresh().split();
@@ -650,8 +687,8 @@ mod tests {
         // A value of another type keeps the setting, as every key of the table.
         let kept = read_accessibility(vec![(NAME_STYLES, StoredValue::Int(0))]);
         assert!(kept.show_member_name_styles);
-        // The key is the table's sixth; "Show community tags" (#1530) the seventh.
-        assert_eq!(AccessibilityKey::ALL.len(), 7);
+        // Name styles is the table's sixth, community tags seventh and smooth scrolling eighth.
+        assert_eq!(AccessibilityKey::ALL.len(), 8);
         assert_eq!(
             AccessibilityKey::parse(NAME_STYLES),
             Some(AccessibilityKey::ShowMemberNameStyles)
@@ -768,6 +805,30 @@ mod tests {
     }
 
     #[test]
+    fn app_font_round_trip_keeps_unknown_and_default_values_safe() {
+        use crate::settings::local::AppFontKind;
+        let mut chosen =
+            read_appearance(vec![("app_font", StoredValue::Text("system".to_owned()))]);
+        assert_eq!(chosen.app_font, AppFontKind::System);
+        assert_eq!(read_appearance(chosen.stored()), chosen);
+        chosen.apply_stored([
+            ("app_font", StoredValue::Text("future".to_owned())),
+            ("app_font", StoredValue::Bool(false)),
+        ]);
+        assert_eq!(chosen.app_font, AppFontKind::System);
+        chosen.apply_stored([("app_font", StoredValue::Text("fluxer_sans".to_owned()))]);
+        assert_eq!(chosen, AppearanceLocal::default());
+        assert!(!chosen.stored().iter().any(|(key, _)| *key == "app_font"));
+
+        let mut settings = fresh();
+        settings.appearance.app_font = AppFontKind::System;
+        let (machine, account) = settings.clone().split();
+        assert_eq!(machine.appearance.app_font, AppFontKind::System);
+        assert_eq!(account, fresh().split().1);
+        assert_eq!(LocalSettings::join(machine, account), settings);
+    }
+
+    #[test]
     fn system_title_bar_is_the_desktops_until_chosen_and_round_trips() {
         use crate::settings::local::AppearanceKey;
 
@@ -806,7 +867,7 @@ mod tests {
         assert_eq!(machine.appearance.system_title_bar, Some(true));
         assert_eq!(account, fresh().split().1);
         assert_eq!(LocalSettings::join(machine, account), settings);
-        assert_eq!(AppearanceKey::ALL.len(), 4);
+        assert_eq!(AppearanceKey::ALL.len(), 5);
         assert_eq!(
             AppearanceKey::parse(SYSTEM_TITLE_BAR),
             Some(AppearanceKey::SystemTitleBar)

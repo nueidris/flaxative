@@ -79,22 +79,24 @@ use super::Message;
 use super::media::{self, Hovered};
 use super::menus;
 use super::model::{MemberGroupModel, MemberListModel, MemberModel, Members};
-use super::status_popout;
+use super::status_popout::{self, fitted_label};
 use crate::Element;
 use crate::cosmetic_fonts::LoadedFonts;
 use crate::theme::fonts::{FONT_MONO, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
-use crate::theme::{DARK, Theme, palette};
+use crate::theme::{DARK, Theme, palette, user_fonts};
 use crate::widgets::game_icon::{self, GameIconSize, GameIconSlot};
 use crate::widgets::inline_flow::measure_text;
 use crate::widgets::keyed_hover::keyed_hover;
+use crate::widgets::panel::panel;
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::tooltip::tooltip_for;
-use crate::widgets::{avatar, flag_banner, nameplate, popout};
+use crate::widgets::{avatar, flag_banner, nameplate, popout, user_tag};
 use flaxative_core::games::groups::{self as play_groups, PlayKey};
 use flaxative_core::games::rules;
 use flaxative_core::menus::UserMenuContext;
 use flaxative_core::presence::ActivityView;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{ChannelType, Snowflake, Timestamp, UserStatus};
 
@@ -594,24 +596,33 @@ pub fn list_metrics<'a>(
     }
 }
 
+/// Width of the themed right sidebar, shared by the member list and server voice chat.
+pub(super) fn panel_width() -> f32 {
+    let native = DARK.layout.member_list_width;
+    crate::theme::view_theme()
+        .skin()
+        .map_or(native, |skin| skin.width(Part::MemberList, native))
+}
+
 /// The list's surface around its `content`: the scrollable (which reports its viewport,
 /// `Message::MemberListScrolled`) with the list's padding, `--layout-member-list-width` wide.
 fn list_frame<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
-    container(
-        scrollable(container(content).padding(LIST_PADDING).width(Fill))
-            .on_scroll(|viewport| {
-                Message::MemberListScrolled(MemberViewport {
-                    offset_y: viewport.absolute_offset().y,
-                    height: viewport.bounds().height,
-                })
+    let width = panel_width();
+    let list = scrollable(container(content).padding(LIST_PADDING).width(Fill))
+        .style(palette::scrollable::fade_idle)
+        .on_scroll(|viewport| {
+            Message::MemberListScrolled(MemberViewport {
+                offset_y: viewport.absolute_offset().y,
+                height: viewport.bounds().height,
             })
-            .width(Fill)
-            .height(Fill),
+        })
+        .width(Fill)
+        .height(Fill);
+    panel(
+        Part::MemberList,
+        palette::container::secondary,
+        container(list).width(width).height(Fill),
     )
-    .width(DARK.layout.member_list_width)
-    .height(Fill)
-    .style(palette::container::secondary)
-    .into()
 }
 
 /// `RoleIcon size={16} decorative` before a hoisted role's label
@@ -1254,6 +1265,7 @@ fn member_row<'a>(
     });
     // The name's font, which the banner's scrim is measured in too ([`text_extent`]).
     let font = name_font(member, fonts);
+    let role_color = member.role_color.map(palette::server_color);
     let name_text = move |shown: String| {
         text(shown)
             .size(NAME_SIZE)
@@ -1261,27 +1273,46 @@ fn member_row<'a>(
             .font(font)
             .wrapping(Wrapping::None)
             .style(move |theme: &Theme| text::Style {
-                color: Some(theme.colors().text_chat.scale_alpha(opacity)),
+                color: Some(
+                    role_color
+                        .unwrap_or(theme.colors().text_chat)
+                        .scale_alpha(opacity),
+                ),
             })
     };
-    // The worn community tag after the name (#1530), before the crown.
+    // The worn community tag after the name (#1530), then a bot's badge, before the crown.
     let chip = row_chip(app, member, media, guild_id, opacity);
     let chip_width = chip
         .as_ref()
         .map(|art| tag_chip::width(art, ChipSize::Dense));
-    let name: Element<'a, Message> = match chip {
-        Some(art) => tag_chip::name_line(
+    let badge = member
+        .bot
+        .then(|| user_tag::view(user_tag::BOT, NAME_LINE_HEIGHT, opacity));
+    let name: Element<'a, Message> = if chip.is_none() && badge.is_none() {
+        name_text(member.name.clone()).into()
+    } else {
+        let kept = bot_badge_room(member.bot);
+        let name = tag_chip::name_line_within(
+            move |room| room - kept,
             member.name.clone(),
             font,
             NAME_SIZE,
             NAME_LINE_HEIGHT,
-            Some(art),
+            chip,
             ChipSize::Dense,
             |theme: &Theme| theme.colors().background_secondary,
             |guild_id, bounds| Message::OpenTagCard { guild_id, bounds },
             move |shown, _| name_text(shown).into(),
-        ),
-        None => name_text(member.name.clone()).into(),
+        );
+        container(
+            row![name]
+                .push(badge)
+                .spacing(user_tag::GAP)
+                .align_y(Center),
+        )
+        .width(Fill)
+        .height(NAME_LINE_HEIGHT)
+        .into()
     };
     let crown = member.owner.then(|| {
         svg(icons::svg(IconName::Crown))
@@ -1315,7 +1346,11 @@ fn member_row<'a>(
         .align_y(Center)
         .into();
 
-    let content = container(content).width(Fill).padding(ROW_PADDING);
+    let hovered = media.is_hovered(Hovered::MemberRow(member.user_id));
+    let content = container(content)
+        .width(Fill)
+        .padding(ROW_PADDING)
+        .style(move |theme: &Theme| palette::container::list_row(theme, false, hovered));
     // The member's banner under the whole row (member cosmetics spec §5.9).
     let banner = member
         .cosmetics
@@ -1329,6 +1364,7 @@ fn member_row<'a>(
         custom: member.custom_status.as_ref(),
         game: block.map(|block| block.name.as_str()),
         chip: chip_width,
+        bot: member.bot,
     };
     // Until the raster is there (its art loading, on its way, or past the cap), and without
     // art, the banner: a row never draws nothing for a flag.
@@ -1376,7 +1412,7 @@ fn member_row<'a>(
     };
 
     let user_id = member.user_id;
-    let row = popout::trigger(content, move |bounds| Message::OpenProfile {
+    let row = popout::profile_trigger(Some(user_id), content, move |bounds| Message::OpenProfile {
         user_id,
         guild_id,
         bounds,
@@ -1492,6 +1528,7 @@ pub fn sample_row<'a, M: 'a>(
         custom: None,
         game: None,
         chip: None,
+        bot: false,
     };
     let size = Size::new(ROW_WIDTH, PLAIN_ROW_HEIGHT);
     // A flag (flag banners, #1528) instead of the banner when there is one.
@@ -1530,6 +1567,17 @@ pub struct TextLines<'a> {
     /// The width of the community tag chip after the name (#1530), when there is one: the
     /// scrim covers it too.
     pub chip: Option<f32>,
+    /// The BOT badge ends the name's line.
+    pub bot: bool,
+}
+
+/// What a bot's badge and its gap take of the name's line.
+fn bot_badge_room(bot: bool) -> f32 {
+    if bot {
+        user_tag::GAP + user_tag::width(user_tag::BOT)
+    } else {
+        0.0
+    }
 }
 
 /// How far a member row's text reaches from the row's left edge ([`TEXT_LEFT`] and its
@@ -1539,7 +1587,8 @@ pub struct TextLines<'a> {
 pub fn text_extent(lines: &TextLines<'_>) -> f32 {
     use status_popout::LINE_SIZE;
     let name = measured(lines.name, lines.name_font, NAME_SIZE)
-        + lines.chip.map_or(0.0, |chip| tag_chip::NAME_GAP + chip);
+        + lines.chip.map_or(0.0, |chip| tag_chip::NAME_GAP + chip)
+        + bot_badge_room(lines.bot);
     let custom = lines.custom.map_or(0.0, |status| {
         let text = status
             .text
@@ -1566,10 +1615,12 @@ fn measured(text: &str, font: Font, size: f32) -> f32 {
     use std::cell::RefCell;
     use std::collections::HashMap;
     const MAX_ENTRIES: usize = 512;
+    type Key = (String, Font, u32, u64);
     thread_local! {
-        static MEASURED: RefCell<HashMap<(String, Font, u32), f32>> = RefCell::new(HashMap::new());
+        static MEASURED: RefCell<HashMap<Key, f32>> = RefCell::new(HashMap::new());
     }
-    let key = (text.to_owned(), font, size.to_bits());
+    let fonts = user_fonts::generation();
+    let key = (text.to_owned(), font, size.to_bits(), fonts);
     if let Some(width) = MEASURED.with(|measured| measured.borrow().get(&key).copied()) {
         return width;
     }
@@ -1780,11 +1831,12 @@ fn game_row<'a>(
             border: border::rounded(GROUP_ROW_RADIUS),
             ..container::Style::default()
         });
-    let content = popout::trigger(content, move |bounds| Message::OpenProfile {
-        user_id,
-        guild_id,
-        bounds,
-    });
+    let content =
+        popout::profile_trigger(Some(user_id), content, move |bounds| Message::OpenProfile {
+            user_id,
+            guild_id,
+            bounds,
+        });
     keyed_hover(
         menus::trigger(
             content,
@@ -1954,7 +2006,7 @@ fn activity_card<'a>(
             border: border::rounded(CARD_RADIUS),
             ..container::Style::default()
         });
-    let card = popout::trigger(card, move |bounds| Message::OpenProfile {
+    let card = popout::profile_trigger(Some(user_id), card, move |bounds| Message::OpenProfile {
         user_id,
         guild_id,
         bounds,
@@ -2025,59 +2077,6 @@ fn row_game_line<'a>(
     .into()
 }
 
-/// `name` cut with an ellipsis to `room` ([`fitted`]) at `size` in `font` on a `line_height`
-/// line, in `color`; cut, with the whole name as its tooltip.
-fn fitted_label<'a>(
-    name: &str,
-    room: f32,
-    size: f32,
-    line_height: f32,
-    font: Font,
-    color: impl Fn(&Theme) -> iced::Color + 'a,
-) -> Element<'a, Message> {
-    let shown = fitted(name, room, size, font);
-    let cut = shown != name;
-    let label = text(shown)
-        .size(size)
-        .line_height(Pixels(line_height))
-        .font(font)
-        .wrapping(Wrapping::None)
-        .style(move |theme: &Theme| text::Style {
-            color: Some(color(theme)),
-        });
-    if cut {
-        tooltip_for(label, name, Position::Top).into()
-    } else {
-        label.into()
-    }
-}
-
-/// `text` cut to `width` at `size` in `font` (`status_popout::ellipsize_in`), remembered per
-/// text, width, size and font: the list is laid out again on every tick, and measuring shapes
-/// the text. A few hundred entries at most (it starts over past that).
-fn fitted(text: &str, width: f32, size: f32, font: Font) -> String {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    const MAX_ENTRIES: usize = 256;
-    type Key = (String, u32, u32, Font);
-    thread_local! {
-        static FITTED: RefCell<HashMap<Key, String>> = RefCell::new(HashMap::new());
-    }
-    let key = (text.to_owned(), width.to_bits(), size.to_bits(), font);
-    if let Some(shown) = FITTED.with(|fitted| fitted.borrow().get(&key).cloned()) {
-        return shown;
-    }
-    let shown = status_popout::ellipsize_in(text, width.max(0.0), size, font);
-    FITTED.with(|fitted| {
-        let mut fitted = fitted.borrow_mut();
-        if fitted.len() >= MAX_ENTRIES {
-            fitted.clear();
-        }
-        fitted.insert(key, shown.clone());
-    });
-    shown
-}
-
 /// A card's third line: the green controller icon (`status-online`, the theme's success
 /// colour) and, with a start, the running clock in the monospace face.
 fn clock_line<'a>(clock: Option<String>) -> Element<'a, Message> {
@@ -2113,13 +2112,14 @@ fn avatar<'a>(member: &MemberModel, opacity: f32, media: &media::State) -> Eleme
     let offline = matches!(member.status, UserStatus::Offline | UserStatus::Invisible);
     let target = Hovered::Member(member.user_id);
     let source = media.member_avatar(&member.avatar, member.user_id);
+    let hovered = media.is_hovered(Hovered::MemberRow(member.user_id));
     // The web app shows no dot for offline members.
     let presence = (!offline).then(|| member.status.clone());
     mouse_area(avatar::view_faded(
         source,
         AVATAR,
         presence,
-        crate::theme::view_color(|colors| colors.background_secondary),
+        super::dms::row_backdrop(false, hovered),
         opacity,
     ))
     .on_enter(Message::Hover(target))

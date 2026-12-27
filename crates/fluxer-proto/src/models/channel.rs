@@ -61,6 +61,14 @@ pub struct Channel {
         skip_serializing_if = "is_false"
     )]
     pub nsfw: bool,
+    /// Whether members with `SEE_VOTES_ON_ANONYMOUS_POLLS` may see voters on anonymous polls
+    /// sent here. Threads inherit this setting from their parent channel.
+    #[serde(
+        default,
+        deserialize_with = "lenient_default",
+        skip_serializing_if = "is_false"
+    )]
+    pub moderators_see_anonymous_votes: bool,
     /// Slowmode interval in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_per_user: Option<u32>,

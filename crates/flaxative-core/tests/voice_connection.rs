@@ -31,6 +31,8 @@ const VOICE_SERVER_UPDATE: &str =
     include_str!("../../../fixtures/gateway/voice_server_update.json");
 const VOICE_SERVER_UPDATE_P2P: &str =
     include_str!("../../../fixtures/gateway/voice_server_update_p2p.json");
+const VOICE_SERVER_UPDATE_FLUXER_VOICE: &str =
+    include_str!("../../../fixtures/gateway/voice_server_update_fluxer_voice.json");
 const VOICE_GATEWAY_ERROR: &str =
     include_str!("../../../fixtures/gateway/voice_gateway_error.json");
 
@@ -1423,6 +1425,77 @@ fn unusable_endpoint_fails_the_join() {
     // The server made a connection for this client; it is given back.
     assert_eq!(op4(&effects).len(), 1, "{effects:?}");
     assert_eq!(op4(&effects)[0]["connection_id"], json!(MINE));
+}
+
+/// The one op 4 in `effects` gives connection [`MINE`] back, and no room is joined.
+#[track_caller]
+fn assert_given_back(effects: &[Effect]) {
+    let sent = op4(effects);
+    assert_eq!(sent.len(), 1, "{effects:?}");
+    assert_eq!(sent[0]["channel_id"], Value::Null);
+    assert_eq!(sent[0]["connection_id"], json!(MINE));
+    assert!(
+        !voice_commands(effects)
+            .iter()
+            .any(|command| matches!(command, VoiceCommand::Connect { .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_fluxer_voice_call_fails_the_join_without_reaching_livekit() {
+    let mut app = ready_app();
+    let effects = join(&mut app, HANGOUT_TARGET);
+    // The client never claims the engine.
+    assert_eq!(op4(&effects)[0].get("fluxer_voice"), None);
+
+    let effects = server_update(&mut app, payload(VOICE_SERVER_UPDATE_FLUXER_VOICE));
+    assert_eq!(
+        failure(&app),
+        Some((HANGOUT_TARGET, VoiceFailure::Unsupported))
+    );
+    assert_given_back(&effects);
+    assert!(voice_commands(&effects).is_empty(), "{effects:?}");
+    assert!(chimes(&effects).is_empty(), "{effects:?}");
+
+    // Trying again when the call is on LiveKit works as ever.
+    user(&mut app, UserAction::RetryVoice);
+    server_update(&mut app, payload(VOICE_SERVER_UPDATE));
+    room(&mut app, VoiceEvent::Connected);
+    assert_connected(&app, HANGOUT_TARGET);
+}
+
+#[test]
+fn a_live_call_that_goes_to_fluxer_voice_is_left() {
+    // Another connection's update is not this client's business.
+    let mut app = connected_app();
+    let mut d = payload(VOICE_SERVER_UPDATE_FLUXER_VOICE);
+    d["connection_id"] = json!(THEIRS);
+    let effects = server_update(&mut app, d);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_connected(&app, HANGOUT_TARGET);
+
+    let effects = server_update(&mut app, payload(VOICE_SERVER_UPDATE_FLUXER_VOICE));
+    assert_eq!(
+        failure(&app),
+        Some((HANGOUT_TARGET, VoiceFailure::Unsupported))
+    );
+    assert_given_back(&effects);
+    assert_eq!(disconnects(&effects), 1, "{effects:?}");
+    assert_eq!(chimes(&effects), [Chime::VoiceDisconnect]);
+
+    // A move answered with the new engine leaves the old room too.
+    let mut app = connected_app();
+    join(&mut app, STAGE_TARGET);
+    let mut d = payload(VOICE_SERVER_UPDATE_FLUXER_VOICE);
+    d["channel_id"] = json!(STAGE.0.to_string());
+    let effects = server_update(&mut app, d);
+    assert_eq!(
+        failure(&app),
+        Some((STAGE_TARGET, VoiceFailure::Unsupported))
+    );
+    assert_given_back(&effects);
+    assert_eq!(disconnects(&effects), 1, "{effects:?}");
 }
 
 #[test]

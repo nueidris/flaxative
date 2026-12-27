@@ -39,6 +39,7 @@ use flaxative_core::invites::{
 use flaxative_core::media_urls::user_avatar;
 use flaxative_core::selectors::members::status_of;
 use flaxative_core::selectors::sidebar::{DmAvatar, dm_row, row_icon};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, InviteAction, InviteSettings, UserAction};
 use fluxer_proto::Snowflake;
 use iced::widget::text::{LineHeight, Wrapping};
@@ -52,6 +53,7 @@ use crate::screens::settings::Choice;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::{Theme, palette};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::text_input::{field, input};
 use crate::widgets::{avatar, button as buttons, modal};
 
@@ -768,7 +770,7 @@ fn friends_card<'a>(
     )
     .width(WIDTH)
     .style(modal::card_style)
-    .into()
+    .on_glass(Part::Modal, modal::RADIUS)
 }
 
 /// A row of `RecipientList`: the picture, the name over "Direct message", "Group DM" or the

@@ -225,8 +225,7 @@ fn rows_per_action() {
     );
     assert!(caps(&app, ShortcutAction::PushToTalk).is_empty());
 
-    // The page: Custom shortcuts, Default shortcuts, then the rest of the tab (search,
-    // "Disable built-ins", sync) still to come.
+    // Both working lists remain, followed by a precise notice for the missing controls.
     let panels = settings::model(&app).panels;
     assert!(matches!(panels[0], Panel::Keybinds(_)), "{panels:?}");
     assert!(
@@ -236,7 +235,7 @@ fn rows_per_action() {
     assert_eq!(
         panels[2],
         Panel::Placeholder {
-            section: None,
+            section: Some(keybinds::MISSING_CONTROLS),
             owner: 6
         }
     );
@@ -599,4 +598,90 @@ fn shortcut_opens_page() {
         keybinds::open_page(),
         UserAction::OpenSettings(Some(SettingsTab::Keybinds))
     ));
+}
+
+fn query(text: &str) -> keybinds::Query {
+    keybinds::Query::new(text.to_owned())
+}
+
+fn found(app: &App, text: &str) -> Vec<&'static str> {
+    custom(app)
+        .matching(&query(text))
+        .rows
+        .iter()
+        .map(|row| row.label)
+        .collect()
+}
+
+#[test]
+fn disable_builtins_switch() {
+    let mut app = keybinds_tab();
+    let listed = defaults(&app);
+    assert!(!custom(&app).builtins_disabled);
+    keybind(
+        &mut app,
+        keybinds::Message::Record(ShortcutAction::PushToTalk),
+    );
+    let f8 = combo(capture(&[press(
+        named(key::Named::F8),
+        key::Code::F8,
+        Modifiers::empty(),
+    )]));
+    keybind(&mut app, keybinds::Message::Captured(f8));
+
+    keybind(&mut app, keybinds::Message::DisableBuiltins(true));
+    assert!(custom(&app).builtins_disabled);
+    assert!(caps(&app, ShortcutAction::ToggleMute).is_empty());
+    assert_eq!(caps(&app, ShortcutAction::PushToTalk), [strings(&["F8"])]);
+    assert_eq!(defaults(&app), listed, "the list of defaults stays");
+
+    keybind(&mut app, keybinds::Message::DisableBuiltins(false));
+    assert_eq!(
+        caps(&app, ShortcutAction::ToggleMute),
+        [strings(&["Ctrl", "Shift", "M"])]
+    );
+}
+
+/// `keybinds_tab/shared.ts`: label, whole combo or key name for the custom list; label or one
+/// cap for the defaults.
+#[test]
+fn search_filters_both_lists() {
+    let app = keybinds_tab();
+    assert_eq!(found(&app, " MUTE "), ["Toggle mute", "Push to mute"]);
+    assert_eq!(found(&app, "ctrl + shift + m"), ["Toggle mute"]);
+    assert_eq!(found(&app, "escape"), ["Decline the incoming call"]);
+    assert!(found(&app, "no such keybind").is_empty());
+    assert_eq!(custom(&app).matching(&query("  ")), custom(&app));
+
+    let listed = defaults(&app);
+    let up = listed.matching(&query("▲"));
+    let communities = up
+        .sections
+        .iter()
+        .flat_map(|section| &section.rows)
+        .find(|row| row.label == "Switch between communities")
+        .expect("its ▲ chord is found");
+    assert_eq!(communities.chords, [strings(&["Ctrl", "Alt", "▲"])]);
+    assert!(
+        listed
+            .matching(&query("ctrl + shift + m"))
+            .sections
+            .is_empty()
+    );
+    assert_eq!(listed.matching(&query("")), listed);
+}
+
+#[test]
+fn search_lasts_while_the_tab_is_open() {
+    let mut app = keybinds_tab();
+    let mut state = settings::State::default();
+    let typed = Message::KeybindSearch(query("zebra"));
+    settings::apply_local(&mut state, &typed);
+    assert_eq!(state.keybind_query, query("zebra"));
+    assert!(!format!("{typed:?} {state:?}").contains("zebra"));
+    let _ = settings::sync(&mut state, &app);
+    assert_eq!(state.keybind_query, query("zebra"));
+    app.apply(CoreEvent::User(UserAction::CloseSettings));
+    let _ = settings::sync(&mut state, &app);
+    assert_eq!(state.keybind_query, keybinds::Query::default());
 }

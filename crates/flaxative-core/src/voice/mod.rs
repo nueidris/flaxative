@@ -39,7 +39,8 @@ pub use camera::{CameraState, LocalPublication};
 pub use codec_advert::CodecAdvertiser;
 pub use confirm::{ConnectionConfirmModal, VoiceConnectionChoice, connection_confirm};
 pub use connection::{
-    E2EE_REQUIRED_MESSAGE, JOIN_TIMEOUT, MovingFrom, VoiceConnection, VoiceFailure, VoiceTarget,
+    E2EE_REQUIRED_MESSAGE, JOIN_TIMEOUT, MovingFrom, UNSUPPORTED_MESSAGE, VoiceConnection,
+    VoiceFailure, VoiceTarget,
 };
 pub use entrance::{
     DEFAULT_ENTRANCE_SOUND_NAME, ENTRANCE_CHIME_DEADLINE, EntranceError, EntranceLibrary,
@@ -63,7 +64,8 @@ pub use port::{
     CaptureCapabilities, CaptureCommand, CaptureConfig, CaptureEvent, CaptureSourceInfo,
     CaptureSources, CaptureTarget, Chime, ClipRef, ClipTag, CodecCap, Degradation, Denoise,
     DenoiseStatus, DeviceId, DisconnectReason, EncodeParams, EncoderBackend, EndReason, GateLevel,
-    GateThreshold, PlaybackSource, ShareId, SourceChoice, SourceKind, TrackSource, VideoCodec,
+    GateThreshold, NotificationSoundPack, PlaybackSource, ShareId, SourceChoice, SourceKind,
+    TrackSource, VideoCodec,
     VoiceCommand, VoiceEvent, WindowHints,
 };
 pub use settings::{
@@ -298,7 +300,10 @@ impl RefusalModal {
     pub fn for_failure(failure: &VoiceFailure) -> Option<Self> {
         match failure {
             VoiceFailure::Gateway(code) => Self::for_code(code),
-            VoiceFailure::Timeout | VoiceFailure::Room(_) | VoiceFailure::E2eeRequired => None,
+            VoiceFailure::Timeout
+            | VoiceFailure::Room(_)
+            | VoiceFailure::E2eeRequired
+            | VoiceFailure::Unsupported => None,
         }
     }
 }

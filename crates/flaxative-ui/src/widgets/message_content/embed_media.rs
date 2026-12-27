@@ -382,7 +382,7 @@ pub(super) fn frame<'a>(handle: Option<Handle>, width: f32, height: f32) -> Elem
             .width(width)
             .height(height)
             .content_fit(ContentFit::Cover)
-            .border_radius(MEDIA_RADIUS)
+            .border_radius(crate::theme::view_corner(MEDIA_RADIUS))
             .into(),
         None => container(space())
             .width(width)

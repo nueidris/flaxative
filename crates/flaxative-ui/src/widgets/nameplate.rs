@@ -145,7 +145,7 @@ pub fn dimming_at(x: f32, width: f32, text_width: f32, dim: f32, scrim: f32) -> 
 /// radius it could take.
 #[must_use]
 pub fn corner_radius(theme: &Theme) -> f32 {
-    theme.tokens().radii.md
+    theme.corner(theme.tokens().radii.md)
 }
 
 /// The quad that covers what lies outside the rounded box of `bounds` and `radius` with

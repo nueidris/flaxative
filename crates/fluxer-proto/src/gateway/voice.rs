@@ -217,13 +217,26 @@ pub enum VoiceServerUpdate {
     /// asked for it in op 4, which this one never does; it is recognised so that it can be
     /// ignored, and carries nothing.
     P2p,
+    /// A call on the FluxerVoice engine (`fluxer_voice: true`), which this client does not
+    /// implement and never says it does in op 4. It is recognised so that its credentials are
+    /// never handed to LiveKit; only what names the call is kept.
+    FluxerVoice {
+        /// The connection the server created, needed to give it back.
+        connection_id: String,
+        /// The guild; `None` for a DM call.
+        guild_id: Option<Snowflake>,
+        /// The voice channel.
+        channel_id: Option<Snowflake>,
+    },
 }
 
 impl VoiceServerUpdate {
-    /// The connection id of the SFU form.
+    /// The connection id the server gave; `None` for the peer-to-peer form.
     pub fn connection_id(&self) -> Option<&str> {
         match self {
-            Self::Sfu { connection_id, .. } => Some(connection_id),
+            Self::Sfu { connection_id, .. } | Self::FluxerVoice { connection_id, .. } => {
+                Some(connection_id)
+            }
             Self::P2p => None,
         }
     }
@@ -249,6 +262,16 @@ impl fmt::Debug for VoiceServerUpdate {
                 .field("e2ee_key", &e2ee_key.as_ref().map(|_| "<redacted>"))
                 .finish(),
             Self::P2p => f.write_str("P2p"),
+            Self::FluxerVoice {
+                connection_id,
+                guild_id,
+                channel_id,
+            } => f
+                .debug_struct("FluxerVoice")
+                .field("connection_id", connection_id)
+                .field("guild_id", guild_id)
+                .field("channel_id", channel_id)
+                .finish(),
         }
     }
 }
@@ -283,6 +306,22 @@ impl PartialEq for VoiceServerUpdate {
                         == other_e2ee_key.as_ref().map(ExposeSecret::expose_secret)
             }
             (Self::P2p, Self::P2p) => true,
+            (
+                Self::FluxerVoice {
+                    connection_id,
+                    guild_id,
+                    channel_id,
+                },
+                Self::FluxerVoice {
+                    connection_id: other_connection_id,
+                    guild_id: other_guild_id,
+                    channel_id: other_channel_id,
+                },
+            ) => {
+                connection_id == other_connection_id
+                    && guild_id == other_guild_id
+                    && channel_id == other_channel_id
+            }
             _ => false,
         }
     }
@@ -290,10 +329,12 @@ impl PartialEq for VoiceServerUpdate {
 
 impl<'de> Deserialize<'de> for VoiceServerUpdate {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// Both forms at once. Deliberately without `Debug`: it holds the secrets in the clear
+        /// All forms at once. Deliberately without `Debug`: it holds the secrets in the clear
         /// until they are wrapped below.
         #[derive(Deserialize)]
         struct Wire {
+            #[serde(default, deserialize_with = "null_to_default")]
+            fluxer_voice: bool,
             #[serde(default, deserialize_with = "null_to_default")]
             p2p: bool,
             #[serde(default)]
@@ -311,6 +352,15 @@ impl<'de> Deserialize<'de> for VoiceServerUpdate {
         }
 
         let wire = Wire::deserialize(deserializer)?;
+        if wire.fluxer_voice {
+            return Ok(Self::FluxerVoice {
+                connection_id: wire
+                    .connection_id
+                    .ok_or_else(|| D::Error::missing_field("connection_id"))?,
+                guild_id: wire.guild_id,
+                channel_id: wire.channel_id,
+            });
+        }
         if wire.p2p {
             return Ok(Self::P2p);
         }

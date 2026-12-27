@@ -35,7 +35,7 @@ use fluxer_proto::limits::LimitConfig;
 use fluxer_proto::models::GifConfig;
 use fluxer_proto::{
     AuthToken, Endpoints, GatewayEvent, LoginResponse, RegisterResponse, SoundboardSound,
-    UserPartial, UserPrivate, UserSettings, WellKnown,
+    SelfAssignableRolesAssignment, UserPartial, UserPrivate, UserSettings, WellKnown,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
@@ -224,6 +224,11 @@ pub struct Session {
     /// next `READY`. While it is not [`SoundboardSupport::Supported`] the client shows and
     /// sends nothing of the soundboard.
     pub soundboard: SoundboardSupport,
+    /// Owner-scoped server assignment for admin self-assignable role setup.
+    pub self_assignable_roles: SelfAssignableRolesEligibility,
+    /// Every outstanding assignment request, including superseded owners, so late failures
+    /// cannot be mistaken for a current account's unrelated unauthorized response.
+    self_assignable_roles_requests: HashMap<EffectId, fluxer_proto::Snowflake>,
     /// `features.soundboard` of the instance's discovery document; `None` when it has no
     /// such key. Forgotten when the instance changes.
     soundboard_advertised: Option<bool>,
@@ -279,6 +284,9 @@ pub struct Session {
     /// ([`WellKnown::stock_community`]), which nobody may delete. Set by discovery,
     /// forgotten when the instance changes.
     pub stock_community: Option<fluxer_proto::Snowflake>,
+    /// The instance gives every user a Personal Notes channel
+    /// ([`WellKnown::personal_notes_enabled`]); `true` until discovery says otherwise.
+    pub personal_notes_enabled: bool,
     /// "Forgot your password?": the page shown, the reset link's step, the new recovery key
     /// and the outcome of the last attempt (#1350).
     pub recovery: Recovery,
@@ -291,6 +299,39 @@ pub struct Session {
     /// The instance each recent start was sent to, by serial (at most
     /// [`RECENT_STARTS`]): a late answer is withdrawn only on its own instance.
     browser_starts: Vec<(u64, Url)>,
+}
+
+/// Read-only account rollout state from authenticated `GET /experiments`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelfAssignableRolesEligibility {
+    #[default]
+    Unknown,
+    Loading { owner_id: fluxer_proto::Snowflake, request_id: EffectId },
+    Failed { owner_id: fluxer_proto::Snowflake },
+    Missing { owner_id: fluxer_proto::Snowflake },
+    Disabled { owner_id: fluxer_proto::Snowflake },
+    Enabled { owner_id: fluxer_proto::Snowflake, user_assigned: bool },
+}
+
+impl SelfAssignableRolesEligibility {
+    fn owner_id(self) -> Option<fluxer_proto::Snowflake> {
+        match self {
+            Self::Unknown => None,
+            Self::Loading { owner_id, .. }
+            | Self::Failed { owner_id }
+            | Self::Missing { owner_id }
+            | Self::Disabled { owner_id }
+            | Self::Enabled { owner_id, .. } => Some(owner_id),
+        }
+    }
+
+    fn active_for(self, owner_id: fluxer_proto::Snowflake, guild_feature: bool) -> bool {
+        match self {
+            Self::Enabled { owner_id: assigned_owner, user_assigned }
+                if owner_id == assigned_owner => user_assigned || guild_feature,
+            _ => false,
+        }
+    }
 }
 
 /// How many recent browser sign-in starts a session remembers the instance of.
@@ -360,6 +401,8 @@ impl Session {
             unread_counts_advertised: false,
             unread_session: None,
             soundboard: SoundboardSupport::Unknown,
+            self_assignable_roles: SelfAssignableRolesEligibility::Unknown,
+            self_assignable_roles_requests: HashMap::new(),
             soundboard_advertised: None,
             soundboard_probe: None,
             probe_serial: 0,
@@ -379,6 +422,7 @@ impl Session {
             interaction_tier_enforced: false,
             guidelines: None,
             stock_community: None,
+            personal_notes_enabled: true,
             recovery: Recovery::default(),
             browser: BrowserSignIn::default(),
             browser_serial: 0,
@@ -604,6 +648,16 @@ impl Session {
         }
     }
 
+    /// The canonical admin setup gate: the instance experiment must be enabled, then the
+    /// account assignment or the guild feature grants eligibility. Unknown and stale owners
+    /// fail closed. Member-side role picking intentionally does not call this method.
+    #[must_use]
+    pub fn self_assignable_roles_admin_active(&self, guild_feature: bool) -> bool {
+        self.user().is_some_and(|user| {
+            self.self_assignable_roles.active_for(user.id, guild_feature)
+        })
+    }
+
     /// The signed-in account's traits (`premium`, ...), as the limit rules match them
     /// (`LimitContext.build`); none while signed out.
     #[must_use]
@@ -733,6 +787,7 @@ impl Session {
         self.interaction_tier_enforced = false;
         self.guidelines = None;
         self.stock_community = None;
+        self.personal_notes_enabled = true;
         self.registration.policy = None;
         // A registration link's code is the instance's (#1550).
         self.registration.link = None;
@@ -922,6 +977,7 @@ impl Session {
                     .and_then(|value| value.as_str())
                     == Some("enforced");
                 self.stock_community = well_known.stock_community();
+                self.personal_notes_enabled = well_known.personal_notes_enabled();
                 if let Some(form) = self.registration.form.take() {
                     self.log_out(None);
                     self.send_registration(form, effects);
@@ -1187,6 +1243,36 @@ impl Session {
                     self.finish_restore(token, me, effects);
                 }
             }
+            ApiResult::ExperimentAssignments { request_id, owner_id, response } => {
+                let Some(sent_owner) = self.self_assignable_roles_requests.remove(request_id) else {
+                    return;
+                };
+                let expected = matches!(
+                    self.self_assignable_roles,
+                    SelfAssignableRolesEligibility::Loading {
+                        owner_id: expected_owner,
+                        request_id: expected_request,
+                    } if expected_owner == *owner_id && expected_request == *request_id
+                );
+                if sent_owner != *owner_id
+                    || !expected
+                    || self.user().map(|user| user.id) != Some(*owner_id)
+                {
+                    return;
+                }
+                self.self_assignable_roles = match response.assignments.self_assignable_roles {
+                    None => SelfAssignableRolesEligibility::Missing { owner_id: *owner_id },
+                    Some(SelfAssignableRolesAssignment { experiment_enabled: false, .. }) => {
+                        SelfAssignableRolesEligibility::Disabled { owner_id: *owner_id }
+                    }
+                    Some(SelfAssignableRolesAssignment { enabled, experiment_enabled: true }) => {
+                        SelfAssignableRolesEligibility::Enabled {
+                            owner_id: *owner_id,
+                            user_assigned: enabled,
+                        }
+                    }
+                };
+            }
             // The profile save's answer is the user as changed (Profile plan, Task 3).
             // Disabling or deleting the account revokes every session (Settings spec §8.6):
             // signed out by the server, as after "Log out" without its request.
@@ -1208,6 +1294,22 @@ impl Session {
     }
 
     fn on_failed(&mut self, id: EffectId, error: &CoreError, effects: &mut Effects<'_>) {
+        if let Some(owner_id) = self.self_assignable_roles_requests.remove(&id) {
+            if let SelfAssignableRolesEligibility::Loading {
+                owner_id: current_owner,
+                request_id,
+            } = self.self_assignable_roles
+                && current_owner == owner_id
+                && request_id == id
+                && self.user().map(|user| user.id) == Some(owner_id)
+            {
+                self.self_assignable_roles = SelfAssignableRolesEligibility::Failed { owner_id };
+                if *error == CoreError::Unauthorized {
+                    self.expire(effects);
+                }
+            }
+            return;
+        }
         if self.soundboard_probe.is_some_and(|(probe, _)| probe == id) {
             self.soundboard_probe = None;
             // An instance without the route answers 404 with the API's own `NOT_FOUND`
@@ -1313,8 +1415,10 @@ impl Session {
     fn on_gateway(&mut self, event: &GatewayEvent, effects: &mut Effects<'_>) {
         match event {
             GatewayEvent::Ready(ready) => {
+                let mut owner_id = None;
                 if let Auth::LoggedIn { user, .. } = &mut self.auth {
                     replace_keeping_tag(user, &ready.user);
+                    owner_id = Some(ready.user.id);
                     self.user_settings = Some(ready.user_settings.clone());
                     self.presence_activities = ready.presence_activities();
                     self.member_cosmetics = ready.member_cosmetics();
@@ -1335,6 +1439,9 @@ impl Session {
                     self.unread_counts = ready.unread_counts();
                     self.unread_session = self.unread_counts.then(|| ready.session_id.clone());
                     self.decide_soundboard(effects);
+                }
+                if let Some(owner_id) = owner_id {
+                    self.fetch_self_assignable_roles(owner_id, effects);
                 }
             }
             GatewayEvent::UserUpdate(updated) => {
@@ -1382,6 +1489,22 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn fetch_self_assignable_roles(
+        &mut self,
+        owner_id: fluxer_proto::Snowflake,
+        effects: &mut Effects<'_>,
+    ) {
+        if self.self_assignable_roles.owner_id() == Some(owner_id) {
+            return;
+        }
+        let request_id = effects.api(ApiRequest::FetchExperimentAssignments { owner_id });
+        self.self_assignable_roles_requests.insert(request_id, owner_id);
+        self.self_assignable_roles = SelfAssignableRolesEligibility::Loading {
+            owner_id,
+            request_id,
+        };
     }
 
     /// The user joined voice (a channel or a call): while it is still unknown whether the
@@ -1964,6 +2087,7 @@ impl Session {
     /// URL is unusable (server data must not panic the client, and a token that cannot be
     /// used is not kept).
     fn finish_login(&mut self, auth_token: &AuthToken, effects: &mut Effects<'_>) {
+        self.self_assignable_roles = SelfAssignableRolesEligibility::Unknown;
         let Some((endpoints, url)) = self.gateway_endpoint() else {
             return;
         };
@@ -1996,6 +2120,7 @@ impl Session {
     /// already in the keyring (and stays there if the gateway URL is unusable: that is the
     /// instance's fault, not the token's).
     fn finish_restore(&mut self, token: SecretString, me: &UserPrivate, effects: &mut Effects<'_>) {
+        self.self_assignable_roles = SelfAssignableRolesEligibility::Unknown;
         let Some((endpoints, url)) = self.gateway_endpoint() else {
             return;
         };
@@ -2045,6 +2170,7 @@ impl Session {
 
     fn log_out(&mut self, error: Option<AuthError>) {
         self.auth = Auth::LoggedOut { error };
+        self.self_assignable_roles = SelfAssignableRolesEligibility::Unknown;
         self.user_settings = None;
         self.presence_activities = false;
         self.member_cosmetics = false;
@@ -2170,4 +2296,34 @@ fn contacts_the_instance(action: &UserAction) -> bool {
             | UserAction::Recovery(_)
             | UserAction::BrowserSignIn(BrowserAction::Start { .. })
     )
+}
+
+#[cfg(test)]
+mod self_assignable_roles_eligibility_tests {
+    use super::SelfAssignableRolesEligibility as Gate;
+    use crate::ids::EffectId;
+    use fluxer_proto::Snowflake;
+
+    const OWNER: Snowflake = Snowflake(10);
+    const OTHER: Snowflake = Snowflake(11);
+
+    #[test]
+    fn unknown_pending_failed_missing_and_disabled_all_fail_closed() {
+        assert!(!Gate::Unknown.active_for(OWNER, true));
+        assert!(!Gate::Loading { owner_id: OWNER, request_id: EffectId(1) }.active_for(OWNER, true));
+        assert!(!Gate::Failed { owner_id: OWNER }.active_for(OWNER, true));
+        assert!(!Gate::Missing { owner_id: OWNER }.active_for(OWNER, true));
+        assert!(!Gate::Disabled { owner_id: OWNER }.active_for(OWNER, true));
+    }
+
+    #[test]
+    fn enabled_gate_matches_owner_and_allows_assignment_or_guild_feature() {
+        let assigned = Gate::Enabled { owner_id: OWNER, user_assigned: true };
+        assert!(assigned.active_for(OWNER, false));
+        assert!(!assigned.active_for(OTHER, true));
+
+        let feature_eligible = Gate::Enabled { owner_id: OWNER, user_assigned: false };
+        assert!(feature_eligible.active_for(OWNER, true));
+        assert!(!feature_eligible.active_for(OWNER, false));
+    }
 }

@@ -119,6 +119,184 @@ fn item(app: &App, id: Snowflake) -> main::ChannelItem {
 }
 
 #[test]
+fn guild_typing_rows_follow_synced_modes_and_expiry() {
+    use flaxative_core::settings::{PrefsChange, SettingsAction};
+    use fluxer_proto::prefs::{ChannelTypingMode, SyncedPreferences};
+    let mut app = guild_app();
+    // The base guild already contains a channel called releases. Give NEWS an
+    // unambiguous label so the screenshot crop cannot select the wrong channel.
+    let mut news = serde_json::to_value(&app.channels.by_id[&NEWS]).expect("json");
+    news["name"] = json!("typing-fixture-news");
+    app.apply(CoreEvent::Gateway(
+        GatewayEvent::from_dispatch("CHANNEL_UPDATE", news).expect("a channel"),
+    ));
+    let ada = Snowflake(common::ADA);
+    if flaxative_core::notif_settings::is_collapsed(&app, LOBBY) {
+        user(&mut app, UserAction::ToggleCategory { channel_id: LOBBY });
+    }
+    // A known synthetic user not referenced by any other surface isolates image demand.
+    let typer = Snowflake(1_554_245_923_565_994_998);
+    let mut partial = app.users.get(ada).expect("known Ada").clone();
+    partial.id = typer;
+    partial.avatar = Some("0123456789abcdef0123456789abcdef".to_owned());
+    app.users.by_id.insert(typer, partial);
+    let mode = |app: &mut App, mode: ChannelTypingMode| {
+        let mut prefs = SyncedPreferences::default();
+        prefs.accessibility.channel_typing_indicator_mode = mode.into();
+        let mut settings = app
+            .user_settings
+            .queue
+            .settings()
+            .expect("settings")
+            .clone();
+        settings.apply(&fluxer_proto::models::UserSettingsPatch {
+            synced_preferences: Some(Some(prefs.encode())),
+            ..Default::default()
+        });
+        app.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+            settings,
+        )));
+    };
+    let start = |app: &mut App, user_id| {
+        app.apply(CoreEvent::Gateway(GatewayEvent::TypingStart {
+            channel_id: NEWS,
+            user_id,
+            timestamp: 1_794_492_130,
+            guild_id: Some(GUILD),
+        }))
+    };
+    assert!(item(&app, NEWS).typing.is_none());
+    let _ = start(&mut app, ME);
+    assert!(
+        flaxative_core::typing_users(&app, NEWS).is_empty(),
+        "own typing is ignored"
+    );
+    let _ = start(&mut app, Snowflake(999));
+    assert!(
+        item(&app, NEWS).typing.is_none(),
+        "unknown users are not presentable"
+    );
+    let _first_expiry = start(&mut app, typer)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Schedule { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("gateway expiry timer");
+    let shown = item(&app, NEWS).typing.expect("avatars by default");
+    assert_eq!(shown.avatars.len(), 1);
+    let flaxative_core::Avatar::Remote(image) = &shown.avatars[0] else {
+        panic!("fixture avatar");
+    };
+    let local = Local::default();
+    let (still, _) = main::media::wanted(&main::model(&app), &app, &local);
+    assert!(still.contains(&image.still));
+    // Actual row draws from the same model. The dots-only and hidden modes make no avatar demand.
+    let mut harness = Harness::new();
+    let mut row_pixels = Vec::new();
+    let channel_name = item(&app, NEWS).name;
+    for choice in [
+        ChannelTypingMode::IndicatorOnly,
+        ChannelTypingMode::Hidden,
+        ChannelTypingMode::Avatars,
+    ] {
+        mode(&mut app, choice);
+        let actual = main::model(&app);
+        let rail = main::RailModel::solo(&app);
+        let mut frame = harness.frame(main::view(&actual, &rail, &local, &app));
+        let bounds = harness
+            .placed_texts(&mut frame)
+            .into_iter()
+            .find(|(label, _)| label == &channel_name)
+            .expect("the typing channel is drawn")
+            .1;
+        let pixels = harness.draw(&frame, Point::ORIGIN, "channel_typing_mode");
+        // Capture the actual sidebar row from its label to the right edge.
+        let sidebar_right = f32::from(actual.sidebar.width) + 72.0;
+        let mut crop = Vec::new();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "fixture row lies inside viewport"
+        )]
+        for y in bounds.y.floor() as usize..(bounds.y + bounds.height).ceil() as usize {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "fixture row lies inside viewport"
+            )]
+            for x in bounds.x.floor() as usize..sidebar_right.floor() as usize {
+                crop.extend(headless::pixel(&pixels, x, y));
+            }
+        }
+        row_pixels.push(crop);
+        let (still, _) = main::media::wanted(&actual, &app, &local);
+        assert_eq!(
+            still.contains(&image.still),
+            choice == ChannelTypingMode::Avatars
+        );
+        let typing = item(&app, NEWS).typing;
+        match choice {
+            ChannelTypingMode::IndicatorOnly => assert!(typing.expect("dots").avatars.is_empty()),
+            ChannelTypingMode::Hidden => assert!(typing.is_none()),
+            ChannelTypingMode::Avatars => assert_eq!(typing.expect("avatars").avatars.len(), 1),
+        }
+    }
+    assert_ne!(
+        row_pixels[0], row_pixels[1],
+        "dots-only and hidden draw different channel rows"
+    );
+    assert_ne!(
+        row_pixels[0], row_pixels[2],
+        "avatars and dots-only draw different channel rows"
+    );
+    let _ = app.apply(CoreEvent::User(UserAction::Settings(
+        SettingsAction::WritePrefs(vec![PrefsChange::ChannelTypingIndicatorMode(
+            ChannelTypingMode::Hidden,
+        )]),
+    )));
+    assert!(
+        item(&app, NEWS).typing.is_none(),
+        "optimistic write affects the row"
+    );
+    // Use fresh settings for subsequent gateway/expiry checks (not an outstanding local write).
+    let mut app = guild_app();
+    let expiry = start(&mut app, ada)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Schedule { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("second gateway expiry");
+    user(&mut app, UserAction::SelectChannel(NEWS));
+    assert!(
+        item(&app, NEWS).typing.is_none(),
+        "selected rows never show the sidebar indicator"
+    );
+    assert!(
+        !flaxative_core::typing_users(&app, NEWS).is_empty(),
+        "composer state unaffected"
+    );
+    user(&mut app, UserAction::SelectChannel(GENERAL));
+    assert!(item(&app, NEWS).typing.is_some());
+    app.apply(CoreEvent::Timer(expiry));
+    assert!(item(&app, NEWS).typing.is_none());
+    let _ = start(&mut app, ada);
+    let blocked = GatewayEvent::from_dispatch(
+        "RELATIONSHIP_ADD",
+        json!({
+            "id": ada.to_string(), "type": 2,
+        }),
+    )
+    .expect("blocked relationship");
+    app.apply(CoreEvent::Gateway(blocked));
+    assert!(
+        item(&app, NEWS).typing.is_none(),
+        "blocked users do not appear"
+    );
+}
+
+#[test]
 fn icon_for_every_channel_type() {
     let table = [
         (ChannelIcon::Text, IconName::TextChannel),
@@ -436,7 +614,7 @@ fn markdown_and_embed_links_go_through_warning() {
 
 #[test]
 fn notes_entry_first_with_fill_icon() {
-    // The `textchat` READY sends the notes channel; without it there is no entry.
+    // The entry is the store's notes channel; without it there is no entry.
     let mut app = notes_app();
     let mut gone: Value = serde_json::from_str(CHANNEL_NOTES).expect("notes fixture");
     gone["id"] = json!(ME.to_string());
@@ -446,7 +624,7 @@ fn notes_entry_first_with_fill_icon() {
     assert_eq!(
         main::model(&app).sidebar.notes,
         None,
-        "only when the server sends it"
+        "only while the store has the channel"
     );
 
     let app = notes_app();
@@ -465,13 +643,40 @@ fn notes_entry_first_with_fill_icon() {
     // messages"; a click opens the notes, a right click its menu.
     let local = Local::default();
     let mut harness = Harness::new();
-    let mut frame = harness.frame(dms::list(&rows, Some(&entry), None, &local.media, None));
+    let long_list = rows.iter().cycle().take(100).cloned().collect::<Vec<_>>();
+    assert_eq!(long_list.len(), 100);
+    let mut frame = harness.frame(dms::list(
+        &long_list,
+        Some(&entry),
+        None,
+        &local.media,
+        None,
+    ));
     let texts = harness.texts(&mut frame);
     let notes_at = texts.iter().position(|text| text == notes::PERSONAL_NOTES);
     let header_at = texts.iter().position(|text| text == dms::DIRECT_MESSAGES);
     assert!(notes_at.is_some() && notes_at < header_at, "{texts:?}");
     let friends_at = texts.iter().position(|text| text == main::friends::FRIENDS);
     assert!(friends_at < notes_at, "{texts:?}");
+    harness.event(
+        &mut frame,
+        Point::new(100.0, 220.0),
+        &iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -10.0 },
+        }),
+    );
+    // Discrete mouse input now glides. Let the real list settle before checking
+    // that the pinned entry is still clickable above the scrolled rows.
+    let start = std::time::Instant::now();
+    for tick in 0..14 {
+        harness.event(
+            &mut frame,
+            Point::new(100.0, 220.0),
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                start + std::time::Duration::from_millis(16 * tick),
+            )),
+        );
+    }
     let below_friends = notes::ENTRY_TOP + notes::ENTRY_HEIGHT;
     let at = Point::new(
         100.0,
@@ -620,10 +825,10 @@ fn voice_channel_chat_is_text_chat_view() {
     assert_eq!(header::chat_label(true, 3), "Hide chat");
     assert_eq!(header::unread_badge(12), "9+");
 
-    // Chat shown: the channel's full message view and composer under the compact call.
+    // Chat shown: the channel's existing message view and composer beside the live stage.
     let mut local = Local::default();
     local.account.messages.sync(&app);
-    local.call.chat_open = true;
+    local.call.server_voice_chat_open = true;
     let mut harness = Harness::new();
     let mut frame = harness.frame(main::view(
         &model,

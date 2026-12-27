@@ -19,22 +19,25 @@
 //! which the shell keeps ticking through [`countdown`]) takes its place.
 
 use flaxative_core::selectors::thread_panel;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{Snowflake, Timestamp};
 use iced::widget::tooltip::Position;
-use iced::widget::{button, column, container, row, rule, svg};
+use iced::widget::{button, column, container, row, svg};
 use iced::{Center, Fill, Padding, Rectangle};
 
 use super::create;
 use crate::Element;
 use crate::screens::main::composer::{self, ComposerOptions};
+use crate::screens::main::header::{bar_style, framed};
 use crate::screens::main::media;
 use crate::screens::main::messages;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::theme::icons::{self, IconName};
-use crate::theme::{DARK, Theme, palette};
+use crate::theme::{DARK, Theme, palette, view_theme};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
+use crate::widgets::panel::panel;
 use crate::widgets::tooltip::tooltip_for;
 
 /// `THREAD_PANEL_MIN_WIDTH` (`state/ThreadPanelWidth.ts:7-9`).
@@ -251,19 +254,7 @@ fn header<'a, M: Clone + 'a>(
         right: spacing.s4,
         ..Padding::ZERO
     });
-    column![bar, divider()].into()
-}
-
-/// `0.0625rem solid var(--user-area-divider-color)`.
-fn divider<'a, M: 'a>() -> Element<'a, M> {
-    rule::horizontal(1)
-        .style(|theme: &Theme| rule::Style {
-            color: theme.colors().user_area_divider_color,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        })
-        .into()
+    framed(Part::ThreadHeader, bar)
 }
 
 /// A header button (`ChannelHeaderIcon`): muted, bright while hovered.
@@ -300,12 +291,18 @@ pub fn view<'a, M: Clone + 'a>(
     on: impl Fn(Message) -> M + Copy + 'a,
     on_create: impl Fn(create::Message) -> M + 'a,
 ) -> Option<Element<'a, M>> {
+    let skin = view_theme().skin();
+    let under_header = skin
+        .as_ref()
+        .and_then(|skin| skin.margin(Part::ThreadHeader)[2])
+        .unwrap_or(0.0);
     let content: Element<'a, M> =
         if let Some(pane) = state.create.as_ref().filter(|_| create_open(app, state)) {
             column![
                 header(create::NEW_THREAD, None, None, on),
                 create::view_with(app, pane, media.map(|media| &media.previews)).map(on_create),
             ]
+            .spacing(under_header)
             .into()
         } else {
             let panel = model(app)?;
@@ -323,25 +320,25 @@ pub fn view<'a, M: Clone + 'a>(
                 header(&panel.title, Some(panel.header), names.as_ref(), on),
                 chat
             ]
+            .spacing(under_header)
             .into()
         };
     // `.panel { border-inline-start: 0.0625rem solid var(--user-area-divider-color) }`.
-    let border = container(iced::widget::space())
-        .width(1)
-        .height(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().user_area_divider_color.into()),
-            ..container::Style::default()
-        });
-    Some(
-        container(row![border, content])
-            .width(Fill)
+    let outlined = skin.is_some_and(|skin| skin.outlines(Part::ThreadPanel));
+    let border = (!outlined).then(|| {
+        container(iced::widget::space())
+            .width(1)
             .height(Fill)
             .style(|theme: &Theme| container::Style {
-                background: Some(theme.colors().background_secondary_lighter.into()),
-                text_color: Some(theme.colors().text_primary),
+                background: Some(theme.colors().user_area_divider_color.into()),
                 ..container::Style::default()
             })
-            .into(),
-    )
+    });
+    Some(panel(
+        Part::ThreadPanel,
+        bar_style,
+        container(row![].push(border).push(content))
+            .width(Fill)
+            .height(Fill),
+    ))
 }

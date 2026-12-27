@@ -356,13 +356,14 @@ fn call_view_4_matches_golden() {
     assert_matches_golden("call_view_4", &image, DEFAULT_TOLERANCE);
 }
 
-/// The compact call over #Hangout's chat (Voice plan, Task 18).
+/// The full call stage beside #Hangout's chat (#21). The old compact golden must be
+/// regenerated from a real GPU capture; do not substitute an unrelated image.
 #[test]
 #[ignore = "needs a Vulkan adapter; run by `cargo xtask ci` when FLUXER_SCREENSHOT_TESTS=1"]
 fn call_view_compact_matches_golden() {
     let app = in_hangout_call();
     let mut local = local_for(&app);
-    local.call.chat_open = true;
+    local.call.server_voice_chat_open = true;
     let image = render(view(&app, &local), SIZE);
     assert_matches_golden("call_view_compact", &image, DEFAULT_TOLERANCE);
 }
@@ -4219,7 +4220,7 @@ fn inbox_bookmarks_matches_golden() {
         UserAction::OpenInbox(flaxative_core::chat::InboxTab::Bookmarks),
     );
     app.apply(CoreEvent::Api(ApiResult::SavedMessages {
-        before: None,
+        id: app.chat.inbox.loading.expect("a request"),
         items: serde_json::from_str(include_str!("../../../fixtures/rest/saved_messages.json"))
             .expect("saved_messages.json"),
     }));
@@ -19883,6 +19884,8 @@ fn member_list_slots_groups() -> Vec<flaxative_ui::screens::main::MemberGroupMod
         name: name.to_owned(),
         status,
         owner: false,
+        role_color: None,
+        bot: false,
         avatar: flaxative_core::Avatar::Default(flaxative_core::media_urls::default_avatar_index(
             Snowflake(1_554_260_000_000_000_000 + i),
         )),

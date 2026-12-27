@@ -46,6 +46,60 @@ fn listed(app: &App) -> Vec<SettingsTab> {
 }
 
 #[test]
+fn smooth_scrolling_control_is_searchable_and_writes_only_the_device() {
+    use flaxative_core::selectors::settings_pages;
+    use flaxative_core::{Effect, PersistOp};
+    let mut app = common::app_with_history_in_zone(0, Vec::new());
+    user(
+        &mut app,
+        UserAction::OpenSettings(Some(SettingsTab::AdvancedSettings)),
+    );
+    assert!(settings_pages::accessibility_local(&app).smooth_scrolling);
+    assert_eq!(
+        advanced::accessibility_rows(&app),
+        advanced::RowsSection::Accessibility {
+            smooth_scrolling: true,
+            writable: true,
+        }
+    );
+    let index = settings::search::index(&app);
+    assert!(
+        index
+            .iter()
+            .any(|item| item.tab == SettingsTab::AdvancedSettings
+                && item.section.as_deref() == Some(advanced::ACCESSIBILITY)
+                && item.label == advanced::SMOOTH_SCROLLING)
+    );
+    for on in [false, true] {
+        let before = app.user_settings.queue.settings().cloned();
+        let Outcome::Action(action) = settings::update(
+            settings::Message::AdvancedRows(advanced::RowMessage::SmoothScrolling(on)),
+            &app,
+        ) else {
+            panic!("expected local settings action");
+        };
+        let effects = app.apply(CoreEvent::User(action));
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Persist(PersistOp::SaveMachineSettings(saved))
+                if saved.accessibility.smooth_scrolling == on)));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Api {
+                req: flaxative_core::ApiRequest::WriteUserSettings { .. },
+                ..
+            }
+        )));
+        assert_eq!(app.user_settings.queue.settings().cloned(), before);
+        assert_eq!(
+            settings_pages::accessibility_local(&app).smooth_scrolling,
+            on
+        );
+        assert!(settings_pages::accessibility_local(&app).sync_reduced_motion);
+        assert!(!settings_pages::accessibility_local(&app).reduced_motion);
+    }
+}
+
+#[test]
 fn developer_tabs_listed_only_in_developer_mode() {
     let mut app = app_with_history(Vec::new());
     let tabs = listed(&app);
@@ -251,7 +305,13 @@ fn double_click_required_when_set() {
         PrefsChange::VoiceChannelJoinRequiresDoubleClick(true),
     );
     let row = hangout_row(&app);
-    assert_eq!(row.on_press(), Message::SelectChannel(HANGOUT));
+    assert_eq!(
+        row.on_press(),
+        Message::VoiceChannelAction {
+            channel_id: HANGOUT,
+            action: main::VoiceChannelAction::OpenChat
+        }
+    );
     assert_eq!(row.on_double_press(), Some(join()));
     // Once in the channel, neither joins again.
     let app = in_call();

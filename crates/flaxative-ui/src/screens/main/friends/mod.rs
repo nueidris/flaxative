@@ -15,10 +15,11 @@
 //! this module keeps what is typed into "Add friend", the open "More" menu and whether the
 //! page was opened over a selected DM ([`State`]), and draws it ([`list`], [`add`]). The page
 //! shows in place of the channel view while the DMs are selected and no DM is
-//! ([`shown`]); the DM list's "Friends" entry opens it. The "Active now" sidebar is left out
-//! (spec §17 Q7). A row's "More" menu is the store's with "Start video call" after "Start
+//! ([`shown`]); the DM list's "Friends" entry opens it. The "Active now" sidebar uses
+//! sharing-aware voice activity. A row's "More" menu is the store's with "Start video call" after "Start
 //! voice call" ([`more_menu`], Camera plan Task 14).
 
+mod active_now;
 pub mod add;
 pub mod list;
 
@@ -80,6 +81,10 @@ pub enum Message {
     CloseMenu,
     /// A click on a row: the user's profile.
     OpenProfile(Snowflake),
+    /// Open a known Active now room without connecting.
+    OpenActivity(Snowflake),
+    /// Open an already connected room or join it, after a fresh eligibility check.
+    JoinActivity(Snowflake),
     /// A click on a row's community tag chip (#1530): its tag card (`main::update` takes it
     /// before it gets here).
     OpenTagCard {
@@ -184,6 +189,12 @@ pub fn update(state: &mut State, message: Message, app: &App, shift: bool) -> Ve
             guild_id: None,
             tab: ProfileTab::Overview,
         }],
+        Message::OpenActivity(channel) | Message::JoinActivity(channel) => active_now::navigate(
+            state,
+            app,
+            channel,
+            matches!(message, Message::JoinActivity(_)),
+        ),
         Message::Input(text) => {
             state.input = text;
             Vec::new()
@@ -209,7 +220,12 @@ pub fn view<'a>(
     media: &super::media::State,
 ) -> Element<'a, Message> {
     let page = flaxative_core::social::friends_page(app);
-    list::view(app, &page, state, media)
+    let list = list::view(app, &page, state, media);
+    if active_now::visible(app, media.window_width) {
+        iced::widget::row![list, active_now::view(app, media)].into()
+    } else {
+        list
+    }
 }
 
 /// The "More" menu of `user_id`'s row (`FriendListItem.tsx:206-216`): the store's
@@ -272,16 +288,25 @@ pub fn over<'a, M: Clone + 'a>(
 
 /// The avatars the page shows, for `media::wanted`.
 #[must_use]
-pub fn avatars(app: &App, state: &State) -> Vec<flaxative_core::Avatar> {
+pub fn avatars(app: &App, state: &State, window_width: Option<f32>) -> Vec<flaxative_core::Avatar> {
     if !shown(app, state) {
         return Vec::new();
     }
-    flaxative_core::social::friends_page(app)
+    let mut avatars: Vec<_> = flaxative_core::social::friends_page(app)
         .sections
         .into_iter()
         .flat_map(|section| section.rows)
         .map(|row| row.avatar)
-        .collect()
+        .collect();
+    if active_now::visible(app, window_width) {
+        avatars.extend(active_now::avatars(app));
+    }
+    avatars
+}
+
+/// Does the active-now sidebar need images at this window width?
+pub(crate) fn active_now_visible(app: &App, state: &State, window_width: Option<f32>) -> bool {
+    shown(app, state) && active_now::visible(app, window_width)
 }
 
 /// The rows of `model` for `widgets::context_menu`, each sending what `on_item` makes of

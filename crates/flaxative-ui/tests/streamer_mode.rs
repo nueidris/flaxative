@@ -725,9 +725,9 @@ fn tray_and_title_carry_no_name() {
         window_title(&app, DEV)
     );
     streaming(&mut app, true);
-    assert_eq!(window_title(&app, DEV), "Flaxative dev 5817ae6c0d1e");
+    assert_eq!(window_title(&app, DEV), "Aurora dev 5817ae6c0d1e");
     user(&mut app, UserAction::SelectChannel(WEEKEND));
-    assert_eq!(window_title(&app, DEV), "Flaxative dev 5817ae6c0d1e");
+    assert_eq!(window_title(&app, DEV), "Aurora dev 5817ae6c0d1e");
     // A community's channel is not a person's: it stays named.
     user(&mut app, UserAction::SelectGuild(Some(GUILD)));
     user(&mut app, UserAction::SelectChannel(GENERAL));

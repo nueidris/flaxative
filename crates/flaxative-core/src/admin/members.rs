@@ -79,6 +79,11 @@ pub enum MemberAction {
         user_id: Snowflake,
         role_id: Snowflake,
     },
+    /// A checkbox in the signed-in member's self-assignable role picker.
+    ToggleSelfAssignableRole {
+        guild_id: Snowflake,
+        role_id: Snowflake,
+    },
     /// "Timeout".
     OpenTimeout {
         guild_id: Snowflake,
@@ -456,6 +461,19 @@ pub struct RoleCheck {
     pub enabled: bool,
 }
 
+/// A role offered by one server-configured self-assignable section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfAssignableRoleCheck {
+    pub section_id: Snowflake,
+    pub content: String,
+    pub role: Snowflake,
+    pub name: String,
+    pub description: String,
+    pub color: u32,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
 /// The checkboxes of "Roles ▸" for `user_id` in `guild_id` (`ManageRolesMenuItem`): every
 /// role but @everyone, highest first; empty for a member or guild the store does not know.
 /// Without MANAGE_ROLES every box is disabled (the menus show the read-only list then).
@@ -497,6 +515,116 @@ pub fn roles_menu(app: &App, guild_id: Snowflake, user_id: Snowflake) -> Vec<Rol
             enabled: manage_roles && perms::can_manage_role(app, guild_id, role),
         })
         .collect()
+}
+
+/// The signed-in member's available choices. Sections remain visible when their required-role
+/// gate is unmet, but their choices are disabled. The server remains authoritative for limits.
+#[must_use]
+pub fn self_assignable_roles_menu(
+    app: &App,
+    guild_id: Snowflake,
+    user_id: Snowflake,
+) -> Vec<Vec<SelfAssignableRoleCheck>> {
+    let Some(_) = app.session.user().filter(|me| me.id == user_id) else {
+        return Vec::new();
+    };
+    let Some(record) = app.guilds.by_id.get(&guild_id) else {
+        return Vec::new();
+    };
+    if !record.guild.has_feature(guild_features::SELF_ASSIGNABLE_ROLES_ENABLED) {
+        return Vec::new();
+    }
+    let Some(member) = record.members.get(&user_id) else {
+        return Vec::new();
+    };
+    let pending = &app.admin.member_moderation.roles;
+    record
+        .guild
+        .self_assignable_role_sections
+        .iter()
+        .map(|section| {
+            let eligible = section.required_role_ids.is_empty()
+                || section
+                    .required_role_ids
+                    .iter()
+                    .any(|required| member.roles.contains(required));
+            let pending_choice = (section.max_roles == Some(1))
+                .then(|| pending_for_section(pending, guild_id, user_id, section))
+                .flatten();
+            let single_choice_pending = pending_choice.is_some();
+            let pending_selection = pending_choice.filter(|p| p.add).map(|p| p.role_id);
+            let is_checked = |role_id| {
+                pending_selection.map_or_else(
+                    || has_role(pending, guild_id, user_id, role_id, &member.roles),
+                    |selected| selected == role_id,
+                )
+            };
+            let held = section
+                .roles
+                .iter()
+                .filter(|choice| is_checked(choice.id))
+                .count();
+            section
+                .roles
+                .iter()
+                .filter_map(|choice| {
+                    let role = record.roles.get(&choice.id)?;
+                    let checked = is_checked(choice.id);
+                    let under_limit =
+                        self_assignable_choice_under_limit(checked, section.max_roles, held);
+                    Some(SelfAssignableRoleCheck {
+                        section_id: section.id,
+                        content: section.content.clone(),
+                        role: choice.id,
+                        name: role.name.clone(),
+                        description: choice.description.clone(),
+                        color: role.color,
+                        checked,
+                        // A member must be able to remove a role they already hold even
+                        // after losing a section's required role.
+                        enabled: (eligible || checked)
+                            && under_limit
+                            && !role.managed
+                            && !single_choice_pending,
+                    })
+                })
+                .collect()
+        })
+        .filter(|choices: &Vec<SelfAssignableRoleCheck>| !choices.is_empty())
+        .collect()
+}
+
+fn pending_for_section<'a>(
+    pending: &'a [PendingRole],
+    guild_id: Snowflake,
+    user_id: Snowflake,
+    section: &fluxer_proto::models::SelfAssignableRoleSection,
+) -> Option<&'a PendingRole> {
+    pending.iter().rev().find(|p| {
+        p.guild_id == guild_id && p.user_id == user_id
+            && section.roles.iter().any(|choice| choice.id == p.role_id)
+    })
+}
+
+fn self_assignable_choice_under_limit(checked: bool, max_roles: Option<u32>, held: usize) -> bool {
+    checked || max_roles.is_none_or(|max| max == 1 || held < max as usize)
+}
+
+#[cfg(test)]
+mod self_assignable_role_limit_tests {
+    use super::self_assignable_choice_under_limit;
+
+    #[test]
+    fn single_role_sections_allow_replacement_and_multi_role_sections_keep_the_cap() {
+        assert!(self_assignable_choice_under_limit(false, Some(1), 1));
+        assert!(self_assignable_choice_under_limit(true, Some(1), 1));
+        assert!(self_assignable_choice_under_limit(false, Some(2), 1));
+        assert!(!self_assignable_choice_under_limit(false, Some(2), 2));
+        assert!(self_assignable_choice_under_limit(true, Some(2), 2));
+        assert!(self_assignable_choice_under_limit(false, None, usize::MAX));
+    }
+
+
 }
 
 /// The texts of the "Kick member" and "Remove timeout" confirms (`KickMemberModal.tsx`,
@@ -1920,7 +2048,44 @@ fn on_action(
             guild_id,
             user_id,
             role_id,
-        } => toggle_role(admin, *guild_id, *user_id, *role_id, ctx, effects),
+        } => toggle_role(admin, *guild_id, *user_id, *role_id, false, ctx, effects),
+        MemberAction::ToggleSelfAssignableRole { guild_id, role_id } => {
+            let Some(user_id) = ctx.session.user().map(|user| user.id) else {
+                return;
+            };
+            let Some(record) = ctx.guilds.by_id.get(guild_id) else {
+                return;
+            };
+            let Some(member) = record.members.get(&user_id) else {
+                return;
+            };
+            let adding = !has_role(
+                &admin.member_moderation.roles,
+                *guild_id,
+                user_id,
+                *role_id,
+                &member.roles,
+            );
+            let eligible = record.guild.has_feature(guild_features::SELF_ASSIGNABLE_ROLES_ENABLED)
+                && record.roles.get(role_id).is_some_and(|role| !role.managed)
+                && record.guild.self_assignable_role_sections.iter().any(|section| {
+                    section.roles.iter().any(|choice| choice.id == *role_id)
+                        && (!adding
+                            || section.required_role_ids.is_empty()
+                            || section
+                                .required_role_ids
+                                .iter()
+                                .any(|required| member.roles.contains(required)))
+                });
+            let single_choice_pending = record.guild.self_assignable_role_sections.iter().any(|section| {
+                section.max_roles == Some(1)
+                    && section.roles.iter().any(|choice| choice.id == *role_id)
+                    && pending_for_section(&admin.member_moderation.roles, *guild_id, user_id, section).is_some()
+            });
+            if eligible && !single_choice_pending {
+                toggle_role(admin, *guild_id, user_id, *role_id, true, ctx, effects);
+            }
+        }
         // Server administration 19.
         MemberAction::OpenTransfer { .. } | MemberAction::Transfer { .. } => {}
     }
@@ -1995,6 +2160,7 @@ fn toggle_role(
     guild_id: Snowflake,
     user_id: Snowflake,
     role_id: Snowflake,
+    self_assignable: bool,
     ctx: &AdminCtx<'_>,
     effects: &mut Effects<'_>,
 ) {
@@ -2009,18 +2175,22 @@ fn toggle_role(
     }
     let state = &mut admin.member_moderation;
     let add = !has_role(&state.roles, guild_id, user_id, role_id, &member.roles);
-    let request = if add {
-        ApiRequest::AddMemberRole {
+    let request = if self_assignable && add {
+        ApiRequest::AddOwnMemberRole {
             guild_id,
             user_id,
             role_id,
         }
+    } else if self_assignable {
+        ApiRequest::RemoveOwnMemberRole {
+            guild_id,
+            user_id,
+            role_id,
+        }
+    } else if add {
+        ApiRequest::AddMemberRole { guild_id, user_id, role_id }
     } else {
-        ApiRequest::RemoveMemberRole {
-            guild_id,
-            user_id,
-            role_id,
-        }
+        ApiRequest::RemoveMemberRole { guild_id, user_id, role_id }
     };
     let id = effects.api(request);
     admin.error = None;

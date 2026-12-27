@@ -419,7 +419,7 @@ impl UnreadCounts {
     }
 
     fn on_create(&mut self, message: &Message, view: &View<'_>) {
-        if message.author.id == view.me {
+        if crate::read_state::is_own(message, view.me) {
             // The user's own message reads the channel (`read_state`).
             self.drop_moved(view.read_state);
             return;

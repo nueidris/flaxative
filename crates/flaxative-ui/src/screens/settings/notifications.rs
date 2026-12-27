@@ -8,25 +8,25 @@
 //! - Mention preference (`MentionPreferenceTab.tsx`): the five radios.
 //! - Sounds (`NotificationsTabSounds.tsx`): the "Master volume" card (0–200 %, its reset
 //!   button while it is off the default), "Disable all notification sounds", then the list of
-//!   the sounds the client plays, a switch and a "Preview sound" link each; the common ones
+//!   the sounds the client plays, a switch, a "Preview sound" link and a volume slider each,
+//!   with a reset button for a sound that has its own volume; the common ones
 //!   first, the others behind "Show more sound effects", which is the screen's own state
 //!   ([`super::State::notification_sounds_expanded`]). While every sound is off the slider,
 //!   the switches and the previews are disabled, and what they send is ignored.
-//!
-//! The custom sound uploads and the per-sound volumes (row 61) and text-to-speech (row 62)
-//! are not built: the tab's "Text-to-speech notifications" section is a placeholder.
 
 use flaxative_core::settings::SettingsAction;
 use flaxative_core::settings::local::{LocalChange, Narration};
 use flaxative_core::settings::queue::PrefsChange;
 use flaxative_core::shell::notif_prefs::{
     self, GeneralSection, MASTER_VOLUME_DEFAULT, MASTER_VOLUME_MAX, MentionPreference,
-    MentionSection, NotificationSound, PrefSwitch, SoundRow, SoundsSection,
+    MentionSection, NotificationSound, PrefSwitch, SoundPackOverride, SoundRow, SoundsSection,
 };
 use flaxative_core::shell::{NotificationPrefsAction, ShellAction, ShellSettingChange};
+use flaxative_core::voice::NotificationSoundPack;
 use flaxative_core::{App, UserAction};
 use iced::widget::{Column, button, column, container, row, slider, space, svg, text, toggler};
 use iced::{Background, Border, Center, Fill, Padding, Pixels};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{BODY_SIZE, Choice, dropdown, section};
 use crate::Element;
@@ -34,6 +34,11 @@ use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::{DARK, Theme, palette};
 use crate::widgets::form;
+use crate::widgets::slider::{RESET_SLOT, reset_button};
+
+/// Layout anchors shared by cue volume controls, for inspection without pixel guesses.
+pub const SOUND_VOLUME_TRACK_ID: &str = "notification-sound-volume-track";
+pub const SOUND_VOLUME_RESET_ID: &str = "notification-sound-volume-reset";
 
 /// `.label { line-height: 1.25rem }` of the form `Switch`, its description's too.
 const LINE_HEIGHT: f32 = 20.0;
@@ -134,6 +139,22 @@ pub enum Message {
     Sound(NotificationSound, bool),
     /// A sound's "Preview sound".
     Preview(NotificationSound),
+    /// A sound's volume slider, in percent.
+    SoundVolume(NotificationSound, u8),
+    /// A sound's reset button: it follows the master volume again.
+    ResetSoundVolume(NotificationSound),
+    /// Select the whole-pack default.
+    SoundPack(NotificationSoundPack),
+    /// Change one cue's pack override.
+    SoundPackOverride(NotificationSound, SoundPackOverride),
+    /// Audition all cues in one pack.
+    PreviewSoundPack,
+    /// Reset the selected pack and every per-cue override.
+    ResetSoundPack,
+    /// Choose a device-local custom sound for this cue.
+    UploadCustomSound(NotificationSound),
+    /// Remove the device-local custom sound for this cue.
+    DeleteCustomSound(NotificationSound),
     /// "Show more sound effects" / "Show fewer sound effects": the screen's own.
     ToggleMoreSounds,
 }
@@ -247,17 +268,47 @@ pub fn update(message: Message, app: &App) -> Option<UserAction> {
         Message::Preview(sound) => {
             sounds_on.then(|| prefs(NotificationPrefsAction::PreviewSound(sound)))
         }
+        Message::SoundVolume(sound, percent) => {
+            sounds_on.then(|| prefs(NotificationPrefsAction::SetSoundVolume(sound, percent)))
+        }
+        Message::ResetSoundVolume(sound) => page
+            .sounds
+            .sounds
+            .iter()
+            .any(|row| row.sound == sound && row.can_reset_volume)
+            .then(|| prefs(NotificationPrefsAction::ResetSoundVolume(sound))),
+        Message::SoundPack(pack) => Some(prefs(NotificationPrefsAction::SetSoundPack(pack))),
+        Message::SoundPackOverride(sound, choice) => Some(prefs(
+            NotificationPrefsAction::SetSoundPackOverride(sound, choice),
+        )),
+        Message::PreviewSoundPack => sounds_on.then(|| {
+            prefs(NotificationPrefsAction::PreviewSoundPack(page.sounds.sound_pack))
+        }),
+        Message::ResetSoundPack => Some(prefs(NotificationPrefsAction::ResetSoundPack)),
+        Message::UploadCustomSound(_) | Message::DeleteCustomSound(_) => None,
         Message::ToggleMoreSounds => None,
     }
 }
 
 /// Draws a section; `expanded`: the sound list shows every sound.
 pub fn view<'a>(model: &NotificationsModel, expanded: bool) -> Element<'a, super::Message> {
+    view_with_custom(model, expanded, &BTreeMap::new(), &BTreeSet::new(), None)
+}
+
+/// Draws notification controls with metadata for confirmed device-local custom sounds.
+pub fn view_with_custom<'a>(
+    model: &NotificationsModel,
+    expanded: bool,
+    custom_sounds: &BTreeMap<NotificationSound, String>,
+    pending: &BTreeSet<NotificationSound>,
+    error: Option<&str>,
+) -> Element<'a, super::Message> {
     match model {
         NotificationsModel::General(general) => general_view(general),
         NotificationsModel::MentionPreference(mention) => mention_view(mention),
         NotificationsModel::Sounds(sounds) => {
-            sounds_view(sounds, expanded).map(super::Message::Notifications)
+            sounds_view(sounds, expanded, custom_sounds, pending, error)
+                .map(super::Message::Notifications)
         }
         NotificationsModel::TextToSpeech(tts) => tts_view(*tts).map(super::Message::Notifications),
     }
@@ -386,7 +437,13 @@ fn mention_view<'a>(mention: &MentionSection) -> Element<'a, super::Message> {
 
 /// Sounds: the master volume card, "Disable all notification sounds", the sound list and
 /// its reveal button.
-fn sounds_view<'a>(sounds: &SoundsSection, expanded: bool) -> Element<'a, Message> {
+fn sounds_view<'a>(
+    sounds: &SoundsSection,
+    expanded: bool,
+    custom_sounds: &BTreeMap<NotificationSound, String>,
+    pending: &BTreeSet<NotificationSound>,
+    error: Option<&str>,
+) -> Element<'a, Message> {
     let mut list = Column::new().width(Fill);
     let mut shown: Vec<&SoundRow> = sounds
         .sounds
@@ -398,15 +455,23 @@ fn sounds_view<'a>(sounds: &SoundsSection, expanded: bool) -> Element<'a, Messag
         if index > 0 {
             list = list.push(super::border());
         }
-        list = list.push(sound_row(sound));
+        list = list.push(sound_row(
+            sound,
+            custom_sounds.get(&sound.sound).cloned(),
+            pending.contains(&sound.sound),
+        ));
     }
     let mut content = column![
+        sound_pack_card(sounds),
         master_card(sounds),
         form_switch(&sounds.disable_all, Some(Message::AllSoundsDisabled)),
-        card(list.into(), 0.0),
     ]
     .spacing(CONTENT_GAP)
     .width(Fill);
+    if let Some(label) = &sounds.volume_overrides_label {
+        content = content.push(text(label.clone()).size(SMALL_SIZE).style(muted));
+    }
+    content = content.push(card(list.into(), 0.0));
     if sounds.sounds.iter().any(|sound| !sound.common) {
         let label = if expanded {
             sounds.show_fewer_label
@@ -415,7 +480,42 @@ fn sounds_view<'a>(sounds: &SoundsSection, expanded: bool) -> Element<'a, Messag
         };
         content = content.push(container(reveal_button(label, expanded)).center_x(Fill));
     }
+    if let Some(error) = error {
+        content = content.push(text(error.to_owned()).size(PREVIEW_SIZE).style(muted));
+    }
     section(sounds.title, None, Some(content.into()))
+}
+
+/// The whole-pack default, a sequential audition, and the reset for the per-cue mix.
+fn sound_pack_card<'a>(sounds: &SoundsSection) -> Element<'a, Message> {
+    let choices: Vec<_> = NotificationSoundPack::ALL
+        .into_iter()
+        .map(|pack| Choice::new(pack, pack.label()))
+        .collect();
+    let selector = dropdown(&choices, &sounds.sound_pack, 152.0, Message::SoundPack);
+    let preview = button(text(sounds.sound_pack_preview_label).size(SMALL_SIZE))
+        .on_press_maybe(
+            (!sounds.sound_pack_preview_disabled).then_some(Message::PreviewSoundPack),
+        )
+        .style(palette::button::secondary);
+    let reset = button(text(sounds.sound_pack_reset_label).size(SMALL_SIZE))
+        .on_press(Message::ResetSoundPack)
+        .style(palette::button::ghost);
+    card(
+        column![
+            form_row(sounds.sound_pack_label, None, selector),
+            text("Pack preview uses master volume; individual previews use their own volume.")
+                .size(PREVIEW_SIZE)
+                .style(muted),
+            row![space().width(Fill), preview, reset]
+                .spacing(DARK.spacing.s2)
+                .align_y(Center),
+        ]
+        .spacing(DARK.spacing.s2)
+        .width(Fill)
+        .into(),
+        CARD_PADDING,
+    )
 }
 
 /// Where a sound's row is drawn: the original's list order (`SoundLabels.ts:76-90`), where
@@ -478,14 +578,6 @@ fn master_card<'a>(sounds: &SoundsSection) -> Element<'a, Message> {
             .style(palette::button::ghost),
         );
     }
-    let disabled = sounds.master_disabled;
-    let value = sounds.master_volume;
-    let rail = slider(0..=sounds.master_max, value, Message::MasterVolume)
-        .width(Fill)
-        .style(move |theme: &Theme, status| {
-            let style = palette::slider::default(theme, status);
-            if disabled { dim_slider(style) } else { style }
-        });
     let mut marks = row![].width(Fill);
     for (index, mark) in sounds.master_markers.iter().enumerate() {
         if index > 0 {
@@ -499,15 +591,13 @@ fn master_card<'a>(sounds: &SoundsSection) -> Element<'a, Message> {
         );
     }
     let slider_block = column![
-        row![
-            rail,
-            text(format!("{value}%"))
-                .size(BODY_SIZE)
-                .width(VALUE_WIDTH)
-                .style(palette::text::secondary),
-        ]
-        .spacing(spacing.s3)
-        .align_y(Center),
+        volume_slider(
+            sounds.master_max,
+            sounds.master_volume,
+            sounds.master_disabled,
+            None,
+            Message::MasterVolume,
+        ),
         container(marks).padding(Padding {
             right: VALUE_WIDTH + spacing.s3,
             ..Padding::ZERO
@@ -527,11 +617,50 @@ fn master_card<'a>(sounds: &SoundsSection) -> Element<'a, Message> {
     card(body.into(), CARD_PADDING)
 }
 
+/// A volume slider with its value on the right, at half opacity while every sound is off.
+fn volume_slider<'a>(
+    max: u8,
+    value: u8,
+    disabled: bool,
+    track_id: Option<&'static str>,
+    on_change: impl Fn(u8) -> Message + 'a,
+) -> Element<'a, Message> {
+    let rail = slider(0..=max, value, on_change)
+        .width(Fill)
+        .style(move |theme: &Theme, status| {
+            let style = palette::slider::default(theme, status);
+            if disabled { dim_slider(style) } else { style }
+        });
+    let mut track = container(rail).width(Fill);
+    if let Some(id) = track_id {
+        track = track.id(iced::widget::Id::new(id));
+    }
+    row![
+        track,
+        text(format!("{value}%"))
+            .size(BODY_SIZE)
+            .width(VALUE_WIDTH)
+            .style(palette::text::secondary),
+    ]
+    .spacing(DARK.spacing.s3)
+    .align_y(Center)
+    .into()
+}
+
 /// A row of the sound list (`SwitchGroupCustomItem`): the label with "Preview sound" under
-/// it, the switch at the end.
-fn sound_row<'a>(sound: &SoundRow) -> Element<'a, Message> {
+/// it, the switch at the end, then its volume slider and reset button.
+fn sound_row<'a>(
+    sound: &SoundRow,
+    custom_file_name: Option<String>,
+    pending: bool,
+) -> Element<'a, Message> {
     let kind = sound.sound;
     let enabled = !sound.disabled;
+    let has_custom = custom_file_name.is_some();
+    let pack_choices: Vec<_> = SoundPackOverride::ALL
+        .into_iter()
+        .map(|choice| Choice::new(choice, choice.label()))
+        .collect();
     let preview = button(
         text(sound.preview_label)
             .size(PREVIEW_SIZE)
@@ -554,15 +683,81 @@ fn sound_row<'a>(sound: &SoundRow) -> Element<'a, Message> {
         .size(20)
         .on_toggle_maybe(enabled.then_some(move |on| Message::Sound(kind, on)))
         .style(palette::toggler::form);
-    container(row![words, control].spacing(ROW_GAP).align_y(Center))
+    let pack = dropdown(
+        &pack_choices,
+        &sound.pack_override,
+        124.0,
+        move |choice| Message::SoundPackOverride(kind, choice),
+    );
+    let mut custom = column![
+        custom_file_name.map_or_else(
+            || text("No custom sound").size(PREVIEW_SIZE).style(muted),
+            |name| text(name).size(PREVIEW_SIZE).style(muted),
+        ),
+        button(text(if pending { "Working…" } else if has_custom { "Replace" } else { "Upload" }).size(PREVIEW_SIZE))
+            .padding(0)
+            .on_press_maybe((!pending).then_some(Message::UploadCustomSound(kind)))
+            .style(|_theme: &Theme, _status| button::Style::default()),
+    ]
+    .spacing(DARK.spacing.s1);
+    if has_custom {
+        custom = custom.push(
+            button(text("Remove custom").size(PREVIEW_SIZE))
+                .padding(0)
+                .on_press_maybe((!pending).then_some(Message::DeleteCustomSound(kind)))
+                .style(|_theme: &Theme, _status| button::Style::default()),
+        );
+    }
+    let summary = container(
+        row![
+            words,
+            column![custom, row![pack, control].spacing(DARK.spacing.s2).align_y(Center)]
+                .spacing(DARK.spacing.s1)
+                .align_x(iced::Alignment::End)
+        ]
+        .spacing(ROW_GAP)
+        .align_y(Center),
+    )
         .center_y(SOUND_ROW_HEIGHT)
         .padding(Padding {
             left: SOUND_ROW_PADDING,
             right: SOUND_ROW_PADDING,
             ..Padding::ZERO
         })
-        .width(Fill)
-        .into()
+        .width(Fill);
+    let reset: Element<'a, Message> = if sound.can_reset_volume {
+        container(reset_button(Message::ResetSoundVolume(kind), sound.reset_volume_label))
+            .id(iced::widget::Id::new(SOUND_VOLUME_RESET_ID))
+            .width(RESET_SLOT)
+            .height(RESET_SLOT)
+            .into()
+    } else {
+        space().width(RESET_SLOT).into()
+    };
+    let volume = row![
+        volume_slider(
+            MASTER_VOLUME_MAX,
+            sound.volume,
+            sound.disabled,
+            Some(SOUND_VOLUME_TRACK_ID),
+            move |percent| Message::SoundVolume(kind, percent),
+        ),
+        reset,
+    ]
+    .spacing(DARK.spacing.s2)
+    .align_y(Center)
+    .height(RESET_SLOT);
+    column![
+        summary,
+        container(volume).padding(Padding {
+            left: SOUND_ROW_PADDING,
+            right: SOUND_ROW_PADDING,
+            bottom: DARK.spacing.s2,
+            ..Padding::ZERO
+        }),
+    ]
+    .width(Fill)
+    .into()
 }
 
 /// `.revealButton`: a pill with the label and a caret, turned up while the list is open.

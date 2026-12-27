@@ -737,7 +737,7 @@ async fn desktop_shell_end_to_end() {
         assert!(!window.shown());
     });
     assert!(
-        has_label(rig.tray_model().as_ref(), "Show Flaxative"),
+        has_label(rig.tray_model().as_ref(), "Show Aurora"),
         "{:?}",
         rig.tray_model().map(|model| labels(&model.menu))
     );
@@ -987,12 +987,12 @@ async fn desktop_shell_end_to_end() {
     assert!(
         models
             .iter()
-            .any(|model| model.indicator && model.tooltip == "Flaxative - Unread messages: 2"),
+            .any(|model| model.indicator && model.tooltip == "Aurora - Unread messages: 2"),
         "the tray's dot and tooltip for grace's mention"
     );
     let model = rig.tray_model().expect("a model");
     assert!(model.indicator);
-    assert_eq!(model.tooltip, "Flaxative - Unread messages: 3");
+    assert_eq!(model.tooltip, "Aurora - Unread messages: 3");
     // grace's mention came while the window was still hidden (before the tray's "Show"):
     // attention is asked of the window all the same (the daemon flashes a window it has).
     rig.with_window(|window| {
@@ -1029,7 +1029,7 @@ async fn desktop_shell_end_to_end() {
     .await;
     until("the tray's dot is cleared", || {
         rig.tray_model()
-            .is_some_and(|model| !model.indicator && model.tooltip == "Flaxative")
+            .is_some_and(|model| !model.indicator && model.tooltip == "Aurora")
     })
     .await;
     assert!(

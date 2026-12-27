@@ -9,6 +9,7 @@ use fluxer_proto::models::{
     MemberProfilePatch, MemberSearchRequest, MemberUpdateRequest, MentionsQuery, MessageFilter,
     MessageReport, NameplateFlags, PinsQuery, ReadStatesAck, ReportSubmission, ResetCosmetics,
     RoleCreateRequest, RolePosition, RoleUpdateRequest, SearchRequest, SendMessageRequest,
+    SelfAssignableRoleSectionsUpdateRequest,
     SetCosmetics, StartForumPost, ThreadCreate, ThreadCreateFromMessage, ThreadMemberSettingsPatch,
     ThreadSearchQuery, UserGuildSettingsPatch, UserNote, UserPatch, UserSettingsPatch,
 };
@@ -152,6 +153,8 @@ pub enum WindowCommand {
     Quit,
     /// Raise the window with a Wayland activation token.
     Activate(ActivationToken),
+    /// Take the user's CSS theme off, as Settings → Themes does.
+    TurnOffTheme,
 }
 
 /// A REST call. Each variant has its answer in [`ApiResult`](crate::ApiResult).
@@ -235,6 +238,9 @@ pub enum ApiRequest {
     RevokeLogin {
         token: SecretString,
     },
+    /// `GET /experiments`, tagged with the authenticated user so late answers cannot cross
+    /// account sessions. Answered [`ApiResult::ExperimentAssignments`].
+    FetchExperimentAssignments { owner_id: Snowflake },
     Me,
     /// `GET /channels/{id}/messages`: the page `before` a message, the newest page (both
     /// cursors `None`), or the page `around` a message jumped to (answered with
@@ -375,6 +381,12 @@ pub enum ApiRequest {
         user_id: Snowflake,
         guild_id: Option<Snowflake>,
     },
+    /// The same GET for the profile cache. The effect id travels back on success so a
+    /// reply to a retired cache request can be rejected before any reducer sees it.
+    FetchCachedProfile {
+        user_id: Snowflake,
+        guild_id: Option<Snowflake>,
+    },
     /// `POST /users/@me/channels` with `{recipient_id}`: the DM with that user, created if
     /// need be. Answered with [`ApiResult::DmOpened`](crate::ApiResult::DmOpened).
     OpenDm {
@@ -480,6 +492,33 @@ pub enum ApiRequest {
         after: Option<Snowflake>,
         limit: u8,
     },
+    /// `GET /channels/{cid}/messages/{mid}`: one message again, for what the events of its
+    /// poll leave out. Answered with [`ApiResult::Edited`](crate::ApiResult::Edited).
+    FetchMessage {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
+    /// `PUT /channels/{cid}/polls/{mid}/answers/@me`: the user votes for exactly `answers`;
+    /// none takes the vote back.
+    VotePoll {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answers: Vec<u32>,
+    },
+    /// The users who voted for `answer`, a page after `after` (`poll_voters` of `fluxer-api`).
+    FetchPollVoters {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answer: u32,
+        after: Option<Snowflake>,
+        limit: u8,
+    },
+    /// `POST /channels/{cid}/polls/{mid}/expire`: end the user's own poll. Answered with
+    /// [`ApiResult::Edited`](crate::ApiResult::Edited).
+    EndPoll {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
     /// `GET /channels/{id}/messages/pins`.
     FetchPins {
         channel_id: Snowflake,
@@ -501,12 +540,19 @@ pub enum ApiRequest {
     },
     /// `POST /search/messages`.
     SearchMessages(Box<SearchRequest>),
+    Favorites(Box<crate::chat::favorites::Request>),
     /// `GET /users/@me/saved-messages`.
     FetchSavedMessages {
         limit: u8,
         before: Option<Snowflake>,
     },
-    /// `POST /users/@me/saved-messages`.
+    /// `GET /channels/{id}/messages/{mid}?with_saved=true`: whether it is bookmarked.
+    FetchSavedState {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
+    /// `POST /users/@me/favorites`, or `POST /users/@me/saved-messages` where Favorites is not
+    /// ready.
     SaveMessage {
         channel_id: Snowflake,
         message_id: Snowflake,
@@ -958,6 +1004,23 @@ pub enum ApiRequest {
         user_id: Snowflake,
         role_id: Snowflake,
     },
+    /// `PUT /guilds/{gid}/members/@me/roles/{rid}`; answer uses the session user's ID.
+    AddOwnMemberRole {
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        role_id: Snowflake,
+    },
+    /// `DELETE /guilds/{gid}/members/@me/roles/{rid}`; answer uses the session user's ID.
+    RemoveOwnMemberRole {
+        guild_id: Snowflake,
+        user_id: Snowflake,
+        role_id: Snowflake,
+    },
+    /// `PUT /guilds/{gid}/self-assignable-roles`: replaces all configured sections.
+    UpdateSelfAssignableRoleSections {
+        guild_id: Snowflake,
+        request: SelfAssignableRoleSectionsUpdateRequest,
+    },
     /// `DELETE /guilds/{gid}/members/{uid}`. Answered with
     /// [`ApiResult::MemberKicked`](crate::ApiResult::MemberKicked).
     KickMember {
@@ -1383,6 +1446,7 @@ impl ApiRequest {
             | Self::Register(_)
             | Self::Logout
             | Self::RevokeLogin { .. }
+            | Self::FetchExperimentAssignments { .. }
             | Self::Me
             | Self::FetchMessages { .. }
             | Self::SendMessage { .. }
@@ -1409,6 +1473,7 @@ impl ApiRequest {
             | Self::PutEntranceSoundSelection { .. }
             | Self::FetchMedia { .. }
             | Self::FetchProfile { .. }
+            | Self::FetchCachedProfile { .. }
             | Self::OpenDm { .. }
             | Self::UpdateMemberVoice { .. }
             | Self::UploadStreamPreview { .. }
@@ -1424,12 +1489,18 @@ impl ApiRequest {
             | Self::RemoveEmojiReactions { .. }
             | Self::RemoveAllReactions { .. }
             | Self::FetchReactionUsers { .. }
+            | Self::FetchMessage { .. }
+            | Self::VotePoll { .. }
+            | Self::FetchPollVoters { .. }
+            | Self::EndPoll { .. }
             | Self::FetchPins { .. }
             | Self::Pin { .. }
             | Self::Unpin { .. }
             | Self::AckPins { .. }
             | Self::SearchMessages(..)
+            | Self::Favorites(..)
             | Self::FetchSavedMessages { .. }
+            | Self::FetchSavedState { .. }
             | Self::SaveMessage { .. }
             | Self::UnsaveMessage { .. }
             | Self::FetchRecentMentions(..)
@@ -1511,6 +1582,9 @@ impl ApiRequest {
             | Self::UpdateOwnMemberProfile { .. }
             | Self::AddMemberRole { .. }
             | Self::RemoveMemberRole { .. }
+            | Self::AddOwnMemberRole { .. }
+            | Self::RemoveOwnMemberRole { .. }
+            | Self::UpdateSelfAssignableRoleSections { .. }
             | Self::KickMember { .. }
             | Self::BanMember { .. }
             | Self::FetchBans { .. }
@@ -1599,6 +1673,7 @@ impl ApiRequest {
             | Self::Register(_)
             | Self::Logout
             | Self::RevokeLogin { .. }
+            | Self::FetchExperimentAssignments { .. }
             | Self::Me
             | Self::FetchMessages { .. }
             | Self::SendMessage { .. }
@@ -1625,6 +1700,7 @@ impl ApiRequest {
             | Self::PutEntranceSoundSelection { .. }
             | Self::FetchMedia { .. }
             | Self::FetchProfile { .. }
+            | Self::FetchCachedProfile { .. }
             | Self::OpenDm { .. }
             | Self::UpdateMemberVoice { .. }
             | Self::UploadStreamPreview { .. }
@@ -1640,12 +1716,18 @@ impl ApiRequest {
             | Self::RemoveEmojiReactions { .. }
             | Self::RemoveAllReactions { .. }
             | Self::FetchReactionUsers { .. }
+            | Self::FetchMessage { .. }
+            | Self::VotePoll { .. }
+            | Self::FetchPollVoters { .. }
+            | Self::EndPoll { .. }
             | Self::FetchPins { .. }
             | Self::Pin { .. }
             | Self::Unpin { .. }
             | Self::AckPins { .. }
             | Self::SearchMessages(..)
+            | Self::Favorites(..)
             | Self::FetchSavedMessages { .. }
+            | Self::FetchSavedState { .. }
             | Self::SaveMessage { .. }
             | Self::UnsaveMessage { .. }
             | Self::FetchRecentMentions(..)
@@ -1727,6 +1809,9 @@ impl ApiRequest {
             | Self::UpdateOwnMemberProfile { .. }
             | Self::AddMemberRole { .. }
             | Self::RemoveMemberRole { .. }
+            | Self::AddOwnMemberRole { .. }
+            | Self::RemoveOwnMemberRole { .. }
+            | Self::UpdateSelfAssignableRoleSections { .. }
             | Self::KickMember { .. }
             | Self::BanMember { .. }
             | Self::FetchBans { .. }

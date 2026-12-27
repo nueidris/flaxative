@@ -642,6 +642,62 @@ fn x11_frame_offset_is_not_saved() {
 }
 
 #[test]
+fn fullscreen_uses_monitor_mode_and_preserves_normal_or_maximized_placement() {
+    for system in SYSTEMS {
+        for maximized in [false, true] {
+            let placement = WindowPlacement {
+                position: Some((40, 50)),
+                size: (900, 600),
+                maximized,
+            };
+            let (mut lifecycle, _) = Lifecycle::start(system, placement, true);
+            let id = window::Id::unique();
+            lifecycle.event(LifecycleEvent::Window(
+                id,
+                opened_at(Some(Point::new(40.0, 50.0)), Size::new(900.0, 600.0)),
+            ));
+            assert!(
+                lifecycle
+                    .fullscreen(true)
+                    .contains(&WindowOp::SetMode(id, Mode::Fullscreen))
+            );
+            assert!(lifecycle.fullscreen(true).is_empty());
+            lifecycle.event(LifecycleEvent::Window(
+                id,
+                window::Event::Moved(Point::new(0.0, 0.0)),
+            ));
+            lifecycle.event(LifecycleEvent::Window(
+                id,
+                window::Event::Resized(Size::new(1920.0, 1080.0)),
+            ));
+            lifecycle.event(LifecycleEvent::State {
+                id,
+                maximized: !maximized,
+                minimized: Some(false),
+            });
+            assert_eq!(lifecycle.placement(), placement);
+            // A final fullscreen resize whose state query arrives after Exit must not
+            // replace the normal placement with full-monitor dimensions.
+            lifecycle.event(LifecycleEvent::Window(
+                id,
+                window::Event::Resized(Size::new(1920.0, 1080.0)),
+            ));
+            assert!(
+                lifecycle
+                    .fullscreen(false)
+                    .contains(&WindowOp::SetMode(id, Mode::Windowed))
+            );
+            lifecycle.event(LifecycleEvent::State {
+                id,
+                maximized,
+                minimized: Some(false),
+            });
+            assert_eq!(lifecycle.placement(), placement);
+        }
+    }
+}
+
+#[test]
 fn host_told_on_open_and_close() {
     let mut booted = boot(loaded(), Launch::default(), WindowSystem::Wayland);
     let id = open_first(&mut booted);
@@ -714,6 +770,39 @@ fn no_frames_without_window() {
         assert!(!booted.daemon.clock_running(), "{system:?}: no window yet");
         let id = open_first(&mut booted);
         assert!(booted.daemon.clock_running(), "{system:?}: shown");
+        booted.daemon.update(event(id, window::Event::Unfocused));
+        assert!(
+            booted.daemon.clock_running(),
+            "{system:?}: still visible unfocused"
+        );
+        if system != WindowSystem::Wayland {
+            let state = |minimized| {
+                UiMessage::WindowLifecycle(LifecycleEvent::State {
+                    id,
+                    maximized: false,
+                    minimized: Some(minimized),
+                })
+            };
+            booted.daemon.update(state(true));
+            assert!(!booted.daemon.clock_running(), "{system:?}: minimised");
+            let _ = booted.daemon.take_ops();
+
+            // Restoring from the taskbar may only report focus, without a resize.
+            booted.daemon.update(event(id, window::Event::Focused));
+            assert!(booted.daemon.take_ops().contains(&WindowOp::QueryState(id)));
+            booted.daemon.update(state(false));
+            assert!(booted.daemon.clock_running(), "{system:?}: restored");
+        } else {
+            // Wayland supplies no minimisation state.
+            booted
+                .daemon
+                .update(UiMessage::WindowLifecycle(LifecycleEvent::State {
+                    id,
+                    maximized: false,
+                    minimized: None,
+                }));
+            assert!(booted.daemon.clock_running(), "{system:?}: unknown state");
+        }
         booted
             .daemon
             .update(UiMessage::WindowCommand(WindowCommand::Hide));

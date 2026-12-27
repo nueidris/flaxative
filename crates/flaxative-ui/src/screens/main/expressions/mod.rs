@@ -37,6 +37,7 @@ use flaxative_core::chat::GifView;
 use flaxative_core::chat::PickTarget;
 use flaxative_core::selectors::{EmojiPickerModel, PickerFilter, emoji_picker, gif_picker};
 use flaxative_core::settings::{LocalChange, Popout, SettingsAction};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::Snowflake;
 use iced::keyboard::Modifiers;
@@ -51,6 +52,8 @@ use super::media;
 use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
+use crate::theme::skin::surface;
+use crate::widgets::glass::OnGlass as _;
 
 /// `EXPRESSION_PICKER_DEFAULT_SIZE`.
 pub const DEFAULT_SIZE: Size = Size::new(592.0, 690.0);
@@ -144,7 +147,9 @@ impl Tab {
 #[must_use]
 pub fn tabs(app: &App, target: &PickTarget) -> Vec<Tab> {
     match target {
-        PickTarget::Reaction { .. } => vec![Tab::Emojis],
+        PickTarget::Reaction { .. }
+        | PickTarget::PollAnswer { .. }
+        | PickTarget::PollQuestion { .. } => vec![Tab::Emojis],
         PickTarget::Composer { .. } => Tab::ALL
             .into_iter()
             .filter(|tab| *tab != Tab::Gifs || app.session.gif.is_some())
@@ -678,8 +683,12 @@ fn apply(state: &mut State, message: Message, app: &App) -> Vec<UserAction> {
     state.adopt_stored_size(app);
     match message {
         Message::Open { target, anchor } => {
-            let (PickTarget::Reaction { channel_id, .. } | PickTarget::Composer { channel_id }) =
-                target;
+            let channel_id = match target {
+                PickTarget::Reaction { channel_id, .. }
+                | PickTarget::Composer { channel_id }
+                | PickTarget::PollAnswer { channel_id, .. }
+                | PickTarget::PollQuestion { channel_id } => channel_id,
+            };
             // A reaction shows the emoji tab alone ([`State::shown_tab`]); the composer's
             // tab stays as it was.
             state.open_for(Open {
@@ -1056,6 +1065,7 @@ pub fn shown(app: &App, state: &State) -> bool {
         // The pick-one mode belongs to the custom status modal, not to a composer.
         _ if open.pick_one => true,
         PickTarget::Reaction { .. } => true,
+        PickTarget::PollAnswer { .. } | PickTarget::PollQuestion { .. } => true,
         PickTarget::Composer { channel_id } => {
             app.ui.selected_channel == Some(channel_id)
                 || super::threads::panel::model(app)
@@ -1233,18 +1243,18 @@ fn popout<'a>(
             background: Some(theme.colors().background_modifier_hover.into()),
             ..container::Style::default()
         });
-    let content = container(body)
-        .width(Fill)
-        .height(Fill)
-        .style(|theme: &Theme| container::Style {
+    let content = container(body).width(Fill).height(Fill).style(surface(
+        Part::ExpressionContent,
+        |theme: &Theme| container::Style {
             background: Some(theme.colors().background_primary.into()),
             ..container::Style::default()
-        });
+        },
+    ));
     let card = container(column![header, divider, content])
         .width(size.width)
         .height(size.height)
         .clip(true)
-        .style(|theme: &Theme| {
+        .style(surface(Part::ExpressionPicker, |theme: &Theme| {
             let colors = theme.colors();
             container::Style {
                 background: Some(colors.background_tertiary.into()),
@@ -1255,7 +1265,8 @@ fn popout<'a>(
                 },
                 ..container::Style::default()
             }
-        });
+        }))
+        .on_glass(Part::ExpressionPicker, 8.0);
     // The handles on the moving edges: top, left and their corner.
     let handle = |edge: Edge, width: iced::Length, height: iced::Length| {
         let interaction = match edge {

@@ -126,7 +126,7 @@ fn tabs_and_counts_bot_has_no_mutual_friends() {
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Api {
-            req: ApiRequest::FetchProfile { user_id, guild_id: Some(GUILD) },
+            req: ApiRequest::FetchCachedProfile { user_id, guild_id: Some(GUILD) },
             ..
         } if *user_id == ADA
     )));

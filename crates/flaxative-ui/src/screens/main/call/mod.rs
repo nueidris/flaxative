@@ -4,11 +4,11 @@
 //! ```text
 //! in the channel, chat hidden       in the channel, chat shown     not in the channel
 //! +---------------------------+     +---------------------------+  +-------------------+
-//! | header             [chat] |     | header             [chat] |  | header            |
-//! |  +------+  +------+       |     |   (o) (o) (o)             |  |     Hangout       |
-//! |  | tile |  | tile |  grid |     |   [control bar]   compact |  |  [ Join voice ]   |
-//! |  +------+  +------+       |     +---------------------------+  |                   |
-//! |      [control bar]        |     | messages, composer        |  |                   |
+//! | header             [chat] |     | call stage          | chat |  | header            |
+//! |  +------+  +------+       |     |  +------+  +------+  |     |  |     Hangout       |
+//! |  | tile |  | tile |  grid |     |  | tile |  | tile |  |     |  |  [ Join voice ]   |
+//! |  +------+  +------+       |     |  +------+  +------+  |     |  |                   |
+//! |      [control bar]        |     |    [control bar]     |     |  |                   |
 //! +---------------------------+     +---------------------------+  +-------------------+
 //! ```
 //!
@@ -44,6 +44,7 @@ pub mod tile;
 
 use crate::screens::main::soundboard::effect;
 use flaxative_core::selectors::{VoiceParticipantRow, voice_channel_participants};
+use flaxative_core::theme_css::Part;
 use flaxative_core::voice::camera::{CameraAction, ConnectionRef, FocusDefault, tile_camera};
 use flaxative_core::voice::{CallLayout, VoiceConnection, VoiceSettingChange};
 use flaxative_core::{App, SettingsTab, UserAction};
@@ -59,6 +60,7 @@ use crate::Element;
 use crate::screens::main::media::{self, Animate};
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::{Theme, palette};
+use crate::widgets::panel::panel;
 use crate::widgets::voice_state_icons::VoiceStateIcons;
 
 pub const SOUNDBOARD: &str = "Soundboard";
@@ -102,7 +104,7 @@ pub enum Message {
         guild_id: Option<Snowflake>,
         channel_id: Snowflake,
     },
-    /// The header's chat button: the compact call over the chat, or the call alone.
+    /// The header's chat button: channel chat beside a server call, or below a DM call.
     ToggleChat,
     /// "Watch stream" on a stream tile: watch it alone.
     WatchStream(StreamKey),
@@ -244,8 +246,12 @@ impl Message {
 /// View-local state of the call view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
-    /// The channel's chat is shown under the compact call.
+    /// A DM call's chat is shown below its compact call.
     pub chat_open: bool,
+    /// A server voice channel's chat is shown in the right sidebar, independently from DM calls.
+    pub server_voice_chat_open: bool,
+    /// Manual fallback when no custom theme has a saved width.
+    pub voice_chat_width: Option<u16>,
     /// The pinned stream: the one watched last, or the one the user clicked, while it is
     /// watched ([`State::sync`], [`State::focus_stream`]).
     pub focus: Option<StreamKey>,
@@ -281,6 +287,25 @@ pub struct State {
 }
 
 impl State {
+    /// Chat visibility for the currently selected call kind.
+    #[must_use]
+    pub const fn chat_open_for(&self, server_voice: bool) -> bool {
+        if server_voice {
+            self.server_voice_chat_open
+        } else {
+            self.chat_open
+        }
+    }
+
+    /// Toggle chat without carrying the choice between server voice and DM calls.
+    pub fn toggle_chat(&mut self, server_voice: bool) {
+        if server_voice {
+            self.server_voice_chat_open = !self.server_voice_chat_open;
+        } else {
+            self.chat_open = !self.chat_open;
+        }
+    }
+
     /// Follows the store: a stream that starts being watched (from anywhere: its tile, the
     /// sidebar, a menu) is pinned, as the original's watch pins it; a stream the user made
     /// large ([`State::focus_stream`]) stays pinned until then. One no longer watched is
@@ -502,12 +527,17 @@ fn pinned(app: &App, rows: &[VoiceParticipantRow]) -> Option<String> {
 }
 
 /// Whether the call view is drawn with its tiles: the window shown, a voice channel the
-/// user is in selected, the chat not over it (the compact call keeps its avatars), and no
-/// settings screen over the main screen.
+/// user is in selected, and no settings screen over the main screen. Open server voice chat
+/// keeps the call stage visible beside it; DM call chat still replaces the stage with compact.
 #[must_use]
 pub fn on_screen(app: &App, state: &State) -> bool {
+    let channel_type = super::voice_chat::selected_kind(app);
+    let chat_open = state.chat_open_for(channel_type == Some(ChannelType::GuildVoice));
     state.on_screen
-        && !state.chat_open
+        && super::voice_chat::call_stage_visible(
+            channel_type,
+            chat_open,
+        )
         && app.ui.settings.is_none()
         && crate::screens::entity_settings::guild::model(app).is_none()
         && crate::screens::entity_settings::channel::model(app).is_none()
@@ -524,7 +554,7 @@ pub fn hide_cameras(state: &mut State, app: &App) -> Option<UserAction> {
 }
 
 /// The connection is in `channel_id` or heading there, and has not failed.
-fn in_channel(app: &App, channel_id: Snowflake) -> bool {
+pub(super) fn in_channel(app: &App, channel_id: Snowflake) -> bool {
     let connection = &app.voice.connection;
     !matches!(connection, VoiceConnection::Failed { .. })
         && connection
@@ -732,17 +762,12 @@ pub fn view<'a>(call: &CallModel, media: &'a media::State, state: &State) -> Ele
                 .into()
         })
     });
-    container(
-        Stack::new()
-            .width(Fill)
-            .height(Fill)
-            .push(body)
-            .push(corners),
-    )
-    .width(Fill)
-    .height(Fill)
-    .style(surface)
-    .into()
+    let content = Stack::new()
+        .width(Fill)
+        .height(Fill)
+        .push(body)
+        .push(corners);
+    panel(Part::CallView, surface, content)
 }
 
 /// A voice channel the user is not in: its name, who is there, and "Join voice".
@@ -750,14 +775,7 @@ pub fn join_view<'a>(
     join: &JoinModel,
     images: Option<&crate::widgets::emoji::EmojiImages<'_>>,
 ) -> Element<'a, Message> {
-    // The name's emoji as images (#655).
-    let title = crate::widgets::emoji_text::name(&join.channel_name, images)
-        .size(TITLE_SIZE)
-        .line_height(TITLE_SIZE * 1.3)
-        .font(FONT_SANS_SEMIBOLD)
-        .style(|_: &Theme| iced::widget::text::Style {
-            color: Some(VOICE_TEXT_STRONG),
-        });
+    let title = join_title(join, images);
     let subtitle = text(match join.participants {
         0 => "No one is in voice".to_owned(),
         1 => "1 person is in voice".to_owned(),
@@ -766,7 +784,33 @@ pub fn join_view<'a>(
     .size(SUBTITLE_SIZE)
     .line_height(Pixels(SUBTITLE_SIZE * 1.4))
     .color(VOICE_TEXT_MUTED);
-    let join_button = button(container(text(JOIN_VOICE).font(FONT_SANS_SEMIBOLD)).center_y(Fill))
+    let content = container(
+        column![title, subtitle, join_button(join)]
+            .spacing(12)
+            .align_x(Center),
+    )
+    .center(Fill);
+    panel(Part::CallView, surface, content)
+}
+
+/// The same emoji-aware channel title in the ordinary join view and the preview.
+fn join_title<'a>(
+    join: &JoinModel,
+    images: Option<&crate::widgets::emoji::EmojiImages<'_>>,
+) -> Element<'a, Message> {
+    crate::widgets::emoji_text::name(&join.channel_name, images)
+        .size(TITLE_SIZE)
+        .line_height(TITLE_SIZE * 1.3)
+        .font(FONT_SANS_SEMIBOLD)
+        .style(|_: &Theme| iced::widget::text::Style {
+            color: Some(VOICE_TEXT_STRONG),
+        })
+        .into()
+}
+
+/// The only interactive control in the disconnected participant stage.
+fn join_button<'a>(join: &JoinModel) -> Element<'a, Message> {
+    button(container(text(JOIN_VOICE).font(FONT_SANS_SEMIBOLD)).center_y(Fill))
         .height(JOIN_BUTTON_HEIGHT)
         .padding(Padding {
             left: 16.0,
@@ -777,18 +821,50 @@ pub fn join_view<'a>(
             guild_id: join.guild_id,
             channel_id: join.channel_id,
         })
-        .style(palette::button::primary);
-    container(
-        column![title, subtitle, join_button]
-            .spacing(12)
-            .align_x(Center),
-    )
-    .center(Fill)
-    .style(surface)
-    .into()
+        .style(palette::button::primary)
+        .into()
 }
 
-fn surface(_theme: &Theme) -> container::Style {
+/// The gateway's existing participant list, with static avatars only. No TileModel,
+/// camera state, stream subscription, or speaking state is created for this preview.
+pub(super) fn preview_participants(
+    app: &App,
+    channel_id: Snowflake,
+) -> Vec<(String, flaxative_core::Avatar)> {
+    let guild_id = app.channels.by_id.get(&channel_id).and_then(|channel| channel.guild_id);
+    voice_channel_participants(app, channel_id)
+        .into_iter()
+        .map(|row| {
+            (
+                row.display_name,
+                media::user_avatar(app, row.user_id, guild_id),
+            )
+        })
+        .collect()
+}
+
+/// A read-only participant stage alongside voice chat, before the user joins the call.
+pub(super) fn preview_view<'a>(
+    join: &JoinModel,
+    app: &App,
+    media: &'a media::State,
+) -> Element<'a, Message> {
+    let faces = preview_participants(app, join.channel_id)
+        .into_iter()
+        .map(|(name, avatar)| (name, media.avatar(&avatar, Animate::No)))
+        .collect();
+    let title = join_title(join, media::name_images(app, media).as_ref());
+    let content = container(
+        column![title, compact::preview_faces(faces), join_button(join)]
+            .spacing(16)
+            .align_x(Center),
+    )
+    .center(Fill);
+    panel(Part::CallView, surface, content)
+}
+
+/// The dark surface of a call, whatever the theme.
+pub(super) fn surface(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(VOICE_SURFACE_0.into()),
         text_color: Some(VOICE_TEXT_STRONG),
@@ -819,5 +895,17 @@ mod tests {
             Message::OpenSoundboard.into_action(),
             Some(UserAction::OpenSoundboard)
         ));
+    }
+
+    #[test]
+    fn server_voice_chat_does_not_change_dm_chat_state() {
+        let mut state = State::default();
+        state.toggle_chat(true);
+        assert!(state.chat_open_for(true));
+        assert!(!state.chat_open_for(false));
+
+        state.toggle_chat(false);
+        assert!(state.chat_open_for(true));
+        assert!(state.chat_open_for(false));
     }
 }

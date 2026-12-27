@@ -109,7 +109,7 @@ the reason.
 | 9 | Tray | Menu: Status ▸ Online, Idle, Do not disturb, Invisible | same | In |
 | 10 | Tray | Menu: Accounts ▸ (two or more accounts) | same, `D/AccountMenu.ts` | NP — one account per client |
 | 11 | Tray | Menu, in voice: Mute / Unmute microphone, Deafen / Undeafen, Disconnect from {channel} | same | In |
-| 12 | Tray | Menu: Turn on / off custom CSS | same | 7 — custom themes are sub-project 7 |
+| 12 | Tray | Menu: Turn on / off custom CSS | same | 7 — custom themes are sub-project 7; "Turn off custom theme" is in the menu while one is worn (Settings spec §6.3) |
 | 13 | Tray | Menu: Update {app} now, Check for updates | same | In (the updater exists: Text chat 71–74) |
 | 14 | Tray | Menu: Copy build info | same | In |
 | 15 | Tray | Menu: Restart {app}, Quit {app} (5 s forced exit) | same | In |

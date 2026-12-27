@@ -267,6 +267,114 @@ impl fmt::Debug for Watch {
     }
 }
 
+/// A generation watcher that wakes an otherwise idle window without asking the renderer to
+/// draw just to poll. Only a new/removed frame makes a message. A single pending wake is
+/// sufficient because the renderer always reads the latest frame from the bus.
+#[derive(Clone, Hash)]
+struct PolledWatch {
+    watch: Watch,
+    interval: Duration,
+}
+
+impl PolledWatch {
+    fn queue_change(
+        &self,
+        sender: &mut iced::futures::channel::mpsc::Sender<()>,
+        pending: &mut bool,
+    ) -> bool {
+        if sender.is_closed() {
+            return false;
+        }
+        *pending |= self.watch.moved();
+        if *pending {
+            match sender.try_send(()) {
+                Ok(()) => *pending = false,
+                Err(error) if error.is_disconnected() => return false,
+                // A wake is already on its way. Keep the dirty flag until the next poll
+                // succeeds, so a change arriving as the receiver drains cannot be lost.
+                Err(_) => {}
+            }
+        }
+        true
+    }
+}
+
+fn polled_frames(poll: &PolledWatch) -> impl iced::futures::Stream<Item = ()> + use<> {
+    let poll = poll.clone();
+    // The one sender's guaranteed slot, no extra queue. A stalled renderer cannot accumulate
+    // thousands of frame messages. The thread ends when the subscription drops its receiver.
+    let (mut sender, receiver) = iced::futures::channel::mpsc::channel(0);
+    let _ = std::thread::Builder::new()
+        .name("video-generation-watch".to_owned())
+        .spawn(move || {
+            let mut pending = false;
+            while poll.queue_change(&mut sender, &mut pending) {
+                std::thread::sleep(poll.interval);
+            }
+        });
+    receiver
+}
+
+/// Polls the shared generation watcher on an independent, bounded timer rather than on
+/// window frames. Useful for a wallpaper: a slow or stalled decoder must not keep redrawing
+/// the entire window, but the next frame must still wake it. Other video widgets keep their
+/// current frame scheduling.
+pub(crate) fn polled_redraw_subscription(
+    bus: &FrameBus,
+    keys: impl IntoIterator<Item = VideoKey>,
+    interval: Duration,
+) -> Subscription<()> {
+    let watch = Watch::new(bus, keys);
+    if watch.keys.is_empty() {
+        return Subscription::none();
+    }
+    Subscription::run_with(PolledWatch { watch, interval }, polled_frames)
+}
+
+#[cfg(test)]
+mod polled_watch_tests {
+    use super::*;
+    use iced::futures::{FutureExt, StreamExt};
+
+    #[test]
+    fn polled_wallpaper_only_wakes_on_generation_and_never_loses_a_pending_change() {
+        let bus = FrameBus::new();
+        let poll = PolledWatch {
+            watch: Watch::new(&bus, [VideoKey::Wallpaper]),
+            interval: Duration::from_millis(33),
+        };
+        let (mut sender, mut receiver) = iced::futures::channel::mpsc::channel(0);
+        let mut pending = false;
+        let frame = |n| VideoFrame::i420(2, 2, 0, vec![n; 4], vec![128], vec![128]);
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert!(receiver.next().now_or_never().is_none(), "no frame, no wake");
+        bus.publish(VideoKey::Wallpaper, frame(1));
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+        for _ in 0..30 {
+            assert!(poll.queue_change(&mut sender, &mut pending));
+            assert!(receiver.next().now_or_never().is_none(), "a stalled frame must not redraw");
+        }
+        // A new frame while the previous wake is queued never accumulates a queue of frames.
+        bus.publish(VideoKey::Wallpaper, frame(2));
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        bus.publish(VideoKey::Wallpaper, frame(3));
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert!(pending, "the full channel deferred the latest change");
+        assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert!(!pending);
+        assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert!(receiver.next().now_or_never().is_none());
+        bus.remove(&VideoKey::Wallpaper);
+        assert!(poll.queue_change(&mut sender, &mut pending));
+        assert_eq!(receiver.next().now_or_never(), Some(Some(())), "remove clears the old picture");
+        drop(receiver);
+        assert!(!poll.queue_change(&mut sender, &mut pending), "hidden/closed subscription stops");
+    }
+}
+
 // --- The widget -------------------------------------------------------------------------
 
 /// The video widget of [`video`]; an [`Element`] through `into()`.
@@ -353,7 +461,7 @@ impl<M> Widget<M, Theme, iced::Renderer> for Video {
         theme: &Theme,
         style: &renderer::Style,
         layout: Layout<'_>,
-        cursor: mouse::Cursor,
+        _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
@@ -386,29 +494,11 @@ impl<M> Widget<M, Theme, iced::Renderer> for Video {
                     } else {
                         place.uv
                     },
+                    effect: Effect::NONE,
                     view: AtomicUsize::new(NO_VIEW),
                 };
-                // The shader widget is the one public way to hand iced_wgpu a primitive: it
-                // is drawn here, on the rectangle the frame covers.
-                let shader = Shader::new(Program(primitive))
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-                let shader_tree = Tree {
-                    tag: <Shader<M, Program> as Widget<M, Theme, iced::Renderer>>::tag(&shader),
-                    state: <Shader<M, Program> as Widget<M, Theme, iced::Renderer>>::state(&shader),
-                    children: Vec::new(),
-                };
-                let node = layout::Node::new(place.dest.size()).move_to(place.dest.position());
-                <Shader<M, Program> as Widget<M, Theme, iced::Renderer>>::draw(
-                    &shader,
-                    &shader_tree,
-                    renderer,
-                    theme,
-                    style,
-                    Layout::new(&node),
-                    cursor,
-                    viewport,
-                );
+                let program = Program(primitive);
+                draw_primitive(renderer, theme, style, program, place.dest, viewport);
             }
             iced::Renderer::Secondary(_) => {
                 let state = tree.state.downcast_ref::<State>();
@@ -539,6 +629,85 @@ fn draw_fallback(key: &VideoKey, state: &State, renderer: &mut iced::Renderer, d
 
 const NO_VIEW: usize = usize::MAX;
 
+/// What a theme does to the video behind the client.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Effect {
+    /// The blur's standard deviation, as a share of the frame's sides.
+    pub blur: Size,
+    pub brightness: f32,
+    pub opacity: f32,
+}
+
+impl Effect {
+    const NONE: Self = Self {
+        blur: Size::ZERO,
+        brightness: 1.0,
+        opacity: 1.0,
+    };
+}
+
+/// Whether `renderer` can show a video behind the client: only a GPU blurs it in time.
+pub(crate) const fn draws_behind(renderer: &iced::Renderer) -> bool {
+    matches!(renderer, iced::Renderer::Primary(_))
+}
+
+/// Draws the latest frame of `key` where and how `place` says for a frame of its size.
+/// Without a GPU it draws nothing.
+pub(crate) fn draw_behind(
+    renderer: &mut iced::Renderer,
+    theme: &Theme,
+    style: &renderer::Style,
+    (bus, key): (&FrameBus, VideoKey),
+    viewport: &Rectangle,
+    place: impl FnOnce((u32, u32)) -> (Placement, Effect),
+) {
+    let Some((generation, frame)) = bus.get(&key) else {
+        return;
+    };
+    if !draws_behind(renderer) || frame.validate().is_err() {
+        return;
+    }
+    let (Placement { dest, uv }, effect) = place((frame.width, frame.height));
+    if dest.width < 1.0 || dest.height < 1.0 {
+        return;
+    }
+    let primitive = VideoPrimitive {
+        key,
+        bus: bus.clone(),
+        generation,
+        frame,
+        uv,
+        effect,
+        view: AtomicUsize::new(NO_VIEW),
+    };
+    draw_primitive(renderer, theme, style, Program(primitive), dest, viewport);
+}
+
+/// The shader widget is the one public way to hand `iced_wgpu` a primitive: it is drawn here,
+/// on `dest`.
+pub(crate) fn draw_primitive(
+    renderer: &mut iced::Renderer,
+    theme: &Theme,
+    style: &renderer::Style,
+    program: impl shader::Program<()>,
+    dest: Rectangle,
+    viewport: &Rectangle,
+) {
+    let shader = Shader::<(), _>::new(program)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let shader: &dyn Widget<(), Theme, iced::Renderer> = &shader;
+    let tree = Tree {
+        tag: shader.tag(),
+        state: shader.state(),
+        children: Vec::new(),
+    };
+    let node = layout::Node::new(dest.size()).move_to(dest.position());
+    let cursor = mouse::Cursor::Unavailable;
+    let layout = Layout::new(&node);
+    shader.draw(&tree, renderer, theme, style, layout, cursor, viewport);
+}
+
 /// One draw of one key: the frame to show if the textures are older, and the part of it.
 struct VideoPrimitive {
     key: VideoKey,
@@ -547,9 +716,16 @@ struct VideoPrimitive {
     generation: u64,
     frame: VideoFrame,
     uv: Rectangle,
+    effect: Effect,
     /// The pipeline's view slot this draw got in `prepare` ([`NO_VIEW`] when there is
     /// nothing to draw).
     view: AtomicUsize,
+}
+
+impl VideoPrimitive {
+    fn blurs(&self) -> bool {
+        self.effect.blur.width > 0.0 || self.effect.blur.height > 0.0
+    }
 }
 
 impl fmt::Debug for VideoPrimitive {
@@ -572,6 +748,7 @@ impl Clone for VideoPrimitive {
             generation: self.generation,
             frame: self.frame.clone(),
             uv: self.uv,
+            effect: self.effect,
             view: AtomicUsize::new(NO_VIEW),
         }
     }
@@ -597,6 +774,16 @@ struct Planes {
     textures: [wgpu::Texture; 3],
     bind_group: wgpu::BindGroup,
     bus: FrameBus,
+    blurred: Option<Blurred>,
+}
+
+/// A frame's planes as a theme blurs them.
+struct Blurred {
+    /// The frame they were made of.
+    generation: u64,
+    blur: Size,
+    views: [wgpu::TextureView; 3],
+    bind_group: wgpu::BindGroup,
 }
 
 /// The part of a frame one draw shows (`View` in the shader).
@@ -609,6 +796,7 @@ struct ViewSlot {
 /// per-draw uniforms.
 struct VideoPipeline {
     pipeline: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
     planes_layout: wgpu::BindGroupLayout,
     view_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -618,7 +806,7 @@ struct VideoPipeline {
     next_view: usize,
 }
 
-const VIEW_BYTES: u64 = 16;
+const VIEW_BYTES: u64 = 32;
 
 impl shader::Pipeline for VideoPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
@@ -654,7 +842,7 @@ impl shader::Pipeline for VideoPipeline {
             label: Some("fluxer video view"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -668,38 +856,45 @@ impl shader::Pipeline for VideoPipeline {
             bind_group_layouts: &[&planes_layout, &view_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fluxer video"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(if format.is_srgb() {
-                    "fs_main_srgb"
-                } else {
-                    "fs_main"
+        let drawing = |label, entry_point, targets: &[Option<wgpu::ColorTargetState>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets,
                 }),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+                multiview: None,
+                cache: None,
+            })
+        };
+        let entry_point = if format.is_srgb() {
+            "fs_main_srgb"
+        } else {
+            "fs_main"
+        };
+        let window = wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let pipeline = drawing("fluxer video", entry_point, &[Some(window)]);
+        let planes = [(); 3].map(|()| Some(wgpu::TextureFormat::R8Unorm.into()));
+        let blur = drawing("fluxer video blur", "fs_blur", &planes);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("fluxer video"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -710,6 +905,7 @@ impl shader::Pipeline for VideoPipeline {
         });
         VideoPipeline {
             pipeline,
+            blur,
             planes_layout,
             view_layout,
             sampler,
@@ -744,31 +940,31 @@ fn i420_within(frame: &VideoFrame, max: u32) -> Option<VideoFrame> {
 impl VideoPipeline {
     fn planes(&self, device: &wgpu::Device, size: (u32, u32), bus: &FrameBus) -> Planes {
         let chroma = (size.0.div_ceil(2), size.1.div_ceil(2));
-        let texture = |label, (width, height): (u32, u32)| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
+        let written = wgpu::TextureUsages::COPY_DST;
         let textures = [
-            texture("fluxer video y", size),
-            texture("fluxer video u", chroma),
-            texture("fluxer video v", chroma),
+            plane(device, "fluxer video y", size, written),
+            plane(device, "fluxer video u", chroma, written),
+            plane(device, "fluxer video v", chroma, written),
         ];
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        Planes {
+            generation: 0,
+            size,
+            bind_group: self.planes_group(device, &views),
+            textures,
+            bus: bus.clone(),
+            blurred: None,
+        }
+    }
+
+    fn planes_group(
+        &self,
+        device: &wgpu::Device,
+        views: &[wgpu::TextureView; 3],
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fluxer video planes"),
             layout: &self.planes_layout,
             entries: &[
@@ -789,14 +985,92 @@ impl VideoPipeline {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        });
-        Planes {
-            generation: 0,
-            size,
-            textures,
-            bind_group,
-            bus: bus.clone(),
+        })
+    }
+
+    /// Blurs the planes of `key` as last uploaded, unless that is done: what is drawn again
+    /// without a new frame costs no more than a sharp one.
+    fn blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &VideoKey, blur: Size) {
+        let Some(planes) = self.keys.get(key) else {
+            return;
+        };
+        let (generation, size) = (planes.generation, planes.size);
+        let kept = planes.blurred.as_ref().filter(|kept| kept.blur == blur);
+        if kept.is_some_and(|kept| kept.generation == generation) {
+            return;
         }
+        let slot = self.view_slot(device);
+        let whole = Effect {
+            blur,
+            ..Effect::NONE
+        };
+        self.write_view(queue, slot, FULL, whole);
+        let made = self
+            .keys
+            .get_mut(key)
+            .and_then(|planes| planes.blurred.take())
+            .filter(|kept| kept.blur == blur);
+        let mut blurred = made.unwrap_or_else(|| {
+            let size = blurred_size(size, blur);
+            let views = [(); 3].map(|()| {
+                let drawn = wgpu::TextureUsages::RENDER_ATTACHMENT;
+                plane(device, "fluxer video blurred", size, drawn)
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            });
+            Blurred {
+                generation,
+                blur,
+                bind_group: self.planes_group(device, &views),
+                views,
+            }
+        });
+        blurred.generation = generation;
+        let Some(planes) = self.keys.get_mut(key) else {
+            return;
+        };
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let targets = blurred.views.each_ref().map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fluxer video blur"),
+            color_attachments: &targets,
+            ..wgpu::RenderPassDescriptor::default()
+        });
+        pass.set_pipeline(&self.blur);
+        pass.set_bind_group(0, &planes.bind_group, &[]);
+        pass.set_bind_group(1, &self.views[slot].bind_group, &[]);
+        pass.draw(0..4, 0..1);
+        drop(pass);
+        queue.submit([encoder.finish()]);
+        planes.blurred = Some(blurred);
+    }
+
+    fn write_view(&self, queue: &wgpu::Queue, slot: usize, uv: Rectangle, effect: Effect) {
+        let view = [
+            uv.x,
+            uv.y,
+            uv.x + uv.width,
+            uv.y + uv.height,
+            effect.blur.width,
+            effect.blur.height,
+            effect.brightness,
+            effect.opacity,
+        ];
+        let mut bytes = [0u8; VIEW_BYTES as usize];
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(view) {
+            *chunk = value.to_ne_bytes();
+        }
+        queue.write_buffer(&self.views[slot].buffer, 0, &bytes);
     }
 
     fn view_slot(&mut self, device: &wgpu::Device) -> usize {
@@ -821,6 +1095,44 @@ impl VideoPipeline {
         }
         index
     }
+}
+
+/// A texture for one plane, to be read by the shader and filled as `filled` says.
+fn plane(
+    device: &wgpu::Device,
+    label: &str,
+    (width, height): (u32, u32),
+    filled: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | filled,
+        view_formats: &[],
+    })
+}
+
+/// How large the blurred copy of a frame of `size` is: half as large each way where the blur
+/// hides that.
+fn blurred_size((width, height): (u32, u32), blur: Size) -> (u32, u32) {
+    let half = |side: u32, blur: f32| {
+        #[expect(clippy::cast_precision_loss, reason = "a frame's sides are small")]
+        let pixels = side as f32 * blur;
+        if pixels >= 2.0 {
+            side.div_ceil(2)
+        } else {
+            side
+        }
+    };
+    (half(width, blur.width), half(height, blur.height))
 }
 
 fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], stride: u32) {
@@ -880,18 +1192,11 @@ impl shader::Primitive for VideoPrimitive {
             planes.bus = self.bus.clone();
             count_upload(&self.key);
         }
-        let index = pipeline.view_slot(device);
-        let uv = [
-            self.uv.x,
-            self.uv.y,
-            self.uv.x + self.uv.width,
-            self.uv.y + self.uv.height,
-        ];
-        let mut bytes = [0u8; VIEW_BYTES as usize];
-        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(uv) {
-            *chunk = value.to_ne_bytes();
+        if self.blurs() {
+            pipeline.blur(device, queue, &self.key, self.effect.blur);
         }
-        queue.write_buffer(&pipeline.views[index].buffer, 0, &bytes);
+        let index = pipeline.view_slot(device);
+        pipeline.write_view(queue, index, self.uv, self.effect);
         self.view.store(index, Ordering::Release);
     }
 
@@ -901,8 +1206,10 @@ impl shader::Primitive for VideoPrimitive {
         else {
             return true;
         };
+        let blurred = planes.blurred.as_ref().filter(|_| self.blurs());
+        let shown = blurred.map_or(&planes.bind_group, |blurred| &blurred.bind_group);
         render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &planes.bind_group, &[]);
+        render_pass.set_bind_group(0, shown, &[]);
         render_pass.set_bind_group(1, &view.bind_group, &[]);
         render_pass.draw(0..4, 0..1);
         true

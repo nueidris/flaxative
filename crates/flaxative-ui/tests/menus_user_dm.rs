@@ -121,6 +121,7 @@ fn author_right_press_carries_message_for_report() {
         revealed_spoilers: &spoilers,
         revealed_attachments: &attachments,
         selection: flaxative_ui::widgets::text_selection::RowSelection::Off,
+        poll: None,
     };
     // A right press on the author's avatar asks for her menu, where the pointer is.
     let mut harness = Harness::new();

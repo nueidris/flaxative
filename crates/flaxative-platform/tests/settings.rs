@@ -3,6 +3,8 @@
 use std::fs;
 use std::time::Duration;
 
+use flaxative_core::client::AccountKey;
+use flaxative_core::desktop_tabs::DesktopTabSide;
 use flaxative_core::voice::stream::StreamAudioPref;
 use flaxative_core::voice::{
     DeviceId, EntranceListenerPrefs, NoiseSuppressionBackend, ParticipantVolumes, TransmitMode,
@@ -18,6 +20,78 @@ fn paths(dir: &tempfile::TempDir) -> Paths {
 
 fn file(paths: &Paths) -> std::path::PathBuf {
     settings::file(paths)
+}
+
+#[test]
+fn desktop_tabs_opt_in_defaults_off_and_persists() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = paths(&dir);
+    fs::create_dir_all(&paths.config_dir).expect("config dir");
+    // A prior native build persisted tabs without an opt-in bit. That state now migrates
+    // to the stable single-pane default while retaining its saved tab data.
+    fs::write(
+        file(&paths),
+        "[desktop_tabs]\nnext_id = \"2\"\nactive = \"1\"\n[[desktop_tabs.tabs]]\nid = \"1\"\naccount = 1\nchannel = \"100\"\npinned = true\n",
+    )
+    .expect("legacy settings");
+    let mut loaded = settings::load(&paths);
+    assert!(!loaded.desktop_tabs.enabled);
+    assert_eq!(loaded.desktop_tabs.tabs.len(), 1);
+    assert!(loaded.desktop_tabs.tabs[0].pinned);
+
+    loaded.desktop_tabs.enabled = true;
+    settings::save(&paths, &loaded).expect("save opt-in");
+    let reloaded = settings::load(&paths);
+    assert!(reloaded.desktop_tabs.enabled);
+    assert_eq!(reloaded.desktop_tabs.tabs, loaded.desktop_tabs.tabs);
+}
+
+#[test]
+fn desktop_tab_group_and_split_restore_with_transient_focus_reset() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = paths(&dir);
+    let mut loaded = settings::load(&paths);
+    loaded.desktop_tabs.enabled = true;
+    let left = loaded.desktop_tabs.open(AccountKey::FIRST, Snowflake(100)).expect("left tab");
+    let right = loaded.desktop_tabs.open(AccountKey::FIRST, Snowflake(200)).expect("right tab");
+    let group = loaded.desktop_tabs.add_group("Work".to_owned(), "blue".to_owned()).expect("group");
+    assert!(loaded.desktop_tabs.set_group(right, Some(group)));
+    assert!(loaded.desktop_tabs.open_split(left, right));
+    assert!(loaded.desktop_tabs.set_split_ratio(640));
+    loaded.desktop_tabs.groups[0].collapsed = true;
+    loaded.desktop_tabs.split_focus = DesktopTabSide::Right;
+    loaded.desktop_tabs.split_is_narrow = true;
+    loaded.desktop_tabs.split_narrow_right = true;
+
+    settings::save(&paths, &loaded).expect("save");
+    let reloaded = settings::load(&paths);
+    assert_eq!(reloaded.desktop_tabs.tabs, loaded.desktop_tabs.tabs);
+    assert_eq!(reloaded.desktop_tabs.groups, loaded.desktop_tabs.groups);
+    assert_eq!(reloaded.desktop_tabs.active, loaded.desktop_tabs.active);
+    assert_eq!(reloaded.desktop_tabs.split, loaded.desktop_tabs.split);
+    assert_eq!(reloaded.desktop_tabs.split.unwrap().ratio, 640);
+    assert_eq!(reloaded.desktop_tabs.split_focus, DesktopTabSide::Left);
+    assert!(!reloaded.desktop_tabs.split_is_narrow);
+    assert!(!reloaded.desktop_tabs.split_narrow_right);
+}
+
+#[test]
+fn desktop_tab_restore_rejects_cross_account_split_pair() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = paths(&dir);
+    fs::create_dir_all(&paths.config_dir).expect("config dir");
+    fs::write(
+        file(&paths),
+        "[desktop_tabs]\nenabled = true\nnext_id = \"3\"\nactive = \"1\"\n\
+         [[desktop_tabs.tabs]]\nid = \"1\"\naccount = 1\nchannel = \"100\"\npinned = false\n\
+         [[desktop_tabs.tabs]]\nid = \"2\"\naccount = 2\nchannel = \"200\"\npinned = false\n\
+         [desktop_tabs.split]\nleft = \"1\"\nright = \"2\"\nratio = 500\n",
+    )
+    .expect("settings with cross-account split");
+
+    let loaded = settings::load(&paths);
+    assert_eq!(loaded.desktop_tabs.tabs.len(), 2);
+    assert_eq!(loaded.desktop_tabs.split, None);
 }
 
 #[test]

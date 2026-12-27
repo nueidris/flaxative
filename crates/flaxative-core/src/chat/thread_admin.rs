@@ -73,8 +73,8 @@ pub fn purge_toast(deleted: u64) -> String {
 pub struct ThreadAdmin {
     /// The thread browser, while it is open.
     pub browser: Option<ThreadBrowserState>,
-    /// The last toast put up after a thread action, a purge or an edit the thread's state
-    /// refused, kept until the next.
+    /// The last toast put up after a thread action, a purge, an edit the thread's state
+    /// refused or a bookmark that could not be changed, kept until the next.
     pub toast: Option<String>,
     /// How many toasts were put up: each event that sets the toast counts one, the same
     /// text again included (`App::run`). The screen shows the toast when this changes

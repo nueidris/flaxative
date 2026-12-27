@@ -34,8 +34,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flaxative_core::chat::navigation;
+use flaxative_core::chat::poll_model;
 use flaxative_core::chat::thread_admin::StarterModel;
 use flaxative_core::selectors::{MessageListItem, message_list_with_offset};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, MessageState, UserAction};
 use fluxer_markdown_parser::Node;
 use fluxer_proto::Snowflake;
@@ -47,18 +49,20 @@ use iced::{Event, Fill, Length, Point, Rectangle, Size, Vector, mouse};
 use time::UtcOffset;
 use url::Url;
 
+use super::composer::status_rail::{self, panel_gap};
 use super::composer::{self, ComposerOptions};
 use super::message_actions::{self, hover_bar};
-use super::modals::reactors;
+use super::modals::{poll_voters, reactors};
 use crate::Element;
-use crate::theme::Theme;
+use crate::theme::{Theme, skin};
 use crate::widgets::day_separator;
 use crate::widgets::message_content::{
-    attachments, audio, forward, reactions, reply_preview, system,
+    attachments, audio, forward, poll, reactions, reply_preview, system,
 };
 use crate::widgets::message_list::blocked_group::{self, BlockedGroupView};
 use crate::widgets::message_list::{MessageList, ScrollMemory, dividers};
 use crate::widgets::message_row::{self, RowCtx, RowModel};
+use crate::widgets::panel::panel;
 use crate::widgets::rich_text::{self, parse_message};
 use crate::widgets::text_selection::{self, List, RowSelection, SelectedText, TextSelection};
 
@@ -70,6 +74,8 @@ pub const COMPOSER_MAX_SHARE: f32 = 0.5;
 struct Parsed {
     content: String,
     nodes: Vec<Node>,
+    /// The texts of its poll, which does not change.
+    poll: Vec<Node>,
 }
 
 /// The view-local state of the message view.
@@ -89,6 +95,10 @@ pub struct State {
     pub now_unix: i64,
     /// The reactors modal is open (its content is the store's `chat.reactions.reactors`).
     reactors_open: bool,
+    /// What the user has picked on the channel's polls, by message.
+    polls: HashMap<Snowflake, poll::Local>,
+    /// The modal of a poll's voters is open (its content is the store's `chat.polls.voters`).
+    voters_open: bool,
     /// The message actions: Shift, the open context menu, the forward modal, the hovered
     /// bar (Text chat 29).
     pub actions: message_actions::State,
@@ -116,6 +126,8 @@ impl Default for State {
             parsed: HashMap::new(),
             now_unix: 0,
             reactors_open: false,
+            polls: HashMap::new(),
+            voters_open: false,
             actions: message_actions::State::default(),
             announcements: super::announcements::State::default(),
             list: List::Channel,
@@ -182,6 +194,8 @@ impl State {
             self.revealed_attachments.clear();
             self.parsed.clear();
             self.reactors_open = false;
+            self.polls.clear();
+            self.voters_open = false;
             self.actions.close_all();
             self.announcements.close_all();
             self.selection = None;
@@ -206,6 +220,7 @@ impl State {
                     Parsed {
                         content: content.clone(),
                         nodes: parse_message(content),
+                        poll: poll::text_nodes(&record.message),
                     },
                 );
             }
@@ -229,9 +244,12 @@ impl State {
         }
     }
 
-    /// The parsed content of the open channel's messages, in no particular order.
+    /// The parsed content and poll texts of the open channel's messages, in no particular
+    /// order.
     pub fn parsed_nodes(&self) -> impl Iterator<Item = &[Node]> {
-        self.parsed.values().map(|parsed| parsed.nodes.as_slice())
+        self.parsed
+            .values()
+            .flat_map(|parsed| [parsed.nodes.as_slice(), parsed.poll.as_slice()])
     }
 
     /// The spoilered attachments the user has revealed in the open channel.
@@ -246,6 +264,12 @@ impl State {
         self.revealed.get(&message)
     }
 
+    /// What the user has picked on `message`'s poll in this view.
+    #[must_use]
+    pub fn poll(&self, message: Snowflake) -> Option<&poll::Local> {
+        self.polls.get(&message)
+    }
+
     /// The channel this state was last synced to.
     #[must_use]
     pub fn channel(&self) -> Option<Snowflake> {
@@ -256,6 +280,12 @@ impl State {
     #[must_use]
     pub fn reactors_open(&self) -> bool {
         self.reactors_open
+    }
+
+    /// Whether the modal of a poll's voters is open.
+    #[must_use]
+    pub fn voters_open(&self) -> bool {
+        self.voters_open
     }
 
     /// What is typed into the composer.
@@ -347,6 +377,13 @@ pub enum Message {
     },
     /// Something happened in the reactors modal.
     Reactors(reactors::Message),
+    /// Something happened on the poll of `message`.
+    Poll {
+        message: Snowflake,
+        event: poll::Message,
+    },
+    /// Something happened in the modal of a poll's voters.
+    PollVoters(poll_voters::Message),
     /// Something happened in a message's hover bar, its context menu, a confirm or the
     /// forward modal.
     Actions(message_actions::Message),
@@ -564,6 +601,7 @@ pub fn update_in(
         Message::Forward(forward::Message::RichText(event)) => rich_text_event(state, None, event),
         Message::Invite(event) => crate::widgets::message_content::invite::update(app, event),
         Message::Reactions { message, event } => match event {
+            reactions::Message::Context(..) => Vec::new(),
             reactions::Message::Toggle(emoji) => vec![UserAction::ToggleReaction {
                 channel_id,
                 message_id: message,
@@ -589,6 +627,21 @@ pub fn update_in(
             reactions::Message::AddReaction(_) => Vec::new(),
         },
         Message::Reactors(event) => reactors::update(&mut state.reactors_open, event, app),
+        Message::Poll { message, event } => {
+            let record = app
+                .messages
+                .by_channel
+                .get(&channel_id)
+                .and_then(|messages| messages.items.get(&message));
+            let Some(model) = record.and_then(|record| poll_model(app, &record.message)) else {
+                return Vec::new();
+            };
+            let local = state.polls.entry(message).or_default();
+            let action = poll::update(local, &event, &model, (channel_id, message));
+            state.voters_open |= matches!(action, Some(UserAction::OpenPollVoters { .. }));
+            action.into_iter().collect()
+        }
+        Message::PollVoters(event) => poll_voters::update(&mut state.voters_open, event, app),
         // The emoji picker it may ask for is the main screen's (`main::update` takes
         // these first).
         Message::Actions(message) => actions(state, message, app).actions,
@@ -715,7 +768,7 @@ pub fn preview<'a>(
 
 /// A double click on a message (the original's `ChannelMessage.handleDoubleClick`, with
 /// "Double-click a message to edit or reply" on): the user's own message is edited inline,
-/// anyone else's (or a forward) is replied to. Nothing for a message that is not sent, not
+/// anyone else's (or a forward, or a poll) is replied to. Nothing for a message that is not sent, not
 /// written by a user (a system message), already being edited or replied to, or in a channel
 /// the user cannot send to.
 /// With Shift held (Text chat 29) the reply does not mention the author.
@@ -756,7 +809,7 @@ fn double_click(
         .session
         .user()
         .is_some_and(|me| me.id == message.author.id);
-    if mine && message.message_snapshots.is_empty() {
+    if mine && message.message_snapshots.is_empty() && message.poll.is_none() {
         return Some(UserAction::StartEdit {
             channel_id,
             message_id,
@@ -949,7 +1002,7 @@ fn new_messages(app: &App, channel: Snowflake, offset: UtcOffset) -> Option<NewM
     })
 }
 
-fn guild_of(app: &App, channel: Snowflake) -> Option<Snowflake> {
+pub(super) fn guild_of(app: &App, channel: Snowflake) -> Option<Snowflake> {
     app.channels
         .by_id
         .get(&channel)
@@ -978,6 +1031,7 @@ fn row_ctx<'a>(
             .map(|parsed| parsed.nodes.as_slice()),
         revealed_spoilers: state.revealed.get(&message).unwrap_or(&NONE_REVEALED),
         revealed_attachments: &state.revealed_attachments,
+        poll: state.poll(message),
         selection: crate::widgets::text_selection::RowSelection::Off,
     }
 }
@@ -1007,6 +1061,15 @@ pub fn content_images(
     let mut avatars = Vec::new();
     let mut emoji = Vec::new();
     for channel in shown_channels(app) {
+        for candidate in flaxative_core::selectors::quick_reactions(
+            app,
+            Some(channel),
+            message_actions::menu::ADD_REACTION_COUNT,
+        ) {
+            if !emoji.contains(&candidate) {
+                emoji.push(candidate);
+            }
+        }
         let Some(messages) = app.messages.by_channel.get(&channel) else {
             continue;
         };
@@ -1015,13 +1078,11 @@ pub fn content_images(
         // The avatars of who is typing, over the composer (#211).
         avatars.extend(composer::status_rail::typing_avatars(app, channel).shown);
     }
-    // The quick reactions of the hover bar and the context menu (Text chat 29).
-    emoji.extend(flaxative_core::selectors::quick_reactions(
-        app,
-        message_actions::menu::ADD_REACTION_COUNT,
-    ));
     if let Some(model) = reactors::model(app) {
         emoji.extend(model.tabs.into_iter().map(|tab| tab.emoji));
+        avatars.extend(model.rows.into_iter().map(|row| row.avatar));
+    }
+    if let Some(model) = poll_voters::model(app) {
         avatars.extend(model.rows.into_iter().map(|row| row.avatar));
     }
     (avatars, emoji)
@@ -1085,7 +1146,7 @@ pub fn reacted_emoji(app: &App) -> Vec<(Snowflake, flaxative_core::chat::EmojiRe
         .collect()
 }
 
-fn content_images_of(
+pub(super) fn content_images_of(
     app: &App,
     messages: &flaxative_core::ChannelMessages,
     guild: Option<Snowflake>,
@@ -1105,6 +1166,7 @@ fn content_images_of(
                 .iter()
                 .map(|reaction| reactions::from_reaction(&reaction.emoji)),
         );
+        emoji.extend(poll::emoji_shown(&record.message));
     }
 }
 
@@ -1136,6 +1198,34 @@ pub fn author_avatars(app: &App, _state: &State) -> Vec<(Snowflake, flaxative_co
                     };
                     std::iter::once(own).chain(parent)
                 })
+        })
+        .collect()
+}
+
+/// The author and quoted-starter avatars for one location tab's message list.
+pub(super) fn author_avatars_in_channel(
+    app: &App,
+    channel: Snowflake,
+) -> Vec<(Snowflake, flaxative_core::Avatar)> {
+    let guild = guild_of(app, channel);
+    app.messages
+        .by_channel
+        .get(&channel)
+        .into_iter()
+        .flat_map(|messages| messages.items.values())
+        .flat_map(|record| {
+            let own = (
+                record.message.id,
+                message_row::author_avatar(app, guild, &record.message.author),
+            );
+            let parent = match super::threads::starter::model(app, &record.message) {
+                Some(StarterModel::Message(parent)) => Some((
+                    parent.id,
+                    message_row::author_avatar(app, guild, &parent.author),
+                )),
+                _ => None,
+            };
+            std::iter::once(own).chain(parent)
         })
         .collect()
 }
@@ -1222,7 +1312,7 @@ pub fn view_with_media<'a>(
         return container(iced::widget::space())
             .width(Fill)
             .height(Fill)
-            .style(surface)
+            .style(skin::surface(Part::ChannelEmpty, surface))
             .into();
     };
     view_channel(
@@ -1245,6 +1335,27 @@ pub fn view_channel<'a>(
     channel: Snowflake,
     options: &ComposerOptions,
     editor_id: &'static str,
+) -> Element<'a, Message> {
+    view_channel_with_list_id(
+        app,
+        state,
+        media,
+        channel,
+        options,
+        editor_id,
+        crate::widgets::message_list::ID,
+    )
+}
+
+/// `view_channel` with a distinct list operation id for a second visible message surface.
+pub fn view_channel_with_list_id<'a>(
+    app: &'a App,
+    state: &'a State,
+    media: Option<&'a crate::screens::main::media::State>,
+    channel: Snowflake,
+    options: &ComposerOptions,
+    editor_id: &'static str,
+    list_id: &'static str,
 ) -> Element<'a, Message> {
     let guild = guild_of(app, channel);
     let composer_view = composer::model(app, channel, options);
@@ -1302,17 +1413,13 @@ pub fn view_channel<'a>(
             .map(|popup| (Place::Popup, popup.map(Message::Composer)))
             .into_iter()
             .collect();
-        return container(ChatColumn {
-            panes: [
-                container(section).height(Fill).align_bottom(Fill).into(),
-                input,
-            ],
-            overlays,
-        })
-        .width(Fill)
-        .height(Fill)
-        .style(surface)
-        .into();
+        let section = container(section)
+            .width(Fill)
+            .height(Fill)
+            .align_bottom(Fill)
+            .padding(iced::Padding::ZERO.bottom(under_the_rail(panel_gap(app, channel))))
+            .into();
+        return chat(app, channel, section, input, overlays);
     }
     let first = items.first().cloned().filter(|_| has_welcome);
     let first_for_measure = first.clone();
@@ -1403,11 +1510,14 @@ pub fn view_channel<'a>(
             }
         },
     )
+    .id(list_id)
     .key(Some(channel))
     .memory(&state.scroll)
+    .end_space(under_the_rail(panel_gap(app, channel)))
     .metrics(message_row::layout_metrics(app))
     .reveal(navigation::reveal(app, channel))
     .to_end(state.to_end)
+    .smooth_wheel(super::media::smooth_scrolling(app))
     .on_reach_top(Message::ReachedTop)
     .on_at_bottom(Message::AtBottom)
     .on_visible(Message::VisibleRows);
@@ -1433,13 +1543,35 @@ pub fn view_channel<'a>(
 
     // The plus menu is drawn over the whole screen by `main::view` (its anchor is in window
     // coordinates).
+    chat(app, channel, list.into(), input, overlays)
+}
+
+/// How much of the messages panel's end the status rail takes for a [`panel_gap`].
+fn under_the_rail(gap: Option<f32>) -> f32 {
+    gap.map_or(0.0, |_| status_rail::rail_height())
+}
+
+/// `list` as the messages panel over `input`, on the chat surface.
+fn chat<'a>(
+    app: &App,
+    channel: Snowflake,
+    list: Element<'a, Message>,
+    input: Element<'a, Message>,
+    overlays: Vec<(Place, Element<'a, Message>)>,
+) -> Element<'a, Message> {
+    let list = panel(
+        Part::Messages,
+        |_: &Theme| container::Style::default(),
+        list,
+    );
     container(ChatColumn {
-        panes: [list.into(), input],
+        panes: [list, input],
         overlays,
+        gap: panel_gap(app, channel),
     })
     .width(Fill)
     .height(Fill)
-    .style(surface)
+    .style(skin::surface(Part::Chat, surface))
     .into()
 }
 
@@ -1481,6 +1613,17 @@ pub(crate) fn row_message(
         message_row::Message::Retry { nonce } => Message::Retry { nonce },
         message_row::Message::CancelUpload { nonce } => Message::CancelUpload { nonce },
         message_row::Message::RichText(event) => Message::RichText { message: id, event },
+        message_row::Message::Poll(event) => match event {
+            poll::Message::Question(event) => Message::RichText { message: id, event },
+            poll::Message::ViewPoll {
+                channel_id,
+                message_id,
+            } => Message::System(system::Message::Link(system::Link::JumpToMessage {
+                channel_id,
+                message_id,
+            })),
+            event => Message::Poll { message: id, event },
+        },
         message_row::Message::Attachment(event) => Message::Attachment { message: id, event },
         message_row::Message::Embed(event) => Message::Embed { message: id, event },
         message_row::Message::Invite(crate::widgets::message_content::invite::Message::Menu {
@@ -1621,15 +1764,12 @@ fn row_view<'a>(
             let editor = (state.composer.editing() == Some(id))
                 .then(|| composer::edit_box(app, &state.composer, edit_view))
                 .flatten();
-            let row = match editor {
-                Some(editor) => message_row::view_editing(
-                    record,
-                    *grouped_with_previous,
-                    &ctx,
-                    editor.map(message_row::Message::Editor),
-                ),
-                None => message_row::view(record, *grouped_with_previous, &ctx),
-            };
+            let row = message_row::view_tight(
+                record,
+                *grouped_with_previous,
+                &ctx,
+                editor.map(|editor| editor.map(message_row::Message::Editor)),
+            );
             let row: Element<'a, Message> =
                 row.map(move |message| row_message(channel, id, message));
             // The publish nudge under the user's newest unpublished message, in line with
@@ -1692,6 +1832,7 @@ fn row_view<'a>(
                     ..container::Style::default()
                 })
                 .into();
+            let row = message_row::spaced(app, row, *grouped_with_previous);
             let row = hover_bar::over(row, bar, *grouped_with_previous);
             message_actions::row_input(
                 row,
@@ -1741,6 +1882,10 @@ struct ChatColumn<'a> {
     /// The list and the composer.
     panes: [Element<'a, Message>; 2],
     overlays: Vec<(Place, Element<'a, Message>)>,
+    /// The space between the list and the composer's box when a theme sets it
+    /// ([`panel_gap`]): the list ends where the status rail does. Without one it ends where
+    /// the rail begins.
+    gap: Option<f32>,
 }
 
 impl<'a> ChatColumn<'a> {
@@ -1812,26 +1957,29 @@ impl Widget<Message, Theme, iced::Renderer> for ChatColumn<'_> {
             &limits(size.width, composer_height),
         );
         let input_height = input_node.size().height;
-        let list_height = (size.height - input_height).max(0.0);
+        let input_top = (size.height - input_height).max(0.0);
+        let list_height = input_top + under_the_rail(self.gap);
         let list_node =
             list.as_widget_mut()
                 .layout(list_tree, renderer, &limits(size.width, list_height));
-        let mut children = vec![list_node, input_node.move_to(Point::new(0.0, list_height))];
+        let mut children = vec![list_node, input_node.move_to(Point::new(0.0, input_top))];
         for ((place, overlay), overlay_tree) in self.overlays.iter_mut().zip(overlay_trees) {
             let node = match place {
                 Place::Popup => {
                     // The bottom of the popup is this far above the box (under the status
                     // rail).
                     let bottom =
-                        list_height + composer::status_rail::HEIGHT - composer::POPUP_OFFSET;
-                    let width = size.width - 2.0 * composer::MARGIN_X;
+                        input_top + status_rail::rail_height() + self.gap.unwrap_or_default()
+                            - composer::POPUP_OFFSET;
+                    let margins = composer::margins();
+                    let width = size.width - margins.left - margins.right;
                     let node = overlay.as_widget_mut().layout(
                         overlay_tree,
                         renderer,
                         &limits(width, bottom),
                     );
                     let height = node.size().height;
-                    node.move_to(Point::new(composer::MARGIN_X, (bottom - height).max(0.0)))
+                    node.move_to(Point::new(margins.left, (bottom - height).max(0.0)))
                 }
                 Place::Top => {
                     let width = size.width - 2.0 * dividers::BANNER_INSET;
@@ -1849,7 +1997,11 @@ impl Widget<Message, Theme, iced::Renderer> for ChatColumn<'_> {
                     let pill = node.size();
                     node.move_to(Point::new(
                         ((size.width - pill.width) / 2.0).max(0.0),
-                        (list_height - pill.height - dividers::PILL_MARGIN).max(0.0),
+                        (list_height
+                            - under_the_rail(self.gap)
+                            - pill.height
+                            - dividers::PILL_MARGIN)
+                            .max(0.0),
                     ))
                 }
             };

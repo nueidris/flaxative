@@ -125,6 +125,13 @@ pub struct Guild {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub roles: Vec<Role>,
+    /// Configured member-selectable role sections returned with guild data.
+    #[serde(
+        default,
+        deserialize_with = "null_to_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub self_assignable_role_sections: Vec<SelfAssignableRoleSection>,
     #[serde(
         default,
         deserialize_with = "null_to_default",
@@ -201,11 +208,35 @@ pub struct Role {
     pub hoist: bool,
     #[serde(default, deserialize_with = "null_to_default")]
     pub mentionable: bool,
+    /// Whether the server manages this role and disallows manual changes.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub managed: bool,
     /// Role icon hash.
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
     pub unicode_emoji: Option<String>,
+}
+
+/// A server-configured group of roles members may select for themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfAssignableRoleSection {
+    pub id: Snowflake,
+    pub content: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub roles: Vec<SelfAssignableRole>,
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub max_roles: Option<u32>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub required_role_ids: Vec<Snowflake>,
+}
+
+/// A role choice in a self-assignable role section.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfAssignableRole {
+    pub id: Snowflake,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// A user's membership in a guild (`GuildMemberResponse`).

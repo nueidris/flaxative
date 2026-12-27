@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Version=1.5
-Name=Flaxative Preview
+Name=Aurora Preview
 GenericName=Instant Messenger
 Comment=Instant messaging and VoIP
 Exec=flaxative %U

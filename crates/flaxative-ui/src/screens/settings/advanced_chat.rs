@@ -24,6 +24,7 @@ use flaxative_core::App;
 use flaxative_core::UserAction;
 use flaxative_core::chat::links::trusts_all_links;
 use flaxative_core::chat::settings::{ChatSettingChange, ChatSettings, display};
+use flaxative_core::theme_css::Part;
 use iced::widget::text::LineHeight;
 use iced::widget::{
     Column, button, column, container, mouse_area, opaque, row, space, stack, svg, text, toggler,
@@ -39,7 +40,10 @@ use crate::screens::main::message_actions::confirm::{
 use crate::screens::main::screenshare::picker::on_escape;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{DARK, Theme, palette};
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::modal;
 
 /// The section's heading (the Advanced tab's chat category, `MESSAGES_AND_MEDIA_DESCRIPTOR`).
 pub const TITLE: &str = "Chat";
@@ -683,13 +687,8 @@ pub fn group_over<'a>(
     group: Group,
 ) -> Element<'a, super::Message> {
     let close = super::Message::AdvancedChat(Message::Close);
-    let backdrop = mouse_area(container(space()).width(Fill).height(Fill).style(
-        |_theme: &Theme| container::Style {
-            background: Some(palette::BACKDROP.into()),
-            ..container::Style::default()
-        },
-    ))
-    .on_press(close);
+    let backdrop = container(space()).width(Fill).height(Fill);
+    let backdrop = mouse_area(backdrop.style(modal::backdrop_style)).on_press(close);
     let dialog = opaque(dialog(model, group).map(super::Message::AdvancedChat));
     stack![screen, backdrop, container(dialog).center(Fill)].into()
 }
@@ -744,15 +743,15 @@ fn dialog<'a>(model: &AdvancedChatModel, group: Group) -> Element<'a, Message> {
         .width(Fill),
     )
     .width(DIALOG_WIDTH)
-    .style(|theme: &Theme| container::Style {
+    .style(surface(Part::Modal, |theme: &Theme| container::Style {
         border: Border {
             color: theme.colors().background_header_secondary,
             width: 1.0,
             radius: 8.0.into(),
         },
         ..palette::container::secondary(theme)
-    })
-    .into()
+    }))
+    .on_glass(Part::Modal, modal::RADIUS)
 }
 
 /// `screen` with `confirm`'s dialog over it (`ConfirmModal`, `Modal.Root size="small"`): the
@@ -814,5 +813,5 @@ fn confirm_card<'a>(confirm: Confirm) -> Element<'a, Message> {
     ])
     .width(confirm_modal::WIDTH)
     .style(card_style)
-    .into()
+    .on_glass(Part::Modal, modal::RADIUS)
 }

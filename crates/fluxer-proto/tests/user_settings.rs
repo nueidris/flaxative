@@ -77,7 +77,9 @@ fn read(settings: &UserSettings, member: &str) -> Option<String> {
         "status_resets_to" => format!("{:?}", settings.status_resets_to()),
         "theme" => format!("{:?}", settings.theme()),
         "guild_positions" => format!("{:?}", settings.guild_positions()),
+        "guild_folders" => format!("{:?}", settings.guild_folders()),
         "locale" => format!("{:?}", settings.locale()),
+        "regional_format" => format!("{:?}", settings.regional_format()),
         "restricted_guilds" => format!("{:?}", settings.restricted_guilds()),
         "bot_restricted_guilds" => format!("{:?}", settings.bot_restricted_guilds()),
         "default_guilds_restricted" => format!(

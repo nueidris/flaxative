@@ -335,7 +335,7 @@ enum Msg {
     Input(Box<PresenterInput>),
     Preview,
     /// An avatar load ended: the picture, or `None` when it failed.
-    Avatar(Url, Option<LoadedImage>),
+    Avatar(Url, Option<Arc<LoadedImage>>),
     /// The clock moved (a fake clock); look again.
     Tick,
     /// The surface queued events (its wake, #1062): read them.
@@ -753,7 +753,7 @@ impl Worker {
         self.step();
     }
 
-    fn avatar_arrived(&mut self, url: Url, image: Option<LoadedImage>) {
+    fn avatar_arrived(&mut self, url: Url, image: Option<Arc<LoadedImage>>) {
         let Some(image) = image else {
             tracing::debug!("overlay: an avatar could not be loaded; the default stays");
             return;
@@ -971,7 +971,7 @@ impl Worker {
             let loader = Arc::clone(loader);
             let tx = self.tx.clone();
             spawner.spawn(async move {
-                let image = loader.load(url.clone()).await.ok();
+                let image = loader.load_shared(url.clone()).await.ok();
                 let _ = tx.send(Msg::Avatar(url, image));
             });
             tracing::debug!("overlay: loading an avatar");

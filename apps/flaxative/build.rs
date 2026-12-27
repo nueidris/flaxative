@@ -21,6 +21,10 @@
 
 use std::process::Command;
 
+#[cfg(windows)]
+#[path = "../../crates/flaxative-core/src/branding.rs"]
+mod branding;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=FLUXER_GIT_SHA");
@@ -134,12 +138,12 @@ fn embed_windows_resources() {
     let icon = std::path::Path::new(&manifest_dir).join(ICON);
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon(&icon.to_string_lossy());
-    // The Preview build's own product name in Explorer and Task Manager (`preview` feature,
-    // `flaxative_platform::APP_DISPLAY_NAME`; #1319); the daily build's is the package metadata.
-    if std::env::var_os("CARGO_FEATURE_PREVIEW").is_some() {
-        resource.set("ProductName", "Flaxative Preview");
-        resource.set("FileDescription", "Flaxative Preview");
-    }
+    // Explorer/Task Manager share the runtime's visible name; the binary filename,
+    // installer identity and user storage remain their established values.
+    println!("cargo:rerun-if-changed=../../crates/flaxative-core/src/branding.rs");
+    let name = branding::name(std::env::var_os("CARGO_FEATURE_PREVIEW").is_some());
+    resource.set("ProductName", name);
+    resource.set("FileDescription", name);
     if let Err(error) = resource.compile_for("flaxative") {
         let required = std::env::var("FLUXER_REQUIRE_ICON").is_ok_and(|value| value == "1");
         assert!(

@@ -25,8 +25,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use fluxer_proto::gateway::PollVote;
 use fluxer_proto::gateway::events::MessageUpdate;
-use fluxer_proto::models::{MessageReference, SendMessageRequest, StickerItem};
+use fluxer_proto::models::{MessageReference, Poll, SendMessageRequest, StickerItem};
 use fluxer_proto::{
     Attachment, GatewayEvent, Message, MessageType, Reaction, ReactionEmoji, Snowflake, Timestamp,
     UserPrivate,
@@ -40,6 +41,7 @@ use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::EffectId;
 use crate::ui::UiState;
 
+pub(crate) mod polls;
 pub mod preload;
 
 /// How many messages one history request asks for. A shorter answer means the channel has
@@ -76,6 +78,8 @@ pub struct Messages {
     latest: HashMap<Snowflake, Message>,
     /// The hover preload and the preview preload (#1259).
     preload: preload::Preload,
+    /// Which poll votes the records already count.
+    votes: polls::VoteLog,
 }
 
 /// What is loaded of one channel.
@@ -217,12 +221,13 @@ pub struct PendingMessage {
 }
 
 /// What the pending row of a send shows besides its text, as the original's optimistic
-/// message carries the picked sticker and the saved media's file (`sendOptimisticMessage`,
-/// #374).
+/// message carries the picked sticker, the saved media's file (`sendOptimisticMessage`,
+/// #374) and the poll.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingPreview {
     pub sticker_items: Vec<StickerItem>,
     pub attachments: Vec<Attachment>,
+    pub poll: Option<Box<Poll>>,
 }
 
 impl Messages {
@@ -324,7 +329,20 @@ impl Messages {
                 }
                 ApiResult::Edited(message) => {
                     if let Some(record) = self.record_mut(message.channel_id, message.id) {
-                        record.message = (**message).clone();
+                        let held = std::mem::replace(&mut record.message, (**message).clone());
+                        if let (Some(mut held), Some(new)) = (held.poll, &mut record.message.poll) {
+                            polls::merge(&mut held, new);
+                            *new = held;
+                        }
+                    }
+                }
+                ApiResult::PollVoted {
+                    channel_id,
+                    message_id,
+                    answers,
+                } => {
+                    if let Some(poll) = self.poll_mut(*channel_id, *message_id) {
+                        polls::voted(poll, answers);
                     }
                 }
                 ApiResult::Deleted {
@@ -348,7 +366,10 @@ impl Messages {
                 _ => {}
             },
             CoreEvent::Gateway(event) => match event {
-                GatewayEvent::Ready(_) => self.reload(ui.selected_channel, effects),
+                GatewayEvent::Ready(_) => {
+                    self.votes.clear();
+                    self.reload(ui.selected_channel, effects);
+                }
                 GatewayEvent::MessageCreate(message) => self.on_create(message, me, channels),
                 GatewayEvent::MessageUpdate(update) => self.on_update(update),
                 GatewayEvent::MessageDelete { id, channel_id, .. } => {
@@ -404,6 +425,33 @@ impl Messages {
                 } => {
                     if let Some(record) = self.sent_mut(*channel_id, *message_id) {
                         record.message.reactions.clear();
+                    }
+                }
+                GatewayEvent::PollVoteAdd(event) => {
+                    let votes = std::slice::from_ref(&event.vote);
+                    self.on_poll_votes(event.channel_id, event.message_id, votes, me.id, true);
+                }
+                GatewayEvent::PollVoteAddMany(event) => self.on_poll_votes(
+                    event.channel_id,
+                    event.message_id,
+                    &event.votes,
+                    me.id,
+                    true,
+                ),
+                GatewayEvent::PollVoteRemove(event) => {
+                    let votes = std::slice::from_ref(&event.vote);
+                    self.on_poll_votes(event.channel_id, event.message_id, votes, me.id, false);
+                }
+                GatewayEvent::PollVoteRemoveMany(event) => self.on_poll_votes(
+                    event.channel_id,
+                    event.message_id,
+                    &event.votes,
+                    me.id,
+                    false,
+                ),
+                GatewayEvent::PollOwnVotesUpdate(own) => {
+                    if let Some(poll) = self.poll_mut(own.channel_id, own.message_id) {
+                        polls::set_own(poll, &own.answer_ids);
                     }
                 }
                 GatewayEvent::ChannelDelete(channel) => self.forget(channel.id),
@@ -509,7 +557,11 @@ impl Messages {
 
     /// The channel (or thread) is gone: so is everything loaded of it.
     fn forget(&mut self, channel_id: Snowflake) {
-        self.by_channel.remove(&channel_id);
+        if let Some(channel) = self.by_channel.remove(&channel_id) {
+            for id in channel.items.keys() {
+                self.votes.forget(*id);
+            }
+        }
         self.latest.remove(&channel_id);
         self.sending
             .retain(|_, (sending_to, _)| *sending_to != channel_id);
@@ -821,6 +873,9 @@ impl Messages {
         if let Some(channel) = self.by_channel.get_mut(&channel_id) {
             channel.remove(ids);
         }
+        for id in ids {
+            self.votes.forget(*id);
+        }
         if self
             .latest
             .get(&channel_id)
@@ -834,6 +889,34 @@ impl Messages {
     fn sent_mut(&mut self, channel_id: Snowflake, id: Snowflake) -> Option<&mut MessageRecord> {
         self.record_mut(channel_id, id)
             .filter(|record| record.state == MessageState::Sent)
+    }
+
+    /// The poll of a message the server has.
+    fn poll_mut(&mut self, channel_id: Snowflake, id: Snowflake) -> Option<&mut Poll> {
+        self.sent_mut(channel_id, id)?.message.poll.as_deref_mut()
+    }
+
+    fn on_poll_votes(
+        &mut self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        votes: &[PollVote],
+        me: Snowflake,
+        add: bool,
+    ) {
+        let poll = self
+            .by_channel
+            .get_mut(&channel_id)
+            .and_then(|channel| channel.items.get_mut(&message_id))
+            .and_then(|record| record.message.poll.as_deref_mut());
+        let Some(poll) = poll else {
+            // What was noted of its votes is out of date once one is missed.
+            self.votes.forget(message_id);
+            return;
+        };
+        for vote in votes {
+            self.votes.apply(poll, message_id, me, vote, add);
+        }
     }
 
     /// One reaction added or removed on the server. Counts are all the client has of other
@@ -1019,6 +1102,7 @@ impl Messages {
                     referenced_message: None,
                     nonce: Some(nonce.clone()),
                     call: None,
+                    poll: preview.poll,
                 },
                 state: MessageState::Pending,
             },
@@ -1161,6 +1245,11 @@ fn apply_update(message: &mut Message, update: &MessageUpdate) {
     }
     if let Some(mentions) = &update.mentions {
         message.mentions.clone_from(mentions);
+    }
+    match (&mut message.poll, &update.poll) {
+        (Some(held), Some(new)) => polls::merge(held, new),
+        (held @ None, Some(new)) => *held = Some(new.clone()),
+        (_, None) => {}
     }
 }
 

@@ -4,6 +4,7 @@
 //! screen: [`model`] reads `&App` through the selectors of `flaxative-core`, and the views in
 //! the sibling modules only draw what it returns.
 
+use flaxative_core::chat::system_text::role_color;
 use flaxative_core::selectors::DmRowModel;
 use flaxative_core::selectors::cosmetics::RowCosmetics;
 use flaxative_core::selectors::members::{
@@ -11,7 +12,7 @@ use flaxative_core::selectors::members::{
     status_of,
 };
 use flaxative_core::selectors::sidebar::{ChannelIcon, RowClick, row_click, row_icon};
-use flaxative_core::selectors::{VoiceBadge, channel_tree, dm_list, guild_order, rail_dms};
+use flaxative_core::selectors::{VoiceBadge, channel_tree, dm_list, rail_dms};
 use flaxative_core::settings::accessibility::{
     RowClick as VoiceClick, VoiceRowOutcome, voice_row_click,
 };
@@ -19,7 +20,7 @@ use flaxative_core::{
     App, Auth, Avatar, MediaImage, MuteTarget, mention_count, notif_settings, unread,
 };
 use fluxer_proto::prefs::AccessibilityValues;
-use fluxer_proto::{Channel, ChannelType, Snowflake, UserStatus};
+use fluxer_proto::{Channel, ChannelType, GuildMember, Snowflake, UserPartial, UserStatus};
 
 use super::media::user_avatar;
 
@@ -81,6 +82,8 @@ pub struct HomeItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuildRailItem {
     pub id: Snowflake,
+    /// Shared by consecutive members of one named folder.
+    pub folder: Option<std::sync::Arc<fluxer_proto::models::settings::GuildFolder>>,
     /// Empty for a guild known only as an unavailable stub.
     pub name: String,
     /// The icon image (still and, for an `a_` hash, animated), when the guild has one.
@@ -124,10 +127,23 @@ pub struct SidebarModel {
     /// How the banner is laid out (#208).
     pub banner_layout: BannerLayout,
     pub sections: Vec<SidebarSectionModel>,
+    /// Account-scoped Favorite channel shortcuts that still resolve to accessible channels.
+    pub favorites: Vec<ChannelItem>,
+    /// Account-synced categories and only their currently accessible favorites.
+    pub favorite_categories: Vec<FavoriteCategoryModel>,
     /// The DM list's rows while no guild is selected (the sections are then empty).
     pub dms: Option<Vec<DmRowModel>>,
     /// The personal notes entry above them, when the server sent the notes channel.
     pub notes: Option<super::dms::notes::NotesEntry>,
+}
+
+/// A Favorite category uses the same channel rows as the rest of the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavoriteCategoryModel {
+    pub id: String,
+    pub name: String,
+    pub collapsed: bool,
+    pub channels: Vec<ChannelItem>,
 }
 
 /// How the sidebar lays out the guild banner (`useGuildBannerPresentation.ts`,
@@ -224,6 +240,8 @@ pub struct ChannelItem {
     pub selected: bool,
     pub unread: bool,
     pub mentions: u32,
+    /// Typing on a nonselected guild channel; not the composer's or DM's indicator.
+    pub typing: Option<super::channel_typing::Indicator>,
     /// The channel is muted by its own override (`isChannelDirectlyMuted`): the row is drawn
     /// at half opacity (`ChannelItem.module.css` `.channelItemMutedState`, Daily use 30).
     pub muted: bool,
@@ -231,6 +249,22 @@ pub struct ChannelItem {
     /// to join voice channels" and "Confirm before joining voice channels" say (Settings
     /// plan Task 20, `settings::accessibility::voice_row_click`). `None` for other rows.
     pub voice_clicks: Option<VoiceClicks>,
+    /// The permitted hover controls on a guild voice channel.
+    pub voice_actions: Option<VoiceRowActions>,
+}
+
+/// Each field is derived from current permissions and the existing accessibility setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceRowActions {
+    pub chat: bool,
+    pub invite: bool,
+    pub edit: bool,
+}
+
+impl VoiceRowActions {
+    pub(crate) fn any(self) -> bool {
+        self.chat || self.invite || self.edit
+    }
 }
 
 /// What a click and a double click on a voice channel's row do.
@@ -265,6 +299,11 @@ pub fn group_dm_color(channel_id: Snowflake) -> u32 {
 }
 
 impl ChannelItem {
+    /// A channel remains visible in a collapsed category, as in ChannelListContent.
+    pub(crate) fn visible_when_collapsed(&self, connected: bool) -> bool {
+        self.selected || self.unread || self.mentions > 0 || connected
+    }
+
     /// What a click on the row asks for (`row_click`): select it, join the voice channel,
     /// open the link channel's URL through the external-link check, or fold the category.
     #[must_use]
@@ -303,6 +342,16 @@ impl ChannelItem {
                 guild_id,
                 channel_id,
             },
+            VoiceRowOutcome::Open
+                if self
+                    .voice_clicks
+                    .is_some_and(|clicks| clicks.double == VoiceRowOutcome::Join) =>
+            {
+                super::Message::VoiceChannelAction {
+                    channel_id,
+                    action: super::VoiceChannelAction::OpenChat,
+                }
+            }
             VoiceRowOutcome::Open | VoiceRowOutcome::Nothing => {
                 super::Message::SelectChannel(channel_id)
             }
@@ -555,6 +604,10 @@ pub struct MemberModel {
     pub status: UserStatus,
     /// The member owns the guild.
     pub owner: bool,
+    /// The colour (`0xRRGGBB`) of their highest role that has one, as in the messages.
+    pub role_color: Option<u32>,
+    /// The account is a bot's.
+    pub bot: bool,
     /// The member's avatar for the guild, else the user's.
     pub avatar: Avatar,
     /// The custom status line under the name; `None` without one. In a community's list it
@@ -620,6 +673,69 @@ impl MemberModel {
     }
 }
 
+/// Accessible, sorted Favorites rows, in the same order as the sidebar renders them.
+pub(super) fn favorite_sidebar(app: &App) -> (Vec<ChannelItem>, Vec<FavoriteCategoryModel>) {
+    app.user_settings.queue.prefs().map_or_else(
+        || (Vec::new(), Vec::new()),
+        |prefs| {
+            let state = &prefs.favorites;
+            let mut entries = state.channels.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|favorite| favorite.position);
+            let row = |favorite: &fluxer_proto::prefs::FavoriteChannel| {
+                let channel = flaxative_core::settings::favorite_channel(
+                    app,
+                    &favorite.channel_id,
+                    &favorite.guild_id,
+                )?;
+                if state.hide_muted_channels
+                    && channel.guild_id.is_some()
+                    && flaxative_core::notif_settings::is_category_or_channel_muted(
+                        app, channel.id,
+                    )
+                {
+                    return None;
+                }
+                Some(channel_item(
+                    app,
+                    channel,
+                    flaxative_core::notif_settings::muted_until(
+                        app,
+                        MuteTarget::Channel(channel.id),
+                    )
+                    .is_some(),
+                ))
+            };
+            let mut categories = state.categories.iter().collect::<Vec<_>>();
+            categories.sort_by_key(|category| category.position);
+            let nested = categories
+                .iter()
+                .map(|category| FavoriteCategoryModel {
+                    id: category.id.clone(),
+                    name: category.name.clone(),
+                    collapsed: state.collapsed_category_ids.contains(&category.id),
+                    channels: entries
+                        .iter()
+                        .filter(|favorite| favorite.parent_id.as_ref() == Some(&category.id))
+                        .filter_map(|favorite| row(favorite))
+                        .collect(),
+                })
+                .collect();
+            // A removed or unknown parent never hides an otherwise accessible shortcut.
+            let ungrouped = entries
+                .iter()
+                .filter(|favorite| {
+                    favorite
+                        .parent_id
+                        .as_ref()
+                        .is_none_or(|id| !categories.iter().any(|category| &category.id == id))
+                })
+                .filter_map(|favorite| row(favorite))
+                .collect();
+            (ungrouped, nested)
+        },
+    )
+}
+
 /// What the main screen shows for `app`, its member list at the first screen with the
 /// Activity section collapsed ([`model_with`] with a fresh `member_list::State`). A
 /// logged-out store gives an empty screen.
@@ -662,6 +778,7 @@ pub fn model_with(app: &App, list: &super::member_list::State) -> MainModel {
             .collect(),
         None => Vec::new(),
     };
+    let (favorites, favorite_categories) = favorite_sidebar(app);
     let dm_rows = selected_guild.is_none().then(|| super::dms::rows(app));
     let title = selected_guild
         .and_then(|id| app.guilds.by_id.get(&id))
@@ -724,6 +841,8 @@ pub fn model_with(app: &App, list: &super::member_list::State) -> MainModel {
                 .map(|record| BannerLayout::of(&record.guild))
                 .unwrap_or_default(),
             sections,
+            favorites,
+            favorite_categories,
             dms: dm_rows,
             notes: selected_guild
                 .is_none()
@@ -751,10 +870,18 @@ pub(crate) fn rail_parts(app: &App) -> (HomeItem, Vec<DmRowModel>, Vec<GuildRail
             sum.saturating_add(mention_count(app, channel.id))
         }),
     };
-    let guilds = guild_order(app)
-        .into_iter()
-        .filter_map(|id| guild_item(app, id, selected_guild == Some(id)))
-        .collect();
+    let mut guilds = Vec::new();
+    for run in flaxative_core::selectors::sidebar::guild_sections(app) {
+        let folder = std::sync::Arc::new(run);
+        for &id in &folder.guild_ids {
+            if let Some(mut item) = guild_item(app, id, selected_guild == Some(id)) {
+                if folder.id.is_some() {
+                    item.folder = Some(std::sync::Arc::clone(&folder));
+                }
+                guilds.push(item);
+            }
+        }
+    }
     (home, rail_dms(app), guilds)
 }
 
@@ -785,6 +912,7 @@ fn guild_item(app: &App, id: Snowflake, selected: bool) -> Option<GuildRailItem>
         .collect();
     Some(GuildRailItem {
         id,
+        folder: None,
         name: record.guild.name.clone(),
         icon: match &app.session.auth {
             Auth::LoggedIn { endpoints, .. } => {
@@ -816,7 +944,19 @@ fn channel_item(app: &App, channel: &Channel, muted: bool) -> ChannelItem {
         selected: app.ui.selected_channel == Some(channel.id),
         unread: unread(app, channel.id),
         mentions: mention_count(app, channel.id),
+        typing: super::channel_typing::model(
+            app,
+            channel.id,
+            channel.guild_id,
+            app.ui.selected_channel == Some(channel.id),
+        ),
         muted,
+        voice_actions: (channel.r#type == ChannelType::GuildVoice).then(|| VoiceRowActions {
+            chat: !flaxative_core::selectors::settings_pages::accessibility(app)
+                .voice_channel_join_requires_double_click,
+            invite: flaxative_core::invites::can_invite(app, channel.id),
+            edit: flaxative_core::menus::can_edit_channel(app, channel.id),
+        }),
         voice_clicks: (channel.r#type == ChannelType::GuildVoice).then(|| {
             VoiceClicks::of(
                 &flaxative_core::selectors::settings_pages::accessibility(app),
@@ -1030,35 +1170,40 @@ fn member_model(
     if players_only && game.is_none() {
         return None;
     }
+    // The row's member is the copy the member list brought; the member cache and the user
+    // store are refreshed by `GUILD_MEMBER_UPDATE` and `USER_UPDATE`, so both are preferred
+    // (#1103), as `display_name` does.
+    let record = app.guilds.by_id.get(&guild);
+    let current = record
+        .and_then(|record| record.members.get(&user_id))
+        .unwrap_or(&member.member);
+    let user = app.users.get(user_id).or_else(|| current.user.full());
     Some(MemberModel {
         user_id,
         name: display_name(app, user_id, Some(guild)),
         status: member.status.clone(),
         owner: owner == Some(user_id),
-        avatar: member_avatar(app, guild, &member.member),
+        role_color: record.and_then(|record| role_color(record, &current.roles)),
+        bot: user.is_some_and(|user| user.bot),
+        avatar: member_avatar(app, guild, current, user),
         custom_status,
         game,
         cosmetics: member.cosmetics.clone(),
     })
 }
 
-/// The avatar of a member-list row: the member's own avatar for the guild, else the user's.
-///
-/// The row's `member` is the copy the member list brought; the member cache and the user
-/// store are refreshed by `GUILD_MEMBER_UPDATE` and `USER_UPDATE`, so both are preferred
-/// (#1103), as `display_name` does.
-fn member_avatar(app: &App, guild: Snowflake, member: &fluxer_proto::GuildMember) -> Avatar {
+/// The avatar of a member-list row: the own avatar of `member` for the guild, else that of
+/// `user`.
+fn member_avatar(
+    app: &App,
+    guild: Snowflake,
+    member: &GuildMember,
+    user: Option<&UserPartial>,
+) -> Avatar {
     let user_id = member.user.id();
     let Auth::LoggedIn { endpoints, .. } = &app.session.auth else {
         return Avatar::Default(flaxative_core::media_urls::default_avatar_index(user_id));
     };
-    let member = app
-        .guilds
-        .by_id
-        .get(&guild)
-        .and_then(|record| record.members.get(&user_id))
-        .unwrap_or(member);
-    let user = app.users.get(user_id).or_else(|| member.user.full());
     match user {
         Some(user) => flaxative_core::member_avatar(
             endpoints,

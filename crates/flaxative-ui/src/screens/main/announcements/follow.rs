@@ -13,6 +13,7 @@
 //! models neither, spec §15), and so is its success modal.
 
 use flaxative_core::selectors::{can_follow, follow_targets};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{ChannelType, Snowflake};
 use iced::widget::text::{LineHeight, Wrapping};
@@ -26,7 +27,8 @@ use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::tokens::DARK;
 use crate::theme::{Theme, palette};
-use crate::widgets::button as buttons;
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::{button as buttons, modal};
 
 /// `FOLLOW_DESCRIPTOR`: the header button and the modal's button.
 pub const FOLLOW: &str = "Follow";
@@ -403,7 +405,7 @@ pub fn view<'a>(model: &FollowModel) -> Element<'a, Message> {
     .width(WIDTH)
     .clip(true)
     .style(card_style)
-    .into()
+    .on_glass(Part::Modal, modal::RADIUS)
 }
 
 fn muted(theme: &Theme) -> text::Style {

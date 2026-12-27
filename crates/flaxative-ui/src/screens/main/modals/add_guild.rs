@@ -753,7 +753,7 @@ pub fn card<'a>(view: &AddGuildView, state: &'a State, app: &'a App) -> Element<
                     .width(ICON_SIZE)
                     .height(ICON_SIZE)
                     .content_fit(ContentFit::Cover)
-                    .border_radius(ICON_SIZE / 2.0)
+                    .border_radius(crate::theme::view_corner(ICON_SIZE / 2.0))
                     .into(),
                 None => placeholder(name),
             };
@@ -1022,7 +1022,7 @@ fn import_preview<'a>(
             .width(ICON_SIZE)
             .height(ICON_SIZE)
             .content_fit(ContentFit::Cover)
-            .border_radius(ICON_SIZE / 2.0)
+            .border_radius(crate::theme::view_corner(ICON_SIZE / 2.0))
             .into(),
         None => placeholder(&preview.name),
     };

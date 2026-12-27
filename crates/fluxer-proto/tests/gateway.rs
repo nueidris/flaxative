@@ -445,9 +445,9 @@ fn close_codes_match_the_fork_and_keep_unknown_values() {
 }
 
 #[test]
-fn all_84_dispatch_names_are_classified() {
+fn all_89_dispatch_names_are_classified() {
     let all: BTreeSet<&str> = DISPATCH_NAMES.into_iter().collect();
-    assert_eq!(all.len(), 84, "DISPATCH_NAMES has a duplicate");
+    assert_eq!(all.len(), 89, "DISPATCH_NAMES has a duplicate");
     let typed: BTreeSet<&str> = TYPED_DISPATCH_NAMES.iter().copied().collect();
     let untyped: BTreeSet<&str> = UNTYPED_IN_FOUNDATION.iter().copied().collect();
     assert_eq!(

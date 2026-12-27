@@ -37,7 +37,7 @@ use url::Url;
 
 use super::emoji::{self, EmojiImages, EmojiRef};
 use super::inline_flow::{InlineFlow, Run};
-use crate::theme::Theme;
+use crate::theme::{Theme, user_fonts};
 
 type Renderer = iced::Renderer;
 type Paragraph = <Renderer as core_text::Renderer>::Paragraph;
@@ -424,6 +424,7 @@ impl<'a> EmojiText<'a> {
 
     fn key(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        user_fonts::generation().hash(&mut hasher);
         self.size.to_bits().hash(&mut hasher);
         self.line_height.to_bits().hash(&mut hasher);
         self.font.hash(&mut hasher);

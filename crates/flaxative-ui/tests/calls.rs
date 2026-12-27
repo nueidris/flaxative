@@ -309,3 +309,66 @@ fn dm_call_bar_opens_more_options() {
         "{texts:?}"
     );
 }
+
+#[test]
+fn joined_dm_banner_renders_the_watchable_share_and_routes_watch() {
+    use flaxative_core::voice::{TrackSource, VoiceEvent};
+    use flaxative_core::CoreEvent;
+    use flaxative_ui::screens::main::call::{self, stream_tile};
+    use fluxer_proto::{GatewayEvent, stream::StreamKey};
+    use serde_json::json;
+
+    let mut app = in_dm();
+    call_create(&mut app, &[ADA], &[]);
+    let mut sharing = common::voice_state(ADA, "remote-dm");
+    sharing["guild_id"] = serde_json::Value::Null;
+    sharing["channel_id"] = json!(DM_ADA.to_string());
+    sharing["self_stream"] = json!(true);
+    common::voice_update(&mut app, sharing);
+    assert!(dm_header::row_model(&app).expect("call row").streams.is_empty(),
+        "an unjoined call does not expose the stream stage");
+
+    user(&mut app, UserAction::AcceptCall(DM_ADA));
+    let server = GatewayEvent::from_dispatch("VOICE_SERVER_UPDATE", json!({
+        "token": "fixture-token",
+        "endpoint": "wss://fluxer.example/livekit",
+        "channel_id": DM_ADA.to_string(),
+        "connection_id": "own-dm",
+    })).expect("synthetic DM server");
+    app.apply(CoreEvent::Gateway(server));
+    app.apply(CoreEvent::Voice(VoiceEvent::Connected));
+    let identity = format!("user_{ADA}_remote-dm");
+    app.apply(CoreEvent::Voice(VoiceEvent::ParticipantJoined { identity: identity.clone() }));
+    app.apply(CoreEvent::Voice(VoiceEvent::TrackPublished {
+        identity: identity.clone(), sid: "TR_dm_screen".into(), source: TrackSource::ScreenShare,
+    }));
+
+    let key = StreamKey::new(None, Some(DM_ADA), "remote-dm");
+    let row = dm_header::row_model(&app).expect("joined call");
+    assert_eq!(row.streams.len(), 1);
+    assert_eq!(row.streams[0].key, key);
+    assert!(matches!(row.streams[0].overlay, stream_tile::Overlay::Watch { .. }));
+    let mut local = Local::default();
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(dm_header::row_view(&row, &local.media));
+    let (_, bounds) = harness.placed(&mut frame).into_iter()
+        .find(|(label, _)| label == stream_tile::WATCH_STREAM)
+        .expect("Watch button is in the actual DM banner");
+    let messages = harness.click(&mut frame, Point::new(bounds.center_x(), bounds.center_y()), mouse::Button::Left);
+    drop(frame);
+    assert!(messages.contains(&calls::Message::Controls(call::Message::WatchStream(key.clone()))));
+    let actions = main::update(&mut local, Message::Calls(calls::Message::Controls(call::Message::WatchStream(key.clone()))), &app);
+    assert!(matches!(actions.as_slice(), [UserAction::WatchStream(watched)] if *watched == key));
+    for action in actions { user(&mut app, action); }
+    assert!(app.voice.streams.watching.contains(&key));
+
+    // A synthetic first frame changes the same tile to live remote video identity.
+    app.apply(CoreEvent::Voice(VoiceEvent::VideoFrameInfo {
+        identity, sid: "TR_dm_screen".into(), width: 1280, height: 720,
+    }));
+    let row = dm_header::row_model(&app).expect("still in the same call");
+    assert!(matches!(&row.streams[0].video,
+        Some(flaxative_video::VideoKey::Remote { sid }) if sid == "TR_dm_screen"));
+    assert_eq!(row.streams[0].overlay, stream_tile::Overlay::None);
+    assert!(row.streams[0].info.is_some(), "first-frame state, not a preview");
+}

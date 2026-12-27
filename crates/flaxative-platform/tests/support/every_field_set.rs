@@ -18,6 +18,7 @@ use flaxative_core::chat::{
     ArchivedFilter, ChatSettings, ForumFilters, LocalChatSettings, MediaVolume, PlaybackRates,
 };
 use flaxative_core::client::AccountKey;
+use flaxative_core::desktop_tabs::{DesktopTabs};
 use flaxative_core::games::settings::{AddedGame, GameKey, GamesSettings, QuickShareProfile};
 use flaxative_core::machine::settings::{AccountLocal, AccountRecord, AccountsStored};
 use flaxative_core::overlay::settings::{
@@ -224,6 +225,7 @@ pub fn shell_settings() -> ShellSettings {
         direct_input: !d.direct_input,
         portal_consent: other(&PortalConsent::ALL, d.portal_consent),
         status_api_control: !d.status_api_control,
+        disable_builtin_keybinds: !d.disable_builtin_keybinds,
     }
 }
 
@@ -380,6 +382,16 @@ pub fn every_field_set() -> LocalSettings {
     let appearance = AppearanceLocal::default();
     let update = UpdateSettings::default();
     let media = MediaVolume::default();
+    let mut desktop_tabs = DesktopTabs::default();
+    desktop_tabs.enabled = true;
+    let first_tab = desktop_tabs.open(AccountKey::FIRST, Snowflake(101)).expect("first tab");
+    let group = desktop_tabs
+        .add_group("Work".to_owned(), "blue".to_owned())
+        .expect("tab group");
+    assert!(desktop_tabs.set_group(first_tab, Some(group)));
+    assert!(desktop_tabs.toggle_pin(first_tab));
+    let second_tab = desktop_tabs.open(AccountKey::FIRST, Snowflake(102)).expect("second tab");
+    assert!(desktop_tabs.open_split(first_tab, second_tab));
     LocalSettings {
         instance_url: Url::parse(INSTANCE).expect("a URL"),
         installation_id: Uuid::from_u128(0x0b0e_6f0e_6a53_4c0e_9d0a_3f1f_8f1d_2c3b),
@@ -391,6 +403,7 @@ pub fn every_field_set() -> LocalSettings {
             h: not(window.h, 900, 910),
             maximized: !window.maximized,
         },
+        desktop_tabs: Box::new(desktop_tabs),
         notifications_enabled: !d.notifications_enabled,
         status_api: StatusApiSettings {
             enabled: !d.status_api.enabled,
@@ -450,6 +463,12 @@ pub fn every_field_set() -> LocalSettings {
             theme_sync: !appearance.theme_sync,
             local_theme: other(&Theme::ALL, appearance.local_theme),
             system_title_bar: Some(!appearance.system_title_bar.unwrap_or(false)),
+            app_font: if appearance.app_font == flaxative_core::settings::local::AppFontKind::System
+            {
+                flaxative_core::settings::local::AppFontKind::FluxerSans
+            } else {
+                flaxative_core::settings::local::AppFontKind::System
+            },
         }),
         accessibility: Box::new(AccessibilityLocal {
             sync_reduced_motion: !access.sync_reduced_motion,
@@ -459,6 +478,7 @@ pub fn every_field_set() -> LocalSettings {
             keep_sticker_animation: !access.keep_sticker_animation,
             show_member_name_styles: !access.show_member_name_styles,
             show_community_tags: !access.show_community_tags,
+            smooth_scrolling: !access.smooth_scrolling,
         }),
         chat_local: Box::new(ChatLocal {
             hide_blocked_messages: !ChatLocal::default().hide_blocked_messages,

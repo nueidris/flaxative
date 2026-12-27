@@ -40,8 +40,9 @@ pub struct WellKnown {
         skip_serializing_if = "Option::is_none"
     )]
     pub gif: Option<Box<GifConfig>>,
-    /// `community` (`InstanceCommunitySchema`), raw: only the stock community is read
-    /// ([`WellKnown::stock_community`]). Boxed: the document travels inside `CoreEvent`.
+    /// `community` (`InstanceCommunitySchema`), raw, read through
+    /// [`WellKnown::stock_community`] and [`WellKnown::personal_notes_enabled`]. Boxed: the
+    /// document travels inside `CoreEvent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community: Option<Box<Value>>,
     /// `registration` and `app_public`, raw, read through [`WellKnown::registration`].
@@ -247,6 +248,17 @@ impl WellKnown {
             .and_then(Value::as_str)
             .and_then(|id| id.parse::<u64>().ok())
             .map(crate::Snowflake)
+    }
+
+    /// `community.personal_notes_enabled`: every user has a Personal Notes channel. Absent or
+    /// not a boolean: enabled, as the original reads it (`Channels.ts` `personalNotesEnabled`).
+    #[must_use]
+    pub fn personal_notes_enabled(&self) -> bool {
+        self.community
+            .as_deref()
+            .and_then(|community| community.get("personal_notes_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
     }
 
     /// `features.soundboard`: whether the instance has the soundboard (#1407). The soundboard

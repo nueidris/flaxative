@@ -837,7 +837,7 @@ pub fn gifv<'a>(
                 .width(size.width)
                 .height(size.height)
                 .content_fit(ContentFit::Cover)
-                .border_radius(radius)
+                .border_radius(crate::theme::view_corner(radius))
                 .into(),
             None => container(space())
                 .width(size.width)

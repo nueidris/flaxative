@@ -867,12 +867,12 @@ fn quick_reactions_defaults_and_frecency() {
     let mut app = fresh_app();
     // No use yet: the original's defaults, thumbsup, ok_hand, tada, heart.
     assert_eq!(
-        quick_reactions(&app, 4),
+        quick_reactions(&app, Some(TEXT), 4),
         ["👍", "👌", "🎉", "❤️"]
             .map(|surrogates| EmojiRef::Unicode(surrogates.to_owned()))
             .to_vec()
     );
-    assert_eq!(quick_reactions(&app, 2).len(), 2);
+    assert_eq!(quick_reactions(&app, Some(TEXT), 2).len(), 2);
 
     // Frecency first, defaults after, no duplicates; a custom emoji the client knows.
     let mut frecency = BTreeMap::new();
@@ -892,10 +892,16 @@ fn quick_reactions_defaults_and_frecency() {
             animated: true,
         }],
     );
-    let quick = quick_reactions(&app, 5);
+    let favorite_key = app
+        .chat
+        .expressions
+        .emoji_key(&EmojiRef::Unicode("❤️".to_owned()));
+    app.chat.expressions.favorite_emojis.push(favorite_key);
+    let quick = quick_reactions(&app, Some(TEXT), 5);
     assert_eq!(
         quick,
         [
+            EmojiRef::Unicode("❤️".to_owned()),
             EmojiRef::Unicode("🔥".to_owned()),
             EmojiRef::Unicode("🎉".to_owned()),
             EmojiRef::Custom {
@@ -904,7 +910,6 @@ fn quick_reactions_defaults_and_frecency() {
                 animated: true,
             },
             EmojiRef::Unicode("👍".to_owned()),
-            EmojiRef::Unicode("👌".to_owned()),
         ]
     );
 }

@@ -8,7 +8,7 @@
 //! The badge is the original's: the screen share icon when somebody shares (Screen share spec
 //! §10), else the camera when somebody has one on (Camera spec §10.3), else the speaker
 //! (`SpeakerHighIcon`, #1579). Members merely online get no badge. The original's folders
-//! (`GuildFolderItem.tsx:269`) wear it too; this rail has no folders.
+//! (`GuildFolderItem.tsx:269`) wear it while collapsed.
 //!
 //! A right press on a guild opens its [`menus`] at the cursor (Daily use 29). The add button
 //! after the guilds opens "Create or join a community" (Daily use 34b). A muted guild's
@@ -29,11 +29,12 @@
 //! colour over the icon. The mention badge stays as it is. The selected community keeps its
 //! bar (spec §15 D7); the DM button and the DMs never take a number (D12).
 
+use iced::alignment::Horizontal;
 use iced::widget::tooltip::Position;
 use iced::widget::{
-    button, column, container, image, mouse_area, pin, scrollable, space, stack, svg, text,
+    button, column, container, image, mouse_area, pin, row, scrollable, space, stack, svg, text,
 };
-use iced::{Center, ContentFit, Fill, Padding, Pixels, border};
+use iced::{Center, Fill, Length, Padding, Pixels, Size, border};
 
 use super::Message;
 use super::media::{self, Animate, Hovered};
@@ -43,14 +44,18 @@ use super::rail_model::RailModel;
 use crate::Element;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::{RailSide, mixed};
 use crate::theme::{DARK, Theme};
 use crate::widgets::badge;
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::key_press::key_press;
+use crate::widgets::panel::panel;
+use crate::widgets::sideways::sideways;
 use crate::widgets::tooltip::{name_tooltip_for, name_tooltip_with, tooltip_for};
 use flaxative_core::AccountKey;
 use flaxative_core::machine::AccountHealth;
 use flaxative_core::selectors::{DmAvatar, DmRowModel, VoiceBadge};
+use flaxative_core::theme_css::{Part, States};
 
 /// `--guild-list-item-gap: 0.375rem`.
 const ITEM_GAP: f32 = 6.0;
@@ -139,15 +144,14 @@ pub fn view<'a>(
     add_menu_open: bool,
     images: Option<&EmojiImages<'_>>,
     keys: bool,
+    favorites_selected: bool,
 ) -> Element<'a, Message> {
-    let layout = DARK.layout;
-    let spacing = DARK.spacing;
     let grouped = rail.grouped();
 
-    let mut items = column![].spacing(ITEM_GAP);
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
     for (index, group) in rail.groups.iter().enumerate() {
         if index > 0 {
-            items = items.push(group_divider());
+            items.push(group_divider());
         }
         let in_account = grouped.then_some(group.key);
         let wrap = move |element: Element<'a, Message>| -> Element<'a, Message> {
@@ -162,78 +166,222 @@ pub fn view<'a>(
                 collapsed: group.collapsed,
                 keys,
             });
-            items = items.push(group_label(group.key, label, tooltip.as_deref(), toggle));
+            items.push(group_label(group.key, label, tooltip.as_deref(), toggle));
         }
         let mark = if grouped {
             HealthMark::of(group.health)
         } else {
             None
         };
-        items = items.push(wrap(home_item(&group.home, mark)));
+        let favorites = favorites_selected && group.front;
+        items.push(wrap(home_item(
+            &group.home,
+            mark,
+            group.home.selected && !favorites,
+        )));
         if grouped && (group.health == AccountHealth::Rejected || group.collapsed) {
             continue;
         }
-        items = group
-            .rail_dms
-            .iter()
-            .fold(items, |items, dm| {
-                items.push(wrap(dm_item(dm, media, group.front, images)))
-            })
-            .push(divider());
-        items = group
-            .guilds
-            .iter()
-            .fold(items, |items, guild| {
-                items.push(wrap(guild_item(guild, media, group.front, images)))
-            })
-            .push(wrap(add_item(add_menu_open && group.front)));
+        items.push(wrap(favorites_item(favorites)));
+        let dms = group.rail_dms.iter();
+        items.extend(dms.map(|dm| wrap(dm_item(dm, media, group.front, images))));
+        items.push(divider());
+        for members in group.guilds.chunk_by(|a, b| {
+            a.folder.as_ref().and_then(|f| f.id) == b.folder.as_ref().and_then(|f| f.id)
+        }) {
+            let guilds = members.iter().map(|guild| {
+                wrap(guild_item(
+                    guild,
+                    media,
+                    group.front,
+                    images,
+                    guild.selected && !favorites,
+                ))
+            });
+            let Some(folder) = members.first().and_then(|guild| guild.folder.as_deref()) else {
+                items.extend(guilds);
+                continue;
+            };
+            let Some(id) = folder.id else {
+                items.extend(guilds);
+                continue;
+            };
+            let expanded = media.expanded_folders.contains(&(group.key, id));
+            let header = folder_header((group.key, id), folder, members, expanded, media, images);
+            if expanded {
+                items.push(expanded_folder(header, guilds, folder.color));
+            } else {
+                items.push(header);
+            }
+        }
+        items.push(wrap(add_item(add_menu_open && group.front)));
     }
     if rail.add_button {
-        items = items.push(group_divider()).push(add_account_item());
+        items.push(group_divider());
+        items.push(add_account_item());
     }
 
-    container(
-        scrollable(
-            container(items)
-                // `.guildListScrollContainer { padding-top: --spacing-1; padding-bottom: --spacing-2 }`
-                .padding(Padding {
-                    top: spacing.s1,
-                    bottom: spacing.s2,
-                    ..Padding::ZERO
-                })
-                .width(Fill),
-        )
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::hidden(),
-        ))
-        .height(Fill),
+    let thickness = thickness();
+    let list = if side().across() {
+        container(across(items)).width(Fill).height(thickness)
+    } else {
+        container(down(items)).width(thickness).height(Fill)
+    };
+    panel(
+        Part::GuildRail,
+        crate::theme::palette::container::secondary,
+        list,
     )
-    .width(layout.guild_list_width)
+}
+
+/// The rail's `items` one under the other, scrolling when they do not fit.
+fn down<'a>(items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    scrollable(
+        container(column(items).spacing(ITEM_GAP))
+            // `.guildListScrollContainer { padding-top: --spacing-1; padding-bottom: --spacing-2 }`
+            .padding(Padding {
+                top: DARK.spacing.s1,
+                bottom: DARK.spacing.s2,
+                ..Padding::ZERO
+            })
+            .width(Fill),
+    )
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::hidden(),
+    ))
     .height(Fill)
-    .style(crate::theme::palette::container::secondary)
     .into()
+}
+
+/// The rail's `items` in a row, for a CSS theme that lays the rail across the screen.
+fn across<'a>(mut items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let theme = crate::theme::view_theme();
+    let stands = theme.skin().map(|skin| skin.rail_row());
+    let reversed = stands.is_some_and(|stands| stands.reversed);
+    let mut ends = [DARK.spacing.s1, DARK.spacing.s2];
+    if reversed {
+        items.reverse();
+        ends.reverse();
+    }
+    let list = scrollable(
+        container(row(items).spacing(ITEM_GAP).height(Fill))
+            .padding(Padding::ZERO.left(ends[0]).right(ends[1]))
+            .height(Fill),
+    )
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::hidden(),
+    ))
+    .height(Fill);
+    let list = if reversed { list.anchor_right() } else { list };
+    container(sideways(list))
+        .width(Fill)
+        .align_x(stands.map_or(Horizontal::Left, |stands| stands.align))
+        .into()
+}
+
+/// `rail` at its edge of the screen, with `content` in the rest.
+pub fn beside<'a, M: 'a>(rail: Element<'a, M>, content: Element<'a, M>) -> Element<'a, M> {
+    match side() {
+        RailSide::Left => row![rail, content].into(),
+        RailSide::Right => row![content, rail].into(),
+        RailSide::Top => column![rail, content].into(),
+        RailSide::Bottom => column![content, rail].into(),
+    }
+}
+
+/// The edge of the screen the rail is at, the left one unless a CSS theme moves it. What is
+/// drawn on the rail's outer edge and beside it goes with it.
+fn side() -> RailSide {
+    crate::theme::view_theme()
+        .skin()
+        .map(|skin| skin.rail_side())
+        .unwrap_or_default()
+}
+
+fn tooltip_side() -> Position {
+    match side() {
+        RailSide::Left => Position::Right,
+        RailSide::Right => Position::Left,
+        RailSide::Top => Position::Bottom,
+        RailSide::Bottom => Position::Top,
+    }
+}
+
+/// The rail's thickness: `--layout-guild-list-width`, or what a CSS theme makes of it.
+fn thickness() -> f32 {
+    crate::theme::view_theme()
+        .skin()
+        .map_or(DARK.layout.guild_list_width, |skin| skin.rail_width())
+}
+
+/// The size of an item's slot: the rail's thickness by `--guild-list-item-box-size` along it.
+fn slot_size() -> Size {
+    let along = DARK.layout.guild_item_box;
+    if side().across() {
+        Size::new(along, thickness())
+    } else {
+        Size::new(thickness(), along)
+    }
+}
+
+/// [`slot_size`] as an item is laid out: it fills the rail's thickness.
+fn slot_lengths() -> Size<Length> {
+    let size = slot_size();
+    if side().across() {
+        Size::new(size.width.into(), Fill)
+    } else {
+        Size::new(Fill, size.height.into())
+    }
+}
+
+/// `mark`, flush with the rail's outer edge and centred on its slot.
+fn at_edge<'a>(mark: Element<'a, Message>) -> Element<'a, Message> {
+    let mark = container(mark);
+    let slot = slot_size();
+    match side() {
+        RailSide::Left => mark.center_y(slot.height),
+        RailSide::Right => mark.center_y(slot.height).align_right(Fill),
+        RailSide::Top => mark.center_x(slot.width),
+        RailSide::Bottom => mark.center_x(slot.width).align_bottom(Fill),
+    }
+    .into()
+}
+
+/// The corners of a mark on the outer edge of a rail at `side`: square there and `radius` on
+/// the other side.
+fn edge_corners(radius: f32, side: RailSide) -> border::Radius {
+    match side {
+        RailSide::Left => border::right(radius),
+        RailSide::Right => border::left(radius),
+        RailSide::Top => border::bottom(radius),
+        RailSide::Bottom => border::top(radius),
+    }
+}
+
+/// A line between two items, `length` long.
+fn line<'a>(length: impl Into<Length>) -> container::Container<'a, Message, Theme> {
+    let line = container(space()).style(divider_style);
+    if side().across() {
+        line.width(DIVIDER_HEIGHT).height(length)
+    } else {
+        line.width(length).height(DIVIDER_HEIGHT)
+    }
 }
 
 /// The divider under the DM button: two thirds of an item box wide.
 fn divider<'a>() -> Element<'a, Message> {
-    container(
-        container(space())
-            .width(DIVIDER_WIDTH)
-            .height(DIVIDER_HEIGHT)
-            .style(divider_style),
-    )
-    .center_x(Fill)
-    .into()
+    let line = container(line(DIVIDER_WIDTH));
+    if side().across() {
+        line.center_y(Fill).into()
+    } else {
+        line.center_x(Fill).into()
+    }
 }
 
 /// The divider between two accounts' groups (spec §6.1): the rail's divider at full rail
 /// width.
 fn group_divider<'a>() -> Element<'a, Message> {
-    container(space())
-        .width(Fill)
-        .height(DIVIDER_HEIGHT)
-        .style(divider_style)
-        .into()
+    line(Fill).into()
 }
 
 fn divider_style(theme: &Theme) -> container::Style {
@@ -270,7 +418,11 @@ fn group_label<'a>(
             })
     };
     let placed = |content: Element<'a, Message>| -> Element<'a, Message> {
-        container(content)
+        let label = container(content);
+        if side().across() {
+            return label.center_x(thickness()).center_y(Fill).into();
+        }
+        label
             .center_x(Fill)
             .padding(Padding {
                 top: LABEL_INSET / 2.0,
@@ -280,19 +432,16 @@ fn group_label<'a>(
     };
     let Some(Toggle { collapsed, keys }) = toggle else {
         // Not pressable: the label alone, as before #1576.
-        let shown = super::status_popout::ellipsize(
-            label,
-            DARK.layout.guild_list_width - 2.0 * LABEL_INSET,
-            LABEL_SIZE,
-        );
+        let room = thickness() - 2.0 * LABEL_INSET;
+        let shown = super::status_popout::ellipsize(label, room, LABEL_SIZE);
         let tip = name_tip(label, &shown, tooltip);
         let caption: Element<'a, Message> = caption(shown).into();
         return placed(match tip {
-            Some(tip) => tooltip_for(caption, &tip, Position::Right).into(),
+            Some(tip) => tooltip_for(caption, &tip, tooltip_side()).into(),
             None => caption,
         });
     };
-    let room = DARK.layout.guild_list_width - 2.0 * LABEL_SIDE - CHEVRON - CHEVRON_GAP;
+    let room = thickness() - 2.0 * LABEL_SIDE - CHEVRON - CHEVRON_GAP;
     let shown = super::status_popout::ellipsize(label, room, LABEL_SIZE);
     let tip = label_tooltip(label, &shown, tooltip, collapsed);
     let chevron = svg(icons::svg(if collapsed {
@@ -318,7 +467,7 @@ fn group_label<'a>(
         LABEL_RADIUS,
         keys,
     );
-    placed(tooltip_for(pressable, &tip, Position::Right).into())
+    placed(tooltip_for(pressable, &tip, tooltip_side()).into())
 }
 
 /// A group label that collapses and expands its group: whether it is `collapsed`, and
@@ -369,7 +518,7 @@ fn add_account_item<'a>() -> Element<'a, Message> {
             }),
         });
     slot(
-        icon_button(glyph.into(), false, 1.0, false).on_press(Message::AddAccount),
+        icon_button(glyph.into(), false, 1.0, false, None).on_press(Message::AddAccount),
         ADD_ACCOUNT,
         None,
         LeftEdge::Nothing,
@@ -398,8 +547,11 @@ impl HealthMark {
     }
 }
 
-fn home_item<'a>(home: &HomeItem, mark: Option<HealthMark>) -> Element<'a, Message> {
-    let selected = home.selected;
+fn home_item<'a>(
+    home: &HomeItem,
+    mark: Option<HealthMark>,
+    selected: bool,
+) -> Element<'a, Message> {
     let glyph = svg(icons::svg(IconName::ChatTeardrop))
         .width(HOME_GLYPH)
         .height(HOME_GLYPH)
@@ -410,7 +562,7 @@ fn home_item<'a>(home: &HomeItem, mark: Option<HealthMark>) -> Element<'a, Messa
             }),
         });
     let item = slot(
-        icon_button(glyph.into(), selected, 1.0, false).on_press(Message::SelectGuild(None)),
+        icon_button(glyph.into(), selected, 1.0, false, None).on_press(Message::SelectGuild(None)),
         "Direct Messages",
         None,
         // The DM button never takes a number (unread counts spec §15 D12).
@@ -475,14 +627,206 @@ fn shows_hover(media: &media::State, target: Hovered, front: bool) -> bool {
     front && media.is_hovered(target)
 }
 
+fn expanded_folder<'a>(
+    header: Element<'a, Message>,
+    guilds: impl Iterator<Item = Element<'a, Message>>,
+    accent: Option<u32>,
+) -> Element<'a, Message> {
+    // Keep the outer indicators at the rail edge. Only the backdrop is narrower.
+    let width = DARK.layout.guild_item_box + 4.0;
+    let surface = container(space()).style(move |theme: &Theme| container::Style {
+        background: Some(
+            mixed(
+                theme.colors().background_secondary,
+                folder_accent(theme, accent),
+                if crate::theme::palette::is_light(theme) { 0.07 } else { 0.08 },
+            )
+            .into(),
+        ),
+        border: border::rounded(theme.corner(DARK.layout.guild_item_box * 0.32)),
+        ..container::Style::default()
+    });
+    let gap = ITEM_GAP + 1.0;
+    let inset = ITEM_GAP / 2.0;
+    let (body, background): (Element<'a, Message>, Element<'a, Message>) =
+        if side().across() {
+            let children = row(guilds).spacing(gap);
+            let body = row![header, children].spacing(ITEM_GAP).height(thickness());
+            (
+                container(body).padding([0.0, inset]).into(),
+                container(surface.height(width).width(Fill)).center_y(Fill).into(),
+            )
+        } else {
+            let children = column(guilds).spacing(gap);
+            let body = column![header, children].spacing(ITEM_GAP).width(thickness());
+            (
+                container(body).padding([inset, 0.0]).into(),
+                container(surface.width(width).height(Fill)).center_x(Fill).into(),
+            )
+        };
+    stack![body].push_under(background).into()
+}
+
+/// A zero colour requests the theme accent (GuildFolderItem.getFolderColor).
+fn folder_accent(theme: &Theme, color: Option<u32>) -> iced::Color {
+    match color {
+        Some(value) if value != 0 => crate::theme::palette::server_color(value),
+        _ if crate::theme::palette::is_light(theme) => theme.colors().brand_primary,
+        _ => theme.colors().brand_primary_light,
+    }
+}
+
+/// GuildFolderItem.module.css: 4 px inset, 2 px gutters, empty cells stay empty.
+fn folder_preview<'a>(
+    members: &[GuildRailItem],
+    media: &media::State,
+    color: Option<u32>,
+) -> Element<'a, Message> {
+    let inset = 4.0;
+    let gap = 2.0;
+    let size = (DARK.layout.guild_item_box - 2.0 * inset - gap) / 2.0;
+    let radius = crate::theme::view_corner(DARK.layout.guild_item_box * 0.3 * 0.38);
+    let tile = |guild: &GuildRailItem| -> Element<'a, Message> {
+        if let Some(handle) = guild.icon.as_ref().and_then(|icon| media.image(icon, Animate::No)) {
+            return crate::widgets::round_image::view(handle, size, radius, 1.0);
+        }
+        container(acronym_at(guild, size))
+            .center(size)
+            .style(move |theme: &Theme| {
+                let colors = theme.colors();
+                let (base, fill) = if crate::theme::palette::is_light(theme) {
+                    (colors.background_primary, 0.12)
+                } else {
+                    (colors.background_secondary, 0.14)
+                };
+                container::Style {
+                    background: Some(mixed(base, folder_accent(theme, color), fill).into()),
+                    text_color: Some(colors.text_primary),
+                    border: border::rounded(radius),
+                    ..container::Style::default()
+                }
+            })
+            .into()
+    };
+    let rows = members
+        .chunks(2)
+        .take(2)
+        .map(|pair| row(pair.iter().map(tile)).spacing(gap).into());
+    container(column(rows).spacing(gap))
+        .padding(inset)
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// The header carries the hidden guilds' indicators only while collapsed.
+fn folder_header<'a>(
+    (key, id): (AccountKey, i64),
+    folder: &fluxer_proto::models::settings::GuildFolder,
+    members: &[GuildRailItem],
+    expanded: bool,
+    media: &media::State,
+    images: Option<&EmojiImages<'_>>,
+) -> Element<'a, Message> {
+    let name = folder.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("Folder");
+    let action = if expanded { "Collapse" } else { "Expand" };
+    let color = folder.color;
+    let hidden = if expanded { &members[..0] } else { members };
+    let selected = hidden.iter().any(|guild| guild.selected);
+    let content = if expanded || folder.show_icon_when_collapsed {
+        let icon = match folder.icon.as_deref() {
+            Some("star") => IconName::StarFill,
+            Some("heart") => IconName::Heart,
+            Some("bookmark") => IconName::BookmarkSimple,
+            Some("game_controller") => IconName::GameController,
+            Some("shield") => IconName::Shield,
+            Some("music_note") => IconName::MusicNote,
+            _ => IconName::Folder,
+        };
+        let glyph = svg(icons::svg(icon))
+            .width(24)
+            .height(24)
+            .style(move |theme: &Theme, _| svg::Style {
+                color: Some(mixed(
+                    theme.colors().text_primary,
+                    folder_accent(theme, color),
+                    if selected { 0.28 } else { 0.14 },
+                )),
+            });
+        container(glyph).center(Fill).into()
+    } else {
+        folder_preview(members, media, color)
+    };
+    let size = DARK.layout.guild_item_box;
+    let button = button(content)
+        .padding(0)
+        .width(size)
+        .height(size)
+        .style(move |theme: &Theme, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let colors = theme.colors();
+            let (base, fill) = if selected {
+                (colors.background_modifier_selected, 0.18)
+            } else {
+                (colors.background_modifier_hover, if hovered { 0.14 } else { 0.10 })
+            };
+            let fill = if crate::theme::palette::is_light(theme) { fill - 0.02 } else { fill };
+            let radius = size * if selected || hovered { 0.24 } else { 0.30 };
+            button::Style {
+                background: Some(mixed(base, folder_accent(theme, color), fill).into()),
+                border: border::rounded(theme.corner(radius)),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::ToggleGuildFolder(key, id));
+    let edge = left_edge(
+        selected,
+        hidden.iter().any(|guild| guild.unread),
+        hidden.iter().filter_map(|guild| guild.unread_count).reduce(u32::saturating_add),
+    );
+    let mentions = hidden.iter().map(|guild| guild.mentions).fold(0, u32::saturating_add);
+    let voice = hidden.iter().filter_map(|guild| guild.voice).max_by_key(|badge| match badge {
+        VoiceBadge::ScreenShare => 2,
+        VoiceBadge::Video => 1,
+        VoiceBadge::Voice => 0,
+    });
+    slot(button, &format!("{action} {name}"), images, edge, mentions, voice, None)
+}
+
 /// A guild: its icon (`getGuildIconURL`, 160 px, `background-size: cover`) once loaded,
 /// else (no icon, loading, failed) its acronym. The icon plays while the item is hovered
 /// (`UseGuildListItemInteraction.tsx:66-85`); its corners follow the button's.
+fn favorites_item<'a>(selected: bool) -> Element<'a, Message> {
+    let glyph = svg(icons::svg(if selected {
+        IconName::StarFill
+    } else {
+        IconName::StarRegular
+    }))
+    .width(HOME_GLYPH)
+    .height(HOME_GLYPH)
+    .style(move |theme: &Theme, status| svg::Style {
+        color: Some(match (selected, status) {
+            (true, _) | (_, svg::Status::Hovered) => theme.colors().brand_primary_fill,
+            (false, svg::Status::Idle) => theme.colors().text_primary,
+        }),
+    });
+    slot(
+        icon_button(glyph.into(), selected, 1.0, false, None).on_press(Message::SelectFavorites),
+        "Favorites",
+        None,
+        left_edge(selected, false, None),
+        0,
+        None,
+        None,
+    )
+}
+
 fn guild_item<'a>(
     guild: &GuildRailItem,
     media: &media::State,
     front: bool,
     images: Option<&EmojiImages<'_>>,
+    selected: bool,
 ) -> Element<'a, Message> {
     let layout = DARK.layout;
     let target = Hovered::Guild(guild.id);
@@ -497,30 +841,37 @@ fn guild_item<'a>(
         .as_ref()
         .and_then(|icon| media.image(icon, Animate::hovered_if(hovered)));
     let has_picture = picture.is_some();
+    let size = layout.guild_icon;
+    let amount = if selected {
+        1.0
+    } else if front {
+        media.guild_corner(guild.id, hovered)
+    } else {
+        0.0
+    };
+    let radius = size * (0.5 + (SELECTED_RADIUS_RATIO - 0.5) * amount);
     let content: Element<'a, Message> = match picture {
         Some(handle) => {
-            let size = layout.guild_icon;
-            let radius = if guild.selected || hovered {
-                size * SELECTED_RADIUS_RATIO
+            let radius = crate::theme::view_corner(radius);
+            if hovered
+                && guild
+                    .icon
+                    .as_ref()
+                    .is_some_and(|icon| icon.animated.is_some())
+            {
+                crate::widgets::round_image::view_raw(handle, size, radius, opacity)
             } else {
-                size / 2.0
-            };
-            image(handle)
-                .width(size)
-                .height(size)
-                .content_fit(ContentFit::Cover)
-                .border_radius(radius)
-                .opacity(opacity)
-                .into()
+                crate::widgets::round_image::view(handle, size, radius, opacity)
+            }
         }
         None => acronym_label(guild),
     };
     let item = slot(
-        icon_button(content, guild.selected, opacity, has_picture)
+        icon_button(content, selected, opacity, has_picture, Some(radius))
             .on_press(Message::SelectGuild(Some(guild.id))),
         &guild.name,
         images,
-        left_edge(guild.selected, guild.unread, guild.unread_count),
+        left_edge(selected, guild.unread, guild.unread_count),
         guild.mentions,
         guild.voice,
         guild.muted.as_deref(),
@@ -550,22 +901,23 @@ fn dm_item<'a>(
     let size = DARK.layout.guild_icon;
     let target = Hovered::RailDm(dm.channel_id);
     let hovered = shows_hover(media, target, front);
-    let radius = if hovered {
-        size * SELECTED_RADIUS_RATIO
-    } else {
-        size / 2.0
+    let themed = crate::theme::view_theme()
+        .skin()
+        .and_then(|skin| skin.corner(Part::Avatar, States::NONE, size));
+    let radius = match themed {
+        Some(radius) => radius,
+        None if hovered => size * SELECTED_RADIUS_RATIO,
+        None => size / 2.0,
     };
     let rounded = |handle: image::Handle| -> Element<'a, Message> {
-        image(handle)
-            .width(size)
-            .height(size)
-            .content_fit(ContentFit::Cover)
-            .border_radius(radius)
-            .into()
+        crate::widgets::round_image::view(handle, size, radius, 1.0)
     };
     let picture: Element<'a, Message> = match &dm.avatar {
         DmAvatar::User(avatar) => match media.avatar(avatar, Animate::hovered_if(hovered)) {
             crate::widgets::avatar::Source::Image(handle) => rounded(handle),
+            crate::widgets::avatar::Source::AnimatedImage(handle) => {
+                crate::widgets::round_image::view_raw(handle, size, radius, 1.0)
+            }
             crate::widgets::avatar::Source::Default(index) => {
                 rounded(crate::widgets::avatar::default_avatar(index))
             }
@@ -596,7 +948,7 @@ fn dm_item<'a>(
     });
     let content = stack![picture].push(veil).into();
     let item = slot(
-        icon_button(content, false, 1.0, true).on_press(Message::SelectChannel(dm.channel_id)),
+        icon_button(content, false, 1.0, true, None).on_press(Message::SelectChannel(dm.channel_id)),
         &dm.name,
         images,
         left_edge(false, dm.unread, None),
@@ -620,11 +972,12 @@ fn add_item<'a>(menu_open: bool) -> Element<'a, Message> {
     use super::modals::add_guild;
     let wrap = Message::AddGuild;
     let button = add_guild::rail_button(wrap(add_guild::Message::Open), menu_open);
-    let tip = tooltip_for(button, add_guild::TOOLTIP, Position::Right);
+    let tip = tooltip_for(button, add_guild::TOOLTIP, tooltip_side());
+    let slot = slot_lengths();
     super::message_actions::row_input(
         container(tip)
-            .center_x(Fill)
-            .center_y(DARK.layout.guild_item_box)
+            .center_x(slot.width)
+            .center_y(slot.height)
             .into(),
         move |position| wrap(add_guild::Message::OpenMenu(position)),
         None,
@@ -666,7 +1019,7 @@ fn voice_badge<'a>(badge: VoiceBadge) -> Element<'a, Message> {
 /// `disc` ringed in the rail's colour, over the icon's upper right corner; it reaches out of
 /// the item's box, into the gap above it.
 fn corner_badge<'a>(disc: Element<'a, Message>) -> Element<'a, Message> {
-    let layout = DARK.layout;
+    let icon = DARK.layout.guild_icon;
     let ringed = container(disc)
         .padding(VOICE_BADGE_RING)
         .style(|theme: &Theme| container::Style {
@@ -676,8 +1029,9 @@ fn corner_badge<'a>(disc: Element<'a, Message>) -> Element<'a, Message> {
             ..container::Style::default()
         });
     // The icon is centred in the item's box.
-    let icon_right = (layout.guild_list_width + layout.guild_icon) / 2.0;
-    let icon_top = (layout.guild_item_box - layout.guild_icon) / 2.0;
+    let slot = slot_size();
+    let icon_right = (slot.width + icon) / 2.0;
+    let icon_top = (slot.height - icon) / 2.0;
     pin(ringed)
         .x(icon_right + VOICE_BADGE_INSET - VOICE_BADGE_SIZE - VOICE_BADGE_RING)
         .y(icon_top - VOICE_BADGE_INSET - VOICE_BADGE_RING)
@@ -685,9 +1039,12 @@ fn corner_badge<'a>(disc: Element<'a, Message>) -> Element<'a, Message> {
 }
 
 fn acronym_label<'a>(guild: &GuildRailItem) -> Element<'a, Message> {
-    let layout = DARK.layout;
+    acronym_at(guild, DARK.layout.guild_icon)
+}
+
+fn acronym_at<'a>(guild: &GuildRailItem, edge: f32) -> Element<'a, Message> {
     let length = guild.acronym.chars().count().clamp(1, ACRONYM_SIZES.len());
-    let size = ACRONYM_SIZES[length - 1] / ACRONYM_REFERENCE_ICON * layout.guild_icon;
+    let size = ACRONYM_SIZES[length - 1] / ACRONYM_REFERENCE_ICON * edge;
     text(guild.acronym.clone())
         .size(size)
         .line_height(Pixels(size))
@@ -705,6 +1062,7 @@ fn icon_button<'a>(
     selected: bool,
     opacity: f32,
     picture: bool,
+    guild_radius: Option<f32>,
 ) -> button::Button<'a, Message, Theme> {
     let size = DARK.layout.guild_icon;
     button(container(content).center(Fill))
@@ -732,7 +1090,7 @@ fn icon_button<'a>(
             button::Style {
                 background: (!picture).then(|| background.scale_alpha(opacity).into()),
                 text_color: text_color.scale_alpha(opacity),
-                border: border::rounded(radius),
+                border: border::rounded(guild_radius.unwrap_or(radius)),
                 ..button::Style::default()
             }
         })
@@ -789,7 +1147,7 @@ pub fn count_tab_width(text: &str) -> f32 {
 /// fully rounded on the right; `--text-primary` (the pill's white) with the number in the
 /// rail's colour, ringed in the rail's colour above, below and to the right so it reads
 /// where it overlaps the icon. It is not a button: a click goes to the icon.
-fn count_tab<'a>(count: u32, height: f32) -> Element<'a, Message> {
+fn count_tab<'a>(count: u32) -> Element<'a, Message> {
     let shown = count_tab_text(count);
     let width = count_tab_width(&shown);
     let label = text(shown)
@@ -801,51 +1159,57 @@ fn count_tab<'a>(count: u32, height: f32) -> Element<'a, Message> {
         .style(|theme: &Theme| text::Style {
             color: Some(theme.colors().background_secondary),
         });
+    let side = side();
+    let (left, right) = if side == RailSide::Right {
+        (COUNT_TAB_PAD_RIGHT, COUNT_TAB_PAD_LEFT)
+    } else {
+        (COUNT_TAB_PAD_LEFT, COUNT_TAB_PAD_RIGHT)
+    };
     let tab = container(label)
         .width(width)
         .height(COUNT_TAB_HEIGHT)
-        .padding(Padding {
-            left: COUNT_TAB_PAD_LEFT,
-            right: COUNT_TAB_PAD_RIGHT,
-            ..Padding::ZERO
-        })
+        .padding(Padding::ZERO.left(left).right(right))
         .align_x(Center)
         .align_y(Center)
-        .style(|theme: &Theme| container::Style {
+        .style(move |theme: &Theme| container::Style {
             background: Some(theme.colors().text_primary.into()),
-            border: border::rounded(border::right(COUNT_TAB_HEIGHT / 2.0)),
+            border: border::rounded(edge_corners(COUNT_TAB_HEIGHT / 2.0, side)),
             ..container::Style::default()
         });
+    let ring = Padding::new(COUNT_TAB_RING);
     let ringed = container(tab)
-        .padding(Padding {
-            top: COUNT_TAB_RING,
-            right: COUNT_TAB_RING,
-            bottom: COUNT_TAB_RING,
-            left: 0.0,
+        .padding(match side {
+            RailSide::Left => ring.left(0.0),
+            RailSide::Right => ring.right(0.0),
+            RailSide::Top => ring.top(0.0),
+            RailSide::Bottom => ring.bottom(0.0),
         })
-        .style(|theme: &Theme| container::Style {
+        .style(move |theme: &Theme| container::Style {
             background: Some(theme.colors().background_secondary.into()),
-            border: border::rounded(border::right(COUNT_TAB_HEIGHT / 2.0 + COUNT_TAB_RING)),
+            border: border::rounded(edge_corners(COUNT_TAB_HEIGHT / 2.0 + COUNT_TAB_RING, side)),
             ..container::Style::default()
         });
-    container(ringed).center_y(height).into()
+    at_edge(ringed.into())
 }
 
-/// The bar or the pill on the left edge, `bar_height` high, centred on the slot's `height`.
-fn edge_bar<'a>(bar_height: f32, height: f32) -> Element<'a, Message> {
-    container(
-        container(space())
-            .width(INDICATOR_WIDTH)
-            .height(bar_height)
-            .style(|theme: &Theme| container::Style {
-                background: Some(theme.colors().text_primary.into()),
-                // `border-radius: 0 var(--radius-full) var(--radius-full) 0`
-                border: border::rounded(border::right(INDICATOR_WIDTH)),
-                ..container::Style::default()
-            }),
-    )
-    .center_y(height)
-    .into()
+/// The bar or the pill on the outer edge, `length` long.
+fn edge_bar<'a>(length: f32) -> Element<'a, Message> {
+    let side = side();
+    let (width, height) = if side.across() {
+        (length, INDICATOR_WIDTH)
+    } else {
+        (INDICATOR_WIDTH, length)
+    };
+    let bar = container(space())
+        .width(width)
+        .height(height)
+        .style(move |theme: &Theme| container::Style {
+            background: Some(theme.colors().text_primary.into()),
+            // `border-radius: 0 var(--radius-full) var(--radius-full) 0`
+            border: border::rounded(edge_corners(INDICATOR_WIDTH, side)),
+            ..container::Style::default()
+        });
+    at_edge(bar.into())
 }
 
 /// One `--guild-list-item-box-size` high row of the rail: the button in the middle with its
@@ -862,27 +1226,26 @@ fn slot<'a>(
     voice: Option<VoiceBadge>,
     muted: Option<&str>,
 ) -> Element<'a, Message> {
-    let layout = DARK.layout;
-    let height = layout.guild_item_box;
-
     let indicator = match edge {
-        LeftEdge::Bar => Some(edge_bar(INDICATOR_SELECTED_HEIGHT, height)),
-        LeftEdge::Count(count) => Some(count_tab(count, height)),
-        LeftEdge::Pill => Some(edge_bar(INDICATOR_UNREAD_HEIGHT, height)),
+        LeftEdge::Bar => Some(edge_bar(INDICATOR_SELECTED_HEIGHT)),
+        LeftEdge::Count(count) => Some(count_tab(count)),
+        LeftEdge::Pill => Some(edge_bar(INDICATOR_UNREAD_HEIGHT)),
         LeftEdge::Nothing => None,
     };
 
     // `.guildBadge { inset-inline-end: -0.25rem; bottom: -0.25rem }` from the icon, which is
-    // centred in the rail; the box is only 2 px taller than the icon on each side.
-    let badge_inset = (layout.guild_list_width - layout.guild_icon) / 2.0 - 4.0;
+    // centred in the rail; the box is only 2 px larger than the icon on each side.
+    let size = slot_size();
+    let badge_inset = |slot: f32| ((slot - DARK.layout.guild_icon) / 2.0 - 4.0).max(0.0);
     let badge = (mentions > 0).then(|| {
         container(badge::mention(mentions))
             .align_right(Fill)
-            .align_bottom(height)
-            .padding(Padding {
-                right: badge_inset,
-                ..Padding::ZERO
-            })
+            .align_bottom(size.height)
+            .padding(
+                Padding::ZERO
+                    .right(badge_inset(size.width))
+                    .bottom(badge_inset(size.height)),
+            )
     });
 
     let tip: Element<'a, Message> = match muted {
@@ -894,18 +1257,19 @@ fn slot<'a>(
                 images,
                 muted_line(muted),
                 MUTED_GAP,
-                Position::Right,
+                tooltip_side(),
             )
             .into()
         }
-        None => name_tooltip_for(icon, name, images, Position::Right).into(),
+        None => name_tooltip_for(icon, name, images, tooltip_side()).into(),
     };
-    stack![container(tip).center_x(Fill).center_y(height)]
+    let slot = slot_lengths();
+    stack![container(tip).center_x(slot.width).center_y(slot.height)]
         .push(indicator)
         .push(badge)
         .push(voice.map(voice_badge))
-        .width(Fill)
-        .height(height)
+        .width(slot.width)
+        .height(slot.height)
         .into()
 }
 

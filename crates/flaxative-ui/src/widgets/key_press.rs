@@ -272,7 +272,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for KeyPress<'_, Mes
                     border: Border {
                         color: palette::FOCUS_PRIMARY,
                         width: RING_WIDTH,
-                        radius: (self.radius + RING_WIDTH - RING_INSET).into(),
+                        radius: theme.corner(self.radius + RING_WIDTH - RING_INSET).into(),
                     },
                     ..renderer::Quad::default()
                 },

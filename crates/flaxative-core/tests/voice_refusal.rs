@@ -307,6 +307,7 @@ fn codes_to_refusal_table() {
     for failure in [
         VoiceFailure::Timeout,
         VoiceFailure::E2eeRequired,
+        VoiceFailure::Unsupported,
         VoiceFailure::Room("lost".to_owned()),
     ] {
         assert_eq!(RefusalModal::for_failure(&failure), None, "{failure:?}");

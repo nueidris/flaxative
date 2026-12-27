@@ -2,14 +2,14 @@
 //! payloads the client sends ([`Identify`], [`Resume`], [`PresenceUpdate`]), and the dispatches
 //! it receives as a [`GatewayEvent`]. Voice (op 4, the voice and call dispatches, the op 12
 //! error payload) is in [`voice`]. The soundboard and entrance-sound dispatches carry the
-//! models of [`crate::models::soundboard`]; the reaction dispatches of text chat are in
-//! [`chat`]; the forum and thread-member frames of the channel types are in [`forum`].
+//! models of [`crate::models::soundboard`]; the reaction and poll vote dispatches of text chat
+//! are in [`chat`]; the forum and thread-member frames of the channel types are in [`forum`].
 //!
 //! These types are hand-written from the fork (`packages/constants/src/GatewayConstants.ts`,
 //! `fluxer_app/src/features/gateway`). They only describe data: connecting, heartbeating and
 //! resuming live in `fluxer-gateway`.
 //!
-//! The server sends 84 dispatch names and the client models about a third of them. The rest,
+//! The server sends 89 dispatch names and the client models about a third of them. The rest,
 //! and any name a newer server adds, arrive as [`GatewayEvent::Unknown`] with the payload
 //! untouched; a dispatch is never a reason to drop the connection.
 
@@ -23,7 +23,10 @@ pub mod opcodes;
 pub mod ready;
 pub mod voice;
 
-pub use chat::{ReactionAddMany, ReactionAddManyEntry, ReactionEvent};
+pub use chat::{
+    PollOwnVotes, PollVote, PollVoteEvent, PollVotesEvent, ReactionAddMany, ReactionAddManyEntry,
+    ReactionEvent,
+};
 pub use envelope::Envelope;
 pub use events::{
     DISPATCH_NAMES, GatewayEvent, MessageUpdate, PassiveUpdates, TYPED_DISPATCH_NAMES,

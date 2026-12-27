@@ -33,7 +33,7 @@ const NEW_DIRECT_MESSAGE: &str = "New direct message";
 const GENERIC_NAME: &str = "Instant Messenger";
 const COMMENT: &str = "Instant messaging and VoIP";
 /// The icon the AppImage carries, installed under `hicolor/scalable/apps`.
-const ICON_SVG: &[u8] = include_bytes!("../../../../packaging/linux/flaxative.svg");
+const ICON_SVG: &[u8] = crate::APP_ICON_SVG;
 /// `(n, the n x n px PNG)` from `packaging/linux/icons/hicolor`.
 macro_rules! icon_png {
     ($n:literal) => {

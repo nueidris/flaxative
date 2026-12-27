@@ -45,13 +45,8 @@ use crate::ids::TimerId;
 use crate::machine::settings::MachineSettings;
 use crate::voice::TransmitMode;
 
-/// The client's name in the section's strings (`RuntimeConfig.productName`, and the desktop
-/// entry's `Name`, which KDE and GNOME list the shortcuts under).
-#[cfg(not(feature = "preview"))]
-pub const APP_NAME: &str = "Flaxative";
-/// The Flaxative Preview's name (`flaxative_platform::APP_DISPLAY_NAME`; #1319).
-#[cfg(feature = "preview")]
-pub const APP_NAME: &str = "Flaxative Preview";
+/// The shared product display name for this build.
+pub use crate::APP_DISPLAY_NAME as APP_NAME;
 
 /// The app id the portal knows the client by (`flaxative_platform::APP_ID`, the basename of the
 /// desktop entry), as the Hyprland lines name it.
@@ -984,7 +979,7 @@ const EXTRA_MODIFIERS: &str =
 /// portal shortcut when another key is tapped.
 pub const KDE_PUSH_TO_TALK_RECOMMENDATION: &str = "On KDE Plasma, push-to-talk through your desktop can let go when you press another key. For dependable push-to-talk, turn on direct input device access.";
 /// The Windows elevated-window note (new, spec §8.3).
-pub const WINDOWS_ELEVATED_NOTE: &str = "Shortcuts don't reach a window running as administrator unless Flaxative runs as administrator too.";
+pub const WINDOWS_ELEVATED_NOTE: &str = crate::product_text!("Shortcuts don't reach a window running as administrator unless ", " runs as administrator too.");
 /// Windows: the hook runs (new).
 pub const WINDOWS_ON: &str = "System-wide shortcuts are on.";
 /// Windows: no shortcut is global, so the hook does not run (new).

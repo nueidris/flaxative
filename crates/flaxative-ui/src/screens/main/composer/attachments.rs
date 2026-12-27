@@ -613,7 +613,7 @@ fn tile_view<'a>(
             .width(Fill)
             .height(Fill)
             .content_fit(ContentFit::Cover)
-            .border_radius(4.0)
+            .border_radius(crate::theme::view_corner(4.0))
             .into()
     } else {
         svg(icons::svg(tile.icon))

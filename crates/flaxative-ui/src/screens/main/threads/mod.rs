@@ -28,7 +28,7 @@ pub mod welcome;
 
 use flaxative_core::selectors::sidebar_threads;
 use flaxative_core::{App, UserAction, mention_count, unread};
-use fluxer_proto::Snowflake;
+use fluxer_proto::{ChannelType, Snowflake};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::Tree;
@@ -138,6 +138,8 @@ impl State {
 /// What the user did about threads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    /// The parent channel header's "Threads" button.
+    OpenBrowser(Snowflake),
     /// A thread row of the sidebar was clicked.
     OpenFromSidebar {
         parent: Snowflake,
@@ -196,9 +198,40 @@ fn toggle_members(
     }
 }
 
+/// The current visible text or announcement channel whose community enables threads.
+/// The header and its action share this gate; an old button cannot open another channel.
+pub(super) fn selected_browser_parent(app: &App) -> Option<Snowflake> {
+    let channel = app.channels.by_id.get(&app.ui.selected_channel?)?;
+    (matches!(
+        channel.r#type,
+        ChannelType::GuildText | ChannelType::GuildAnnouncement
+    ) && channel
+        .guild_id
+        .is_some_and(|guild| app.chat.threads.enabled.contains(&guild))
+        && flaxative_core::selectors::sidebar::can_view(app, channel))
+    .then_some(channel.id)
+}
+
 /// Applies `message` to the view state and says what the store has to be told.
 pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction> {
     match message {
+        Message::OpenBrowser(parent) => {
+            if selected_browser_parent(app) != Some(parent) {
+                return Vec::new();
+            }
+            state.browser_anchor = None;
+            if app
+                .chat
+                .thread_admin
+                .browser
+                .as_ref()
+                .is_some_and(|browser| browser.parent == parent)
+            {
+                vec![UserAction::CloseThreadBrowser]
+            } else {
+                vec![UserAction::OpenThreadBrowser(parent)]
+            }
+        }
         // `SidebarThreadList.tsx`: `openThreadFullView`.
         Message::OpenFromSidebar { thread, .. } => {
             state.create = None;

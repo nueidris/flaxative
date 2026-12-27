@@ -11,13 +11,15 @@ use std::time::Duration;
 use flaxative_core::MachineSettings;
 use flaxative_core::persist::{LocalSettings, PersistOp, PersistResult};
 use flaxative_core::profile_edit::refusal_text;
-use flaxative_core::shell::ShellAction;
+use flaxative_core::shell::{ShellAction, ShellEvent};
 use flaxative_core::shell::notif_prefs::{
     self, MASTER_VOLUME_MAX, MentionPreference, NotificationPrefs, NotificationPrefsAction,
-    NotificationSound, sound_volume,
+    NotificationSound, SoundPackOverride, sound_volume,
 };
 use flaxative_core::shell::settings::StoredNotificationSounds;
-use flaxative_core::voice::{AudioCommand, Chime, StoredValue};
+use flaxative_core::voice::{
+    AudioCommand, Chime, NotificationSoundPack, StoredValue,
+};
 use flaxative_core::{
     ApiRequest, ApiResult, App, Auth, CoreConfig, CoreError, CoreEvent, Effect, EffectId,
     IdleState, UserAction,
@@ -78,7 +80,11 @@ fn sounds(effects: &[Effect]) -> Vec<AudioCommand> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Audio(
-                command @ (AudioCommand::PlayChime(_) | AudioCommand::PlayChimeAt { .. }),
+                command
+                @ (AudioCommand::PlayChime(_)
+                | AudioCommand::PlayChimeAt { .. }
+                | AudioCommand::PlayChimeInPackAt { .. }
+                | AudioCommand::PreviewNotificationSoundPack { .. }),
             ) => Some(command.clone()),
             _ => None,
         })
@@ -246,6 +252,104 @@ fn disable_all_and_per_sound() {
         sound_volume(&app.machine, NotificationSound::UserJoin),
         None
     );
+}
+
+#[test]
+fn sound_packs_inherit_override_original_preview_and_reset() {
+    let mut app = app();
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundPack(NotificationSoundPack::Crystal),
+    );
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeInPackAt {
+            chime: Chime::Mute,
+            pack: NotificationSoundPack::Crystal,
+            gain: 1.0,
+        }]
+    );
+
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundPackOverride(
+            NotificationSound::Mute,
+            SoundPackOverride::Original,
+        ),
+    );
+    // A second press unmutes: its cue still inherits Crystal. The next mute
+    // uses the explicitly selected Original cue, not the inherited pack.
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeInPackAt {
+            chime: Chime::Unmute,
+            pack: NotificationSoundPack::Crystal,
+            gain: 1.0,
+        }]
+    );
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChime(Chime::Mute)]
+    );
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundPackOverride(
+            NotificationSound::Mute,
+            SoundPackOverride::Cozy,
+        ),
+    );
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeInPackAt {
+            chime: Chime::Unmute,
+            pack: NotificationSoundPack::Crystal,
+            gain: 1.0,
+        }]
+    );
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeInPackAt {
+            chime: Chime::Mute,
+            pack: NotificationSoundPack::Cozy,
+            gain: 1.0,
+        }]
+    );
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundPackOverride(
+            NotificationSound::Mute,
+            SoundPackOverride::Inherit,
+        ),
+    );
+    assert_eq!(prefs(&app).pack_for(NotificationSound::Mute), NotificationSoundPack::Crystal);
+
+    prefs_action(&mut app, NotificationPrefsAction::SetMasterVolume(50));
+    assert_eq!(
+        sounds(&prefs_action(
+            &mut app,
+            NotificationPrefsAction::PreviewSoundPack(NotificationSoundPack::Retro),
+        )),
+        vec![AudioCommand::PreviewNotificationSoundPack {
+            pack: NotificationSoundPack::Retro,
+            gain: 0.5,
+        }]
+    );
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetAllSoundsDisabled(true),
+    );
+    assert!(sounds(&prefs_action(
+        &mut app,
+        NotificationPrefsAction::PreviewSoundPack(NotificationSoundPack::Retro),
+    ))
+    .is_empty());
+
+    prefs_action(&mut app, NotificationPrefsAction::ResetSoundPack);
+    let reset = prefs(&app);
+    assert_eq!(reset.sound_pack, NotificationSoundPack::Original);
+    assert!(reset.sound_pack_overrides.is_empty());
+    assert!(reset.all_disabled);
+    assert_eq!(reset.master_volume, 50);
 }
 
 #[test]
@@ -661,17 +765,35 @@ fn stored_round_trip() {
         NotificationSound::ScreenShareStop,
         false,
     ));
+    prefs.apply(NotificationPrefsAction::SetSoundPack(NotificationSoundPack::Cozy));
+    prefs.apply(NotificationPrefsAction::SetSoundPackOverride(
+        NotificationSound::Mute,
+        SoundPackOverride::Original,
+    ));
+    prefs.apply(NotificationPrefsAction::SetSoundPackOverride(
+        NotificationSound::IncomingCall,
+        SoundPackOverride::Inherit,
+    ));
 
     let stored = prefs.stored();
-    // Every value is written: the volume, "Disable all", one switch per sound.
-    assert_eq!(stored.len(), 2 + NotificationSound::ALL.len());
-    assert_eq!(stored[0], ("master_volume", StoredValue::Int(135)));
-    assert_eq!(stored[1], ("disabled", StoredValue::Bool(true)));
-    assert!(stored.contains(&("user-join", StoredValue::Bool(false))));
-    assert!(stored.contains(&("incoming-ring", StoredValue::Bool(true))));
+    // Every value is written: the volume, "Disable all", switches, default pack and mix.
+    assert_eq!(stored.len(), 3 + 2 * NotificationSound::ALL.len());
+    assert_eq!(stored[0], ("master_volume".to_owned(), StoredValue::Int(135)));
+    assert_eq!(stored[1], ("disabled".to_owned(), StoredValue::Bool(true)));
+    assert!(stored.contains(&("user-join".to_owned(), StoredValue::Bool(false))));
+    assert!(stored.contains(&("incoming-ring".to_owned(), StoredValue::Bool(true))));
+    assert!(stored.contains(&("sound_pack".to_owned(), StoredValue::Text("cozy".to_owned()))));
+    assert!(stored.contains(&(
+        "sound_pack_override_mute".to_owned(),
+        StoredValue::Text("original".to_owned()),
+    )));
+    assert!(stored.contains(&(
+        "sound_pack_override_incoming-ring".to_owned(),
+        StoredValue::Text("inherit".to_owned()),
+    )));
 
     let mut back = NotificationPrefs::default();
-    back.apply_stored(stored.iter().map(|(name, value)| (*name, value.clone())));
+    back.apply_stored(stored.iter().map(|(name, value)| (name.as_str(), value.clone())));
     assert_eq!(back, prefs);
 
     // A value of the wrong type costs only itself; unknown names are ignored; a volume out
@@ -799,6 +921,185 @@ fn a_change_writes_only_its_own_name() {
         action.apply_to(&mut table);
         assert_eq!(table, expected, "{action:?} wrote the table");
     }
+}
+
+#[test]
+fn a_sounds_own_volume_replaces_the_master() {
+    let own = |percent| NotificationPrefsAction::SetSoundVolume(NotificationSound::Mute, percent);
+    let mut app = app();
+    prefs_action(&mut app, NotificationPrefsAction::SetMasterVolume(50));
+    prefs_action(&mut app, own(150));
+    // 150 %, not 150 % of 50 %; a sound without its own volume follows the master.
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeAt {
+            chime: Chime::Mute,
+            gain: 1.5
+        }]
+    );
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChimeAt {
+            chime: Chime::Unmute,
+            gain: 0.5
+        }]
+    );
+
+    prefs_action(&mut app, NotificationPrefsAction::SetMasterVolume(80));
+    assert_eq!(sound_volume(&app.machine, NotificationSound::Mute), Some(1.5));
+    assert_eq!(sound_volume(&app.machine, NotificationSound::Unmute), Some(0.8));
+
+    prefs_action(&mut app, own(100));
+    assert_eq!(
+        toggle_mute(&mut app),
+        vec![AudioCommand::PlayChime(Chime::Mute)]
+    );
+    prefs_action(&mut app, own(250));
+    assert_eq!(sound_volume(&app.machine, NotificationSound::Mute), Some(2.0));
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::ResetSoundVolume(NotificationSound::Mute),
+    );
+    assert_eq!(sound_volume(&app.machine, NotificationSound::Mute), Some(0.8));
+}
+
+#[test]
+fn own_volume_with_preview_switches_and_packs() {
+    let call = NotificationSound::IncomingCall;
+    let preview = NotificationPrefsAction::PreviewSound(call);
+    let mut app = app();
+    let row = |app: &App| {
+        notif_prefs::notifications_page(app)
+            .sounds
+            .sounds
+            .into_iter()
+            .find(|row| row.sound == call)
+            .expect("the row")
+    };
+    let label = |app: &App| {
+        notif_prefs::notifications_page(app)
+            .sounds
+            .volume_overrides_label
+    };
+    prefs_action(&mut app, NotificationPrefsAction::SetMasterVolume(50));
+    assert_eq!((row(&app).volume, row(&app).can_reset_volume), (50, false));
+    assert_eq!(label(&app), None);
+
+    // The preview plays at the sound's own volume, even with its switch off.
+    prefs_action(&mut app, NotificationPrefsAction::SetSoundVolume(call, 120));
+    prefs_action(&mut app, NotificationPrefsAction::SetSoundEnabled(call, false));
+    let at_own_volume = vec![AudioCommand::PlayChimeAt {
+        chime: Chime::IncomingCall,
+        gain: 1.2,
+    }];
+    assert_eq!(sounds(&prefs_action(&mut app, preview)), at_own_volume);
+    assert_eq!(sound_volume(&app.machine, call), None);
+    assert_eq!((row(&app).volume, row(&app).can_reset_volume), (120, true));
+    assert_eq!(label(&app).as_deref(), Some("1 sound with its own volume"));
+
+    // Everything off: silent, and the volume is kept.
+    prefs_action(&mut app, NotificationPrefsAction::SetSoundEnabled(call, true));
+    prefs_action(&mut app, NotificationPrefsAction::SetAllSoundsDisabled(true));
+    assert!(sounds(&prefs_action(&mut app, preview)).is_empty());
+    assert_eq!(sound_volume(&app.machine, call), None);
+    assert_eq!((row(&app).volume, row(&app).can_reset_volume), (120, false));
+    prefs_action(&mut app, NotificationPrefsAction::SetAllSoundsDisabled(false));
+    assert_eq!(sound_volume(&app.machine, call), Some(1.2));
+
+    // A pack's cue plays at it too, and "Reset pack and mix" leaves it alone.
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundPack(NotificationSoundPack::Crystal),
+    );
+    assert_eq!(
+        sounds(&prefs_action(&mut app, preview)),
+        vec![AudioCommand::PlayChimeInPackAt {
+            chime: Chime::IncomingCall,
+            pack: NotificationSoundPack::Crystal,
+            gain: 1.2,
+        }]
+    );
+    assert_eq!(
+        sounds(&prefs_action(&mut app, NotificationPrefsAction::PreviewSoundPack(NotificationSoundPack::Crystal))),
+        vec![AudioCommand::PreviewNotificationSoundPack {
+            pack: NotificationSoundPack::Crystal,
+            gain: 0.5,
+        }],
+        "whole-pack audition uses master gain; individual cue audition uses its own",
+    );
+    prefs_action(&mut app, NotificationPrefsAction::ResetSoundPack);
+    assert_eq!(sounds(&prefs_action(&mut app, preview)), at_own_volume);
+
+    prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundVolume(NotificationSound::UserJoin, 10),
+    );
+    assert_eq!(label(&app).as_deref(), Some("2 sounds with their own volume"));
+    app.apply(CoreEvent::Shell(ShellEvent::SoundAllowed(false)));
+    assert!(!app.machine.shell.sound_allowed);
+    assert_eq!(sound_volume(&app.machine, call), None);
+    // A deliberate single-cue audition retains the existing system-DND
+    // exception; ordinary sounds and whole-pack audition remain gated.
+    assert_eq!(sounds(&prefs_action(&mut app, preview)), at_own_volume);
+    assert!(sounds(&prefs_action(
+        &mut app,
+        NotificationPrefsAction::PreviewSoundPack(NotificationSoundPack::Crystal),
+    )).is_empty());
+    app.apply(CoreEvent::Shell(ShellEvent::SoundAllowed(true)));
+    assert_eq!(sound_volume(&app.machine, call), Some(1.2));
+}
+
+#[test]
+fn own_volumes_in_the_stored_table() {
+    let mut stored = StoredNotificationSounds::default();
+    stored.set("master_volume", StoredValue::Int(120));
+    // An older version's table: every sound follows the master.
+    let older = NotificationPrefs::from_stored(&stored);
+    assert!(older.sound_volumes.is_empty());
+    assert!(NotificationSound::ALL.into_iter().all(|sound| older.percent(sound) == 120));
+
+    stored.set("sound_volume_mute", StoredValue::Int(900));
+    stored.set("sound_volume_unmute", StoredValue::Int(-5));
+    stored.set("sound_volume_deaf", StoredValue::Text("loud".to_owned()));
+    stored.set("sound_volume_future-sound", StoredValue::Int(40));
+    let mut view = NotificationPrefs::from_stored(&stored);
+    assert_eq!(
+        view.sound_volumes.clone().into_iter().collect::<Vec<_>>(),
+        vec![(NotificationSound::Mute, 200), (NotificationSound::Unmute, 0)]
+    );
+    assert_eq!(view.percent(NotificationSound::Deafen), 120);
+
+    // A change writes its own name, a reset deletes it; every other entry stays.
+    let mut expected = stored.clone();
+    let mut app = app_with({
+        let mut settings = LocalSettings::new(Uuid::nil(), "token".to_owned());
+        *settings.notification_sounds = stored.clone();
+        settings
+    });
+    let effects = prefs_action(
+        &mut app,
+        NotificationPrefsAction::SetSoundVolume(NotificationSound::UserJoin, 250),
+    );
+    expected.set("sound_volume_user-join", StoredValue::Int(200));
+    assert_eq!(*saved(&effects).expect("saved").notification_sounds, expected);
+    let effects = prefs_action(
+        &mut app,
+        NotificationPrefsAction::ResetSoundVolume(NotificationSound::Mute),
+    );
+    expected.remove("sound_volume_mute");
+    assert_eq!(expected.get("sound_volume_mute"), None);
+    assert_eq!(*saved(&effects).expect("saved").notification_sounds, expected);
+
+    // The whole view written back drops a volume it no longer has.
+    view.apply(NotificationPrefsAction::ResetSoundVolume(NotificationSound::Unmute));
+    view.apply_to(&mut stored);
+    assert_eq!(stored.get("sound_volume_unmute"), None);
+    assert_eq!(stored.get("sound_volume_mute"), Some(&StoredValue::Int(200)));
+    assert_eq!(stored.get("sound_volume_future-sound"), Some(&StoredValue::Int(40)));
+    assert_eq!(stored.get("sound_volume_deaf"), Some(&StoredValue::Text("loud".to_owned())));
+    NotificationPrefsAction::ResetSoundVolume(NotificationSound::Deafen).apply_to(&mut stored);
+    assert_eq!(stored.get("sound_volume_deaf"), Some(&StoredValue::Text("loud".to_owned())));
+    assert_eq!(NotificationPrefs::from_stored(&stored), view);
 }
 
 fn sound_index(sound: NotificationSound) -> usize {

@@ -801,12 +801,12 @@ fn rows_are_in_the_original_groups_and_order() {
     // "Delete channel" last.
     assert_eq!(
         ids(&menus::channel(&app, TEXT)),
-        "invite-people copy-channel-link | mute notification-settings \
+        "invite-people copy-channel-link favorite-channel | mute notification-settings \
          | edit-channel duplicate-channel | copy-channel-id | delete-channel"
     );
     assert_eq!(
         ids(&menus::channel(&app, VOICE)),
-        "open-chat | invite-people copy-channel-link | mute notification-settings \
+        "open-chat | invite-people copy-channel-link favorite-channel | mute notification-settings \
          | edit-channel duplicate-channel | copy-channel-id | delete-channel"
     );
     // `CategoryMenuData.tsx:263-339` under `CategoryContextMenu.tsx` (the mute row moved to
@@ -845,7 +845,7 @@ fn existing_menu_rows_unchanged_without_permissions() {
     let app = app_as(Actor::Role(Permissions::empty()));
     assert_eq!(
         ids(&menus::channel(&app, TEXT)),
-        "copy-channel-link | mute notification-settings | copy-channel-id"
+        "copy-channel-link favorite-channel | mute notification-settings | copy-channel-id"
     );
     assert_eq!(
         ids(&menus::category(&app, CATEGORY)),

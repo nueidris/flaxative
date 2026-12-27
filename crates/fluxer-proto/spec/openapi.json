@@ -11415,6 +11415,31 @@
 				]
 			}
 		},
+		"/guilds/{guild_id}/self-assignable-roles": {
+			"put": {
+				"operationId": "update_guild_self_assignable_roles",
+				"summary": "Update self-assignable role sections",
+				"description": "Replaces all self-assignable role sections. Requires MANAGE_GUILD and MANAGE_ROLES, and either the SELF_ASSIGNABLE_ROLES guild feature or the self_assignable_roles experiment for the caller.",
+				"tags": ["Guilds"],
+				"security": [{"botToken": []}, {"sessionToken": []}],
+				"parameters": [{
+					"name": "guild_id",
+					"in": "path",
+					"required": true,
+					"schema": {"$ref": "#/components/schemas/SnowflakeType"}
+				}],
+				"requestBody": {
+					"required": true,
+					"content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuildSelfAssignableRoleSectionsUpdateRequest"}}}
+				},
+				"responses": {
+					"200": {"description": "The saved sections", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GuildSelfAssignableRoleSectionListResponse"}}}},
+					"400": {"description": "Bad Request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+					"401": {"description": "Unauthorized", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+					"403": {"description": "Forbidden", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+				}
+			}
+		},
 		"/guilds/{guild_id}/roles": {
 			"get": {
 				"operationId": "list_guild_roles",
@@ -33316,6 +33341,11 @@
 						"items": {"$ref": "#/components/schemas/GuildFeatureSchema"},
 						"description": "Array of guild feature flags"
 					},
+					"self_assignable_role_sections": {
+						"description": "Configured role sections members may select from",
+						"type": "array",
+						"items": {"$ref": "#/components/schemas/GuildSelfAssignableRoleSectionResponse"}
+					},
 					"badge_ids": {
 						"description": "IDs of the custom badges assigned to the community. Look them up in guild_badges of the instance discovery document. When guild_badges_partial is true, look up the IDs that are not there with GET /instance/badges?ids=...&version=custom_badges_version, and skip IDs that it does not return",
 						"$ref": "#/components/schemas/CustomBadgeIdListResponse"
@@ -37744,6 +37774,61 @@
 					}
 				}
 			},
+			"GuildSelfAssignableRoleSectionResponse": {
+				"type": "object",
+				"properties": {
+					"id": {"$ref": "#/components/schemas/SnowflakeStringType"},
+					"content": {"type": "string"},
+					"roles": {"type": "array", "items": {"$ref": "#/components/schemas/GuildSelfAssignableRoleResponse"}},
+					"max_roles": {"anyOf": [{"$ref": "#/components/schemas/Int32Type"}, {"type": "null"}]},
+					"required_role_ids": {"type": "array", "items": {"$ref": "#/components/schemas/SnowflakeStringType"}}
+				},
+				"required": ["id", "content", "roles", "max_roles", "required_role_ids"],
+				"additionalProperties": false
+			},
+			"GuildSelfAssignableRoleResponse": {
+				"type": "object",
+				"properties": {
+					"id": {"$ref": "#/components/schemas/SnowflakeStringType"},
+					"description": {"type": "string"}
+				},
+				"required": ["id", "description"],
+				"additionalProperties": false
+			},
+			"GuildSelfAssignableRoleUpdateRequest": {
+				"type": "object",
+				"properties": {
+					"id": {"$ref": "#/components/schemas/SnowflakeType"},
+					"description": {"type": "string", "default": "", "maxLength": 100}
+				},
+				"required": ["id"],
+				"additionalProperties": false
+			},
+			"GuildSelfAssignableRoleSectionUpdateRequest": {
+				"type": "object",
+				"properties": {
+					"id": {"$ref": "#/components/schemas/SnowflakeType"},
+					"content": {"type": "string", "default": "", "maxLength": 1000},
+					"roles": {"type": "array", "minItems": 1, "maxItems": 25, "items": {"$ref": "#/components/schemas/GuildSelfAssignableRoleUpdateRequest"}},
+					"max_roles": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 25}, {"type": "null"}]},
+					"required_role_ids": {"type": "array", "maxItems": 25, "items": {"$ref": "#/components/schemas/SnowflakeType"}}
+				},
+				"required": ["content", "roles", "max_roles"],
+				"additionalProperties": false
+			},
+			"GuildSelfAssignableRoleSectionsUpdateRequest": {
+				"type": "object",
+				"properties": {
+					"sections": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/GuildSelfAssignableRoleSectionUpdateRequest"}}
+				},
+				"required": ["sections"],
+				"additionalProperties": false
+			},
+			"GuildSelfAssignableRoleSectionListResponse": {
+				"type": "array",
+				"maxItems": 10,
+				"items": {"$ref": "#/components/schemas/GuildSelfAssignableRoleSectionResponse"}
+			},
 			"GuildRoleResponse": {
 				"type": "object",
 				"properties": {
@@ -37767,6 +37852,7 @@
 					},
 					"hoist": {"type": "boolean", "description": "Whether this role is displayed separately in the member list"},
 					"mentionable": {"type": "boolean", "description": "Whether this role can be mentioned by anyone"},
+					"managed": {"type": "boolean", "description": "Whether this role is managed by an integration"},
 					"icon": {"description": "The hash of the role icon image, or null", "type": ["string", "null"]},
 					"unicode_emoji": {
 						"description": "The Unicode emoji used as the role icon, or null",
@@ -38970,7 +39056,16 @@
 							"channel_threads": {"$ref": "#/components/schemas/ChannelThreadsAssignmentResponse"},
 							"plutonium_page": {"$ref": "#/components/schemas/PlutoniumPageAssignmentResponse"},
 							"voice_p2p": {"$ref": "#/components/schemas/VoiceP2pAssignmentResponse"},
-							"guild_visits": {"$ref": "#/components/schemas/GuildVisitsAssignmentResponse"}
+							"guild_visits": {"$ref": "#/components/schemas/GuildVisitsAssignmentResponse"},
+							"self_assignable_roles": {
+								"type": "object",
+								"properties": {
+									"enabled": {"type": "boolean"},
+									"experiment_enabled": {"type": "boolean", "default": false}
+								},
+								"required": ["enabled"],
+								"additionalProperties": false
+							}
 						},
 						"additionalProperties": false
 					}
@@ -43877,7 +43972,7 @@
 				"description": "IDs of the custom badges assigned to it"
 			},
 			"GuildFeatureSchema": {
-				"description": "A guild feature flag Known values: ANIMATED_ICON, ANIMATED_BANNER, AUDIO_BITRATE_128_KBPS, AUDIO_BITRATE_256_KBPS, AUDIO_BITRATE_384_KBPS, BANNER, CLONE_EMOJI_DISABLED, CLONE_EMOJI_ENABLED, CLONE_STICKER_DISABLED, CLONE_STICKER_ENABLED, DETACHED_BANNER, INVITE_SPLASH, INVITES_DISABLED, RAID_DETECTED, TEXT_CHANNEL_FLEXIBLE_NAMES, HIDE_OWNER_CROWN, MORE_EMOJI, MORE_STICKERS, UNLIMITED_EMOJI, UNLIMITED_STICKERS, EXPRESSION_PURGE_ALLOWED, VANITY_URL, DISCOVERABLE, PARTNERED, VERIFIED, VIP_VOICE, VOICE_E2EE, UNAVAILABLE_FOR_EVERYONE, UNAVAILABLE_FOR_EVERYONE_BUT_STAFF, UNAVAILABLE_HIDDEN, VISIONARY, LARGE_GUILD_OVERRIDE, VERY_LARGE_GUILD, ANNOUNCEMENT_CHANNELS_DISABLED, VISITS_ENABLED, MEMBER_DMS_DISABLED, PLANNED_JOIN_WAVES (other values allowed)",
+				"description": "A guild feature flag Known values: ANIMATED_ICON, ANIMATED_BANNER, AUDIO_BITRATE_128_KBPS, AUDIO_BITRATE_256_KBPS, AUDIO_BITRATE_384_KBPS, BANNER, CLONE_EMOJI_DISABLED, CLONE_EMOJI_ENABLED, CLONE_STICKER_DISABLED, CLONE_STICKER_ENABLED, DETACHED_BANNER, INVITE_SPLASH, INVITES_DISABLED, RAID_DETECTED, TEXT_CHANNEL_FLEXIBLE_NAMES, HIDE_OWNER_CROWN, MORE_EMOJI, MORE_STICKERS, UNLIMITED_EMOJI, UNLIMITED_STICKERS, EXPRESSION_PURGE_ALLOWED, VANITY_URL, DISCOVERABLE, PARTNERED, VERIFIED, VIP_VOICE, VOICE_E2EE, UNAVAILABLE_FOR_EVERYONE, UNAVAILABLE_FOR_EVERYONE_BUT_STAFF, UNAVAILABLE_HIDDEN, VISIONARY, LARGE_GUILD_OVERRIDE, VERY_LARGE_GUILD, ANNOUNCEMENT_CHANNELS_DISABLED, VISITS_ENABLED, MEMBER_DMS_DISABLED, PLANNED_JOIN_WAVES, SELF_ASSIGNABLE_ROLES, SELF_ASSIGNABLE_ROLES_ENABLED (other values allowed)",
 				"x-enumNames": [
 					"ANIMATED_ICON",
 					"ANIMATED_BANNER",
@@ -43915,7 +44010,9 @@
 					"ANNOUNCEMENT_CHANNELS_DISABLED",
 					"VISITS_ENABLED",
 					"MEMBER_DMS_DISABLED",
-					"PLANNED_JOIN_WAVES"
+					"PLANNED_JOIN_WAVES",
+					"SELF_ASSIGNABLE_ROLES",
+					"SELF_ASSIGNABLE_ROLES_ENABLED"
 				],
 				"x-enumDescriptions": [
 					"Guild can have an animated icon",
@@ -43954,7 +44051,9 @@
 					"Guild cannot publish announcement messages or gain new followers",
 					"People with an invite or a discovery listing can read channels that @everyone can see without joining",
 					"Members who aren't friends can't use the guild as a shared guild for direct messages",
-					"Guild expects large planned waves of new members. Invites are not paused after a raid"
+					"Guild expects large planned waves of new members. Invites are not paused after a raid",
+					"Guild can configure self-assignable role sections",
+					"Members can self-assign roles configured in sections"
 				],
 				"type": "string"
 			},

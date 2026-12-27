@@ -118,7 +118,7 @@ pub fn guild_picture<'a, M: 'a>(
             media.image(&image, media::Animate::No)
         });
     match handle {
-        Some(handle) => crate::widgets::round_image::view(handle, size, 1.0),
+        Some(handle) => avatar::icon(avatar::Source::Image(handle), size),
         None => guild_icon(name, size),
     }
 }

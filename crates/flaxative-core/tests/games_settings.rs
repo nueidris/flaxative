@@ -626,8 +626,9 @@ fn shortcut_press_is_the_quick_share_action() {
 #[test]
 fn tray_entry_is_appended() {
     let all = TrayAction::ALL;
-    // Multi-instance plan Task 28 appended "Add an account" after it, #1545 "Hide Flaxative".
-    assert_eq!(all.len(), 19);
+    // Multi-instance plan Task 28 appended "Add an account" after it, #1545 "Hide Flaxative",
+    // the CSS themes "Turn off custom theme".
+    assert_eq!(all.len(), 20);
     assert_eq!(all[15], TrayAction::TurnOffCamera);
     assert_eq!(all[16], TrayAction::StreamGame);
     assert_eq!(all[17], TrayAction::AddAccount);

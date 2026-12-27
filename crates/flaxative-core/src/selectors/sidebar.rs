@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 
 use fluxer_proto::models::RelationshipType;
+use fluxer_proto::models::settings::GuildFolder;
 use fluxer_proto::{Channel, ChannelType, Permissions, Snowflake, UserPartial, UserStatus};
 
 use crate::App;
@@ -36,17 +37,56 @@ pub struct SidebarSection {
     pub draggable: BTreeSet<Snowflake>,
 }
 
-/// The guilds in guild-rail order: first those placed by the account's `guild_positions`
-/// setting, in that order, then the rest by the date the user joined (oldest first; guilds
-/// without a known date last), ties broken by id. Unavailable guilds are included.
+/// Flatten saved folders for the rail, switcher and keyboard navigation.
+/// Older accounts without folders retain positions followed by join order.
 #[must_use]
 pub fn guild_order(app: &App) -> Vec<Snowflake> {
+    guild_sections(app).into_iter().flat_map(|run| run.guild_ids).collect()
+}
+
+/// The same deduplicated order as keyboard navigation, with folder boundaries intact.
+#[must_use]
+pub fn guild_sections(app: &App) -> Vec<GuildFolder> {
     let guilds = &app.guilds.by_id;
     let mut seen = HashSet::new();
-    let mut order: Vec<Snowflake> = app
-        .session
+    let settings = app
         .user_settings
-        .as_ref()
+        .queue
+        .settings()
+        .or(app.session.user_settings.as_ref());
+    if let Some(folders) = settings.and_then(fluxer_proto::UserSettings::guild_folder_runs) {
+        // GuildList.ts::computeOrganizedGuildList and sortGuildArrayInPlace.
+        let mut emitted = HashSet::new();
+        let mut placed = Vec::new();
+        for mut run in folders {
+            if run.id.is_some_and(|id| emitted.contains(&id)) {
+                continue;
+            }
+            run.guild_ids.retain(|id| {
+                guilds.get(id).is_some_and(|g| !g.unavailable || !g.guild.name.is_empty())
+                    && seen.insert(*id)
+            });
+            if !run.guild_ids.is_empty() {
+                emitted.extend(run.id);
+                placed.push(run);
+            }
+        }
+        // Upstream prepends unplaced available guilds in reverse name order.
+        // Lowercase ordering approximates localeCompare without a collation library.
+        let mut rest: Vec<_> = guilds
+            .values()
+            .filter(|g| !g.unavailable && !seen.contains(&g.guild.id))
+            .collect();
+        rest.sort_by_cached_key(|g| (Reverse(g.guild.name.to_lowercase()), g.guild.id));
+        if !rest.is_empty() {
+            placed.insert(0, GuildFolder {
+                guild_ids: rest.into_iter().map(|g| g.guild.id).collect(),
+                ..GuildFolder::default()
+            });
+        }
+        return placed;
+    }
+    let mut order: Vec<Snowflake> = settings
         .map(fluxer_proto::UserSettings::guild_positions)
         .unwrap_or_default()
         .into_iter()
@@ -62,7 +102,7 @@ pub fn guild_order(app: &App) -> Vec<Snowflake> {
         (joined_at.is_none(), joined_at, record.guild.id)
     });
     order.extend(rest.into_iter().map(|record| record.guild.id));
-    order
+    vec![GuildFolder { guild_ids: order, ..GuildFolder::default() }]
 }
 
 /// The channel sidebar of `guild`: the channels without a category first (when there are
@@ -925,8 +965,9 @@ pub fn row_click(app: &App, channel: &Channel) -> RowClick {
     }
 }
 
-/// The user's personal notes channel, when the server sent one (the instance has
-/// `personal_notes_enabled`): the fixed first entry of the DM list.
+/// The user's personal notes channel, where the instance has them
+/// ([`Session::personal_notes_enabled`](crate::Session::personal_notes_enabled)): the fixed
+/// first entry of the DM list.
 #[must_use]
 pub fn personal_notes(app: &App) -> Option<Channel> {
     app.channels

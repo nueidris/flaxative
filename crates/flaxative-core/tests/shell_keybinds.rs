@@ -7,10 +7,11 @@
 use std::time::Duration;
 
 use flaxative_core::MachineSettings;
+use flaxative_core::settings::SettingsAction;
 use flaxative_core::shell::keybinds::{self, Keybinds, Matcher, ShortcutKind};
 use flaxative_core::shell::{
     BackendKind, BackendStatus, KeyCombo, KeybindAction, Modifiers, SessionEvent, ShellAction,
-    ShellEvent, ShortcutAction, ShortcutEvent, ShortcutInput,
+    ShellEvent, ShellSettingChange, ShortcutAction, ShortcutEvent, ShortcutInput,
 };
 use flaxative_core::voice::camera::CameraCommand;
 use flaxative_core::voice::{
@@ -18,9 +19,10 @@ use flaxative_core::voice::{
     VoiceTarget, effective_mute,
 };
 use flaxative_core::{
-    ApiResult, App, CoreConfig, CoreEvent, Effect, LocalSettings, PersistOp, PersistResult,
-    TimerId, UserAction,
+    ApiRequest, ApiResult, App, CoreConfig, CoreEvent, Effect, LocalSettings, PersistOp,
+    PersistResult, TimerId, UserAction,
 };
+use fluxer_proto::prefs::{KeybindEdit, SyncedPreferences};
 use fluxer_proto::{GatewayEvent, Snowflake};
 use proptest::prelude::*;
 use secrecy::SecretString;
@@ -1448,4 +1450,140 @@ fn shortcut_ignored_when_disabled_or_disconnected() {
     assert_eq!(camera_effects(&effects), 0, "{effects:#?}");
     assert!(!app.voice.camera.is_on());
     assert!(!app.voice.camera.capture_open());
+}
+
+fn disable_builtins(app: &mut App, on: bool) -> Vec<Effect> {
+    user(
+        app,
+        UserAction::Shell(ShellAction::SetSetting(
+            ShellSettingChange::DisableBuiltinKeybinds(on),
+        )),
+    )
+}
+
+/// "Disable built-ins" (`KeybindManager.ts:267-280`): the defaults stop, custom combos work.
+#[test]
+fn disabled_builtins_leave_only_custom_shortcuts() {
+    let mute = ShortcutAction::ToggleMute;
+    let ctrl_shift_j = combo("j", Some("KeyJ"), CTRL_SHIFT);
+    let mut app = loaded();
+    log_in(&mut app);
+    chord(&mut app, "KeyM", "m");
+    assert!(app.machine.voice.local.self_mute);
+
+    let effects = disable_builtins(&mut app, true);
+    assert!(
+        saved(&effects)
+            .expect("saved")
+            .shell
+            .disable_builtin_keybinds
+    );
+    for action in ShortcutAction::ALL {
+        assert!(
+            app.machine.shell.keybinds.effective(action).is_empty(),
+            "{action:?}"
+        );
+    }
+    chord(&mut app, "KeyM", "m");
+    assert!(
+        app.machine.voice.local.self_mute,
+        "the default no longer toggles"
+    );
+
+    keybind(&mut app, KeybindAction::Record(mute));
+    keybind(&mut app, KeybindAction::Captured(ctrl_shift_j.clone()));
+    assert_eq!(
+        app.machine.shell.keybinds.effective(mute),
+        vec![ctrl_shift_j.clone()]
+    );
+    chord(&mut app, "KeyJ", "j");
+    assert!(!app.machine.voice.local.self_mute);
+
+    let reloaded = loaded_with(app.local_settings().expect("settings"));
+    assert!(reloaded.machine.shell.keybinds.builtins_disabled);
+    assert_eq!(reloaded.machine.shell.keybinds, app.machine.shell.keybinds);
+
+    disable_builtins(&mut app, false);
+    assert_eq!(
+        app.machine.shell.keybinds.effective(mute),
+        vec![ctrl_shift_j]
+    );
+    let deafen = ShortcutAction::ToggleDeafen;
+    assert_eq!(
+        app.machine.shell.keybinds.effective(deafen),
+        deafen.default_combos()
+    );
+}
+
+#[test]
+fn disabling_builtins_releases_a_held_default() {
+    let mute = ShortcutAction::ToggleMute;
+    let mut app = loaded();
+    shell(
+        &mut app,
+        ShellEvent::ShortcutInput(key("KeyM", Some("m"), 36, CTRL_SHIFT, true)),
+    );
+    assert!(app.machine.shell.matcher.is_held(mute));
+    disable_builtins(&mut app, true);
+    assert!(!app.machine.shell.matcher.is_held(mute));
+}
+
+fn settings_writes(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                Effect::Api {
+                    req: ApiRequest::WriteUserSettings { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// The account's synced shortcuts are shown and edited on their own: this computer's
+/// shortcuts and transmit mode stay as they are.
+#[test]
+fn account_keybinds_leave_the_local_ones_alone() {
+    // `keybinds` (111): "a" binds `toggle_mute` to F9; the transmit mode is voice activity.
+    let raw = b"\xFA\x06\x2A\x0A\x18\x0A\x01a\x12\x0Btoggle_mute\x1A\x04\x0A\x02F9\x20\x01\
+        \x12\x0Evoice_activity";
+    let prefs = SyncedPreferences::from_bytes(raw.to_vec()).expect("a readable snapshot");
+    let mut app = loaded();
+    log_in(&mut app);
+    set(
+        &mut app,
+        VoiceSettingChange::TransmitMode(TransmitMode::PushToTalk),
+    );
+    let local = app.machine.shell.keybinds.clone();
+    let voice = app.machine.voice.settings.clone();
+
+    let effects = dispatch(
+        &mut app,
+        "USER_SETTINGS_UPDATE",
+        json!({"synced_preferences": prefs.encode()}),
+    );
+    assert_eq!(settings_writes(&effects), 0, "reading writes nothing");
+    assert!(saved(&effects).is_none());
+    let shown = &app.user_settings.queue.prefs().expect("readable").keybinds;
+    assert_eq!(shown.transmit_mode(), "voice_activity");
+    assert_eq!(
+        shown.custom_keybinds()[0].action.as_deref(),
+        Some("toggle_mute")
+    );
+
+    let effects = user(
+        &mut app,
+        UserAction::Settings(SettingsAction::EditSyncedKeybind(Box::new(KeybindEdit {
+            id: "a".to_owned(),
+            enabled: Some(false),
+            combo: None,
+        }))),
+    );
+    assert_eq!(settings_writes(&effects), 1);
+    assert!(saved(&effects).is_none());
+    assert_eq!(app.machine.shell.keybinds, local);
+    assert_eq!(app.machine.voice.settings, voice);
 }

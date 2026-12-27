@@ -365,6 +365,24 @@ const LABELS: &[Label] = &[
         channel_title: None,
         channel_description: Some("Add new reactions to messages in this channel."),
     },
+    // PermissionLabelDescriptors.ts:505,509,513
+    Label {
+        permission: Permissions::SEND_POLLS,
+        title: "Create polls",
+        description: "Post polls that members can vote on.",
+        channel_title: None,
+        channel_description: Some("Post polls in this channel."),
+    },
+    // PermissionLabelDescriptors.ts:517,521,527
+    Label {
+        permission: Permissions::SEE_VOTES_ON_ANONYMOUS_POLLS,
+        title: "See votes on anonymous polls",
+        description: "See who voted for each answer on anonymous polls, in channels where \"Moderators can see anonymous votes\" is on.",
+        channel_title: None,
+        channel_description: Some(
+            "See who voted for each answer on anonymous polls in this channel, if \"Moderators can see anonymous votes\" is on.",
+        ),
+    },
     // PermissionLabelDescriptors.ts:464,90,287
     Label {
         permission: Permissions::BYPASS_SLOWMODE,
@@ -553,6 +571,8 @@ const GUILD_TEXT: &[Permissions] = &[
     Permissions::USE_EXTERNAL_EMOJIS,
     Permissions::USE_EXTERNAL_STICKERS,
     Permissions::ADD_REACTIONS,
+    Permissions::SEND_POLLS,
+    Permissions::SEE_VOTES_ON_ANONYMOUS_POLLS,
     Permissions::BYPASS_SLOWMODE,
 ];
 
@@ -591,6 +611,8 @@ const CHANNEL_TEXT: &[Permissions] = &[
     Permissions::USE_EXTERNAL_EMOJIS,
     Permissions::USE_EXTERNAL_STICKERS,
     Permissions::ADD_REACTIONS,
+    Permissions::SEND_POLLS,
+    Permissions::SEE_VOTES_ON_ANONYMOUS_POLLS,
     Permissions::BYPASS_SLOWMODE,
 ];
 

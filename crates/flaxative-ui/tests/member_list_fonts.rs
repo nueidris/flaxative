@@ -289,6 +289,8 @@ fn member(user: u64, name: &str, font: Option<RowFont>) -> MemberModel {
         name: name.to_owned(),
         status: UserStatus::Online,
         owner: false,
+        role_color: None,
+        bot: false,
         avatar: Avatar::Default(0),
         custom_status: None,
         game: None,

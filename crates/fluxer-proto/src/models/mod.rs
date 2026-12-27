@@ -31,7 +31,9 @@ pub mod channel_admin;
 pub mod cosmetics;
 pub mod data_requests;
 pub mod embed;
+pub mod experiment;
 pub mod expressions;
+pub mod favorites;
 pub mod forum;
 pub mod game_icon;
 pub mod gif;
@@ -46,6 +48,7 @@ pub mod mention;
 pub mod message;
 pub mod moderation;
 pub mod pins;
+pub mod poll;
 pub mod presence;
 pub mod profile;
 pub mod reaction;
@@ -105,6 +108,9 @@ pub use data_requests::{
     HarvestCreated, HarvestDownload, HarvestStatus, MessageFilter,
 };
 pub use embed::{Embed, EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia, EmbedProvider};
+pub use experiment::{
+    ExperimentAssignments, ExperimentAssignmentsResponse, SelfAssignableRolesAssignment,
+};
 pub use expressions::{GuildEmoji, GuildSticker};
 pub use forum::{
     ChannelFlags, DefaultReaction, ForumLayout, ForumPostCreated, ForumPostMessage, ForumSortOrder,
@@ -115,11 +121,13 @@ pub use game_icon::{GameIcon, IconHash, IconSource, OwnGameIcon};
 pub use gif::{Gif, GifCategory, GifConfig, GifFeatured, GifMedia};
 pub use guild::{
     Guild, GuildCreateRequest, GuildMember, LeaveGroupQuery, LeaveGuildQuery, MemberVoicePatch,
-    Role, SystemChannelFlags,
+    Role, SelfAssignableRole, SelfAssignableRoleSection, SystemChannelFlags,
 };
 pub use guild_admin::{
     GuildDeleteRequest, GuildUpdateRequest, MfaMethod, RoleCreateRequest, RolePosition,
-    RoleUpdateRequest, Secret, SudoVerification, TransferOwnershipRequest, guild_features,
+    RoleUpdateRequest, Secret, SelfAssignableRoleSectionUpdate,
+    SelfAssignableRoleSectionsUpdateRequest, SelfAssignableRoleUpdate, SudoVerification,
+    TransferOwnershipRequest, guild_features,
 };
 pub use guild_settings::{
     ChannelOverride, MessageNotifications, MuteConfig, UserGuildSettings, UserGuildSettingsPatch,
@@ -152,6 +160,10 @@ pub use moderation::{
     MemberUpdateRequest,
 };
 pub use pins::{PinnedMessage, PinsPage, PinsQuery};
+pub use poll::{
+    Poll, PollAnswer, PollAnswerCount, PollCreate, PollCreateAnswer, PollMedia, PollQuestion,
+    PollResults, PollVoteRequest, PollVoters,
+};
 pub use presence::{CUSTOM_STATUS_TEXT_LIMIT, CustomStatus, Presence};
 pub use profile::{
     ConnectedAccount, GuildMemberProfile, MutualGuild, OwnProfileBadge, ProfileBadge,
@@ -170,7 +182,7 @@ pub use report::{
     MessageReport, ReportChecklist, ReportChecklistItem, ReportFlow, ReportNotice, ReportOption,
     ReportOutcome, ReportOutcomeType, ReportResponse, ReportScreen, ReportStep, ReportSubmission,
 };
-pub use saved::{MentionsQuery, SaveMessageRequest, SavedMessage, SavedMessageStatus};
+pub use saved::{MentionsQuery, SaveMessageRequest, SavedMessage, SavedMessageStatus, SavedState};
 pub use search::{
     SearchHas, SearchRequest, SearchResponse, SearchResults, SearchScope, SearchSortBy,
     SearchSortOrder,

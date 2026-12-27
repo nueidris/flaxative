@@ -56,7 +56,7 @@ impl SoundFileReader for SoundFiles {
 /// The bytes of the file at `path`, or [`FileError::TooLarge`] as soon as it turns out to
 /// hold more than `max_bytes`: its size is checked before reading, and the read stops one
 /// byte past the limit in case the file grew in between.
-fn read_at_most(path: &Path, max_bytes: usize) -> Result<SoundBytes, FileError> {
+pub(crate) fn read_at_most(path: &Path, max_bytes: usize) -> Result<SoundBytes, FileError> {
     let io = |error: std::io::Error| FileError::Io(error.to_string());
     let file = File::open(path).map_err(io)?;
     let size = file.metadata().map_err(io)?.len();

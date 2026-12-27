@@ -13,6 +13,7 @@
 
 use flaxative_core::chat::{ActionBlock, BarItem, EmojiRef, MessageAction};
 use flaxative_core::selectors::quick_reactions;
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::{App, Auth, MessageState};
 use fluxer_proto::Snowflake;
 use iced::advanced::layout::{self, Layout};
@@ -29,8 +30,9 @@ use crate::screens::main::announcements::publish;
 use crate::screens::main::expressions::emoji_grid;
 use crate::screens::main::media;
 use crate::theme::icons;
-use crate::theme::{Theme, palette};
+use crate::theme::{Theme, palette, skin};
 use crate::widgets::emoji::{self, EmojiImages};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::{popout, tooltip::tooltip_for};
 
 /// `--action-toolbar-item-size: 1.75rem`.
@@ -144,7 +146,7 @@ pub fn model(
         match item.action {
             MessageAction::QuickReactions(n) => {
                 if settings.show_message_action_bar_quick_reactions {
-                    let reactions = quick_reactions(app, usize::from(n));
+                    let reactions = quick_reactions(app, Some(channel_id), usize::from(n));
                     if !reactions.is_empty() {
                         entries.extend(reactions.into_iter().map(BarEntry::Reaction));
                         entries.push(BarEntry::Divider);
@@ -170,6 +172,16 @@ pub fn animates(emoji: &EmojiRef, animate: bool, hovered: Option<Snowflake>) -> 
         } => animate || hovered == Some(*id),
         _ => false,
     }
+}
+
+/// The hover label of a quick reaction (`QuickReactionButton`): name the emoji and action.
+#[must_use]
+pub fn quick_reaction_tooltip(emoji: &EmojiRef) -> String {
+    let name = match emoji {
+        EmojiRef::Unicode(glyph) => glyph.as_str().to_owned(),
+        EmojiRef::Custom { name, .. } => format!(":{name}:"),
+    };
+    format!("{name} · Click to react")
 }
 
 /// The animated quick reactions the bar of `message_id` plays now, `hovered` being the
@@ -221,6 +233,8 @@ pub fn view<'a>(
                     emoji: emoji.clone(),
                 })
                 .into();
+            let item: Element<'a, Message> =
+                tooltip_for(item, &quick_reaction_tooltip(emoji), Position::Top).into();
             match emoji {
                 // Only an animated emoji follows the pointer (`beginEmojiHover`).
                 EmojiRef::Custom {
@@ -245,7 +259,8 @@ pub fn view<'a>(
     });
     let bar = container(Row::with_children(items).align_y(Center))
         .padding(PADDING)
-        .style(bar_style);
+        .style(bar_style)
+        .on_glass(Part::MessageActions, RADIUS);
     mouse_area(bar)
         .on_enter(Message::BarHovered {
             message_id,
@@ -389,13 +404,14 @@ fn emoji_picture<'a>(
 /// software renderer keeps a shadow on screen after its widget is gone).
 fn bar_style(theme: &Theme) -> container::Style {
     let colors = theme.colors();
-    container::Style {
+    let native = container::Style {
         background: Some(palette::form_surface(theme).into()),
         border: border::rounded(RADIUS)
             .width(BORDER)
             .color(colors.background_modifier_accent),
         ..container::Style::default()
-    }
+    };
+    skin::dressed(theme, Part::MessageActions, States::NONE, native)
 }
 
 /// `row` with `bar` (when there is one) floating at its top right: the bar's bottom edge

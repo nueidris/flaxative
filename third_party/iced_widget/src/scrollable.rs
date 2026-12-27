@@ -42,6 +42,9 @@ use crate::core::{
 
 pub use operation::scrollable::{AbsoluteOffset, RelativeOffset};
 
+/// The common wheel animation used by native scrollables and virtual lists.
+pub mod wheel;
+
 /// A widget that can vertically display an infinite amount of content with a
 /// scrollbar.
 ///
@@ -78,6 +81,7 @@ pub struct Scrollable<
     height: Length,
     direction: Direction,
     auto_scroll: bool,
+    smooth_wheel: bool,
     content: Element<'a, Message, Theme, Renderer>,
     on_scroll: Option<Box<dyn Fn(Viewport) -> Message + 'a>>,
     class: Theme::Class<'a>,
@@ -107,6 +111,7 @@ where
             height: Length::Shrink,
             direction: direction.into(),
             auto_scroll: false,
+            smooth_wheel: wheel::smooth_wheel(),
             content: content.into(),
             on_scroll: None,
             class: Theme::default(),
@@ -589,14 +594,60 @@ where
 
         let content = layout.children().next().unwrap();
         let content_bounds = content.bounds();
-
+        let last_offsets = (state.offset_x, state.offset_y);
+        // Direct manipulation replaces a pending wheel.
+        if cursor_over_scrollable.is_some()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+                    | Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            )
+            || matches!(event, Event::Window(window::Event::Unfocused))
+        {
+            state.cancel_glide();
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            if state.glide_x.is_active() || state.glide_y.is_active() {
+                let movement = if self.smooth_wheel {
+                    Vector::new(
+                        state.glide_x.step(*now),
+                        state.glide_y.step(*now),
+                    )
+                } else {
+                    let movement = Vector::new(
+                        state.glide_x.pending(),
+                        state.glide_y.pending(),
+                    );
+                    state.cancel_glide();
+                    movement
+                };
+                if movement != Vector::ZERO {
+                    state.move_by(movement, bounds, content_bounds);
+                    state.finish_glide_at_edges(
+                        movement,
+                        bounds,
+                        content_bounds,
+                    );
+                    let _ = notify_scroll(
+                        state,
+                        &self.on_scroll,
+                        bounds,
+                        content_bounds,
+                        shell,
+                    );
+                }
+                // A duplicate frame may have no displacement, but must schedule the next frame.
+                if state.glide_x.is_active() || state.glide_y.is_active() {
+                    shell.request_redraw();
+                }
+            }
+        }
         let scrollbars =
             Scrollbars::new(state, self.direction, bounds, content_bounds);
 
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) =
             scrollbars.is_mouse_over(cursor);
-
-        let last_offsets = (state.offset_x, state.offset_y);
 
         if let Some(last_scrolled) = state.last_scrolled {
             let clear_transaction = match event {
@@ -849,53 +900,63 @@ where
                         return;
                     }
 
-                    let delta = match *delta {
-                        mouse::ScrollDelta::Lines { x, y } => {
-                            let is_shift_pressed =
-                                state.keyboard_modifiers.shift();
-
-                            // macOS automatically inverts the axes when Shift is pressed
-                            let (x, y) = if cfg!(target_os = "macos")
-                                && is_shift_pressed
-                            {
-                                (y, x)
-                            } else {
-                                (x, y)
-                            };
-
-                            let movement = if !is_shift_pressed {
-                                Vector::new(x, y)
-                            } else {
-                                Vector::new(y, x)
-                            };
-
-                            // TODO: Configurable speed/friction (?)
-                            -movement * 60.0
-                        }
-                        mouse::ScrollDelta::Pixels { x, y } => {
-                            -Vector::new(x, y)
-                        }
-                    };
-
-                    state.scroll(
-                        self.direction.align(delta),
-                        bounds,
-                        content_bounds,
-                    );
-
-                    let has_scrolled = notify_scroll(
-                        state,
-                        &self.on_scroll,
-                        bounds,
-                        content_bounds,
-                        shell,
-                    );
-
-                    let in_transaction = state.last_scrolled.is_some();
-
-                    if has_scrolled || in_transaction {
-                        shell.capture_event();
+                    let (delta, discrete) =
+                        wheel::motion(*delta, state.keyboard_modifiers.shift());
+                    let mut delta = self.direction.align(delta);
+                    let x = state
+                        .offset_x
+                        .absolute(bounds.width, content_bounds.width);
+                    let y = state
+                        .offset_y
+                        .absolute(bounds.height, content_bounds.height);
+                    if self.direction.horizontal().is_none()
+                        || !wheel::can_scroll(
+                            delta.x,
+                            x,
+                            content_bounds.width - bounds.width,
+                            &state.glide_x,
+                        )
+                    {
+                        delta.x = 0.0;
                     }
+                    if self.direction.vertical().is_none()
+                        || !wheel::can_scroll(
+                            delta.y,
+                            y,
+                            content_bounds.height - bounds.height,
+                            &state.glide_y,
+                        )
+                    {
+                        delta.y = 0.0;
+                    }
+                    if delta == Vector::ZERO {
+                        // Do not trap a nested scrollable at an exhausted edge.
+                        state.last_scrolled = None;
+                        return;
+                    }
+                    if self.smooth_wheel
+                        && discrete
+                        && matches!(state.interaction, Interaction::None)
+                    {
+                        state.glide_x.push(delta.x);
+                        state.glide_y.push(delta.y);
+                        state.last_scrolled = Some(Instant::now());
+                        if state.glide_x.is_active()
+                            || state.glide_y.is_active()
+                        {
+                            shell.request_redraw();
+                        }
+                    } else {
+                        state.scroll(delta, bounds, content_bounds);
+                        let _ = notify_scroll(
+                            state,
+                            &self.on_scroll,
+                            bounds,
+                            content_bounds,
+                            shell,
+                        );
+                    }
+                    shell.capture_event();
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(
                     mouse::Button::Middle,
@@ -1644,6 +1705,8 @@ struct State {
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
     is_scrollbar_visible: bool,
+    glide_x: wheel::Glide,
+    glide_y: wheel::Glide,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1669,6 +1732,8 @@ impl Default for State {
             last_notified: None,
             last_scrolled: None,
             is_scrollbar_visible: true,
+            glide_x: wheel::Glide::default(),
+            glide_y: wheel::Glide::default(),
         }
     }
 }
@@ -1787,7 +1852,43 @@ impl State {
         State::default()
     }
 
+    fn cancel_glide(&mut self) {
+        self.glide_x = wheel::Glide::default();
+        self.glide_y = wheel::Glide::default();
+    }
+
+    fn finish_glide_at_edges(
+        &mut self,
+        delta: Vector,
+        bounds: Rectangle,
+        content: Rectangle,
+    ) {
+        let x = self.offset_x.absolute(bounds.width, content.width);
+        let y = self.offset_y.absolute(bounds.height, content.height);
+        let reached = |mov: f32, at: f32, extent: f32| {
+            extent <= 0.0
+                || (mov < 0.0 && at <= 0.0)
+                || (mov > 0.0 && at >= extent)
+        };
+        if reached(delta.x, x, content.width - bounds.width) {
+            self.glide_x = wheel::Glide::default();
+        }
+        if reached(delta.y, y, content.height - bounds.height) {
+            self.glide_y = wheel::Glide::default();
+        }
+    }
+
     fn scroll(
+        &mut self,
+        delta: Vector<f32>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) {
+        self.cancel_glide();
+        self.move_by(delta, bounds, content_bounds);
+    }
+
+    fn move_by(
         &mut self,
         delta: Vector<f32>,
         bounds: Rectangle,
@@ -1816,6 +1917,7 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        self.cancel_glide();
         self.offset_y = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
@@ -1826,11 +1928,13 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        self.cancel_glide();
         self.offset_x = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
 
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
+        self.cancel_glide();
         if let Some(x) = offset.x {
             self.offset_x = Offset::Relative(x.clamp(0.0, 1.0));
         }
@@ -1841,6 +1945,7 @@ impl State {
     }
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
+        self.cancel_glide();
         if let Some(x) = offset.x {
             self.offset_x = Offset::Absolute(x.max(0.0));
         }

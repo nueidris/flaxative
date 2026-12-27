@@ -100,8 +100,8 @@ fn is_api_version(segment: &str) -> bool {
 }
 
 /// The permissions a template may set: every Fluxer permission that has the same meaning at
-/// the same bit on Discord. Fluxer's own `UPDATE_RTC_REGION` (53) and `VIEW_CHANNEL_MEMBERS`
-/// (54) are not among them.
+/// the same bit on Discord. Fluxer's own `UPDATE_RTC_REGION` (53), `VIEW_CHANNEL_MEMBERS` (54)
+/// and `SEE_VOTES_ON_ANONYMOUS_POLLS` (56) are not among them.
 #[must_use]
 pub fn importable_permissions() -> u64 {
     (Permissions::CREATE_INSTANT_INVITE
@@ -143,6 +143,7 @@ pub fn importable_permissions() -> u64 {
         | Permissions::USE_SOUNDBOARD
         | Permissions::CREATE_EXPRESSIONS
         | Permissions::USE_EXTERNAL_SOUNDS
+        | Permissions::SEND_POLLS
         | Permissions::PIN_MESSAGES
         | Permissions::BYPASS_SLOWMODE)
         .bits()
@@ -162,7 +163,6 @@ pub fn missing_permission_name(bit: u32) -> Option<&'static str> {
         44 => "Create events",
         46 => "Send voice messages",
         48 => "Set voice channel status",
-        49 => "Create polls",
         50 => "Use external apps",
         _ => return None,
     })

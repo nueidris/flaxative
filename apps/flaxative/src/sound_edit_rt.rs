@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
+use flaxative_core::shell::notif_prefs::NotificationSound;
 use flaxative_core::voice::SoundBytes;
-use flaxative_platform::SoundFiles;
-use flaxative_ui::files::{FileError, SoundFileReader, SoundOutline};
+use flaxative_platform::{CustomNotificationSounds, Paths, SoundFiles};
+use flaxative_ui::files::{CustomNotificationSoundInfo, FileError, SoundFileReader, SoundOutline};
 use tokio::runtime::Handle;
 
 /// A future the reader returns, runnable on any executor.
@@ -28,6 +29,7 @@ pub const OUTLINE_BUCKETS: usize = 300;
 pub struct AppSoundFiles {
     files: SoundFiles,
     runtime: Option<Handle>,
+    custom_sounds: Option<std::sync::Arc<CustomNotificationSounds>>,
 }
 
 impl AppSoundFiles {
@@ -38,7 +40,18 @@ impl AppSoundFiles {
         Self {
             files: SoundFiles::new(),
             runtime: Handle::try_current().ok(),
+            custom_sounds: None,
         }
+    }
+
+    /// Create the file service against this app instance's durable data directory.
+    #[must_use]
+    pub fn with_paths(paths: Paths) -> Self {
+        let custom_sounds = CustomNotificationSounds::open(&paths)
+            .map(std::sync::Arc::new)
+            .map_err(|error| tracing::warn!(%error, "custom notification sounds are unavailable"))
+            .ok();
+        Self { custom_sounds, ..Self::new() }
     }
 
     /// Runs `work` on the blocking pool; decoding a long file takes a while.
@@ -68,6 +81,54 @@ impl Default for AppSoundFiles {
 impl SoundFileReader for AppSoundFiles {
     fn read(&self, path: PathBuf, max_bytes: usize) -> BoxFuture<Result<SoundBytes, FileError>> {
         self.files.read(path, max_bytes)
+    }
+
+    fn custom_notification_sounds(
+        &self,
+    ) -> Result<Vec<CustomNotificationSoundInfo>, FileError> {
+        self.custom_sounds
+            .as_ref()
+            .ok_or(FileError::Unsupported)?
+            .list()
+            .map_err(|_| FileError::Unsupported)
+    }
+
+    fn save_custom_notification_sound(
+        &self,
+        sound: NotificationSound,
+        file_name: String,
+        content_type: String,
+        bytes: SoundBytes,
+    ) -> BoxFuture<Result<(), FileError>> {
+        let Some(custom_sounds) = self.custom_sounds.clone() else {
+            return Box::pin(async {
+                Err(FileError::Io("custom notification sound storage is unavailable".to_owned()))
+            });
+        };
+        self.blocking(move || {
+            // Decode before the transaction: extension and MIME are hints only, and a failed
+            // replacement must leave the prior cue intact.
+            let content_type = content_type.starts_with("audio/").then_some(content_type.as_str());
+            flaxative_audio::clip::decode(bytes.as_slice(), content_type)
+                .map_err(|_| FileError::Unsupported)?;
+            custom_sounds
+                .put(sound, &file_name, content_type, bytes.as_slice())
+                .map_err(|_| FileError::Unsupported)
+        })
+    }
+
+    fn delete_custom_notification_sound(
+        &self,
+        sound: NotificationSound,
+    ) -> BoxFuture<Result<(), FileError>> {
+        let Some(custom_sounds) = self.custom_sounds.clone() else {
+            return Box::pin(async {
+                Err(FileError::Io("custom notification sound storage is unavailable".to_owned()))
+            });
+        };
+        self.blocking(move || {
+            custom_sounds.delete(sound).map_err(|_| FileError::Unsupported)
+        })
     }
 
     fn outline(

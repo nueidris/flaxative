@@ -52,3 +52,13 @@ password input, the multi-line field and the composer) and the `pc_clipboard_key
 `crates/flaxative-ui/tests/composer.rs` (the composer's bindings, on every runner). The package
 is not in `VENDORED_CRATES`: its own unit tests do not touch the patch, and building it alone
 would compile iced's renderer a second time for nothing.
+
+## b. Native wheel glide shared with virtual chat (#19)
+
+`src/scrollable/wheel.rs` is the common 180 ms, distance-based wheel controller and input
+classification (60 logical pixels per line; known whole-pixel detents glide, fine/diagonal pixels
+remain direct). `Scrollable::update` steps each axis only during requested frames, propagates at
+exhausted edges, and cancels on explicit/drag/touch manipulation. Existing scrollbar geometry,
+viewport callbacks, touch and middle-button autoscroll stay native. Flaxative selects the effective smooth-wheel policy (the device preference and reduced motion)
+once per app view; its virtual message list uses the same controller but retains
+virtual row anchors and history loading. Covered by `ordinary_scroll_glide` and `message_list_glide`.

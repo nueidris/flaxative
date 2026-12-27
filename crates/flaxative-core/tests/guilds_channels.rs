@@ -179,8 +179,8 @@ fn ready_populates_guilds_channels_and_dms() {
     assert!(second.unavailable);
     assert!(second.channels.is_empty());
 
-    // Guild channels and DMs share one map.
-    assert_eq!(app.channels.by_id.len(), 6);
+    // Guild channels, DMs and the account's Personal Notes share one map.
+    assert_eq!(app.channels.by_id.len(), 7);
     assert_eq!(app.channels.by_id[&GENERAL].guild_id, Some(FORKED));
     assert_eq!(
         app.channels.by_id[&GENERAL].name.as_deref(),
@@ -207,7 +207,11 @@ fn a_second_ready_replaces_the_first() {
         app.guilds.by_id.keys().copied().collect::<Vec<_>>(),
         [SECOND]
     );
-    assert!(app.channels.by_id.is_empty());
+    assert_eq!(
+        app.channels.by_id.keys().copied().collect::<Vec<_>>(),
+        [CHARLIE],
+        "only the account's Personal Notes"
+    );
 }
 
 #[test]
@@ -353,6 +357,63 @@ fn channel_tree_hides_channels_the_user_cannot_view() {
             (Some(Snowflake(category)), vec![]),
         ]
     );
+}
+
+#[test]
+fn guild_order_uses_folders_on_ready_and_settings_updates() {
+    let mut app = ready_app_with(|d| {
+        d["user_settings"]["guild_folders"] = json!([
+            {"id": -1, "guild_ids": ["invalid", "999"]},
+            {"id": 7, "name": "Workshop", "color": 1234, "guild_ids": [FORKED.0.to_string(), FORKED.0.to_string()]},
+            {"id": -1, "guild_ids": [SECOND.0.to_string()]}
+        ]);
+    });
+    let sections = flaxative_core::selectors::sidebar::guild_sections(&app);
+    let [folder] = sections.as_slice() else {
+        panic!("stale and unavailable members should be skipped: {sections:?}");
+    };
+    assert_eq!(folder.id, Some(7));
+    assert_eq!(folder.name.as_deref(), Some("Workshop"));
+    assert_eq!(folder.color, Some(1234));
+    assert_eq!(folder.guild_ids, [FORKED]);
+    // SECOND is an unavailable READY stub.
+    assert_eq!(guild_order(&app), [FORKED]);
+    let mut guild = payload(GUILD_CREATE);
+    guild["id"] = json!(SECOND.0.to_string());
+    guild["properties"]["id"] = json!(SECOND.0.to_string());
+    guild["properties"]["name"] = json!("Zebra");
+    guild["channels"] = json!([]);
+    dispatch(&mut app, "GUILD_CREATE", guild);
+    assert_eq!(guild_order(&app), [FORKED, SECOND]);
+    dispatch(
+        &mut app,
+        "USER_SETTINGS_UPDATE",
+        json!({
+            "guild_positions": [FORKED.0.to_string()],
+            "guild_folders": [
+                {"id": -1, "guild_ids": [SECOND.0.to_string()]},
+                {"id": -1, "guild_ids": [FORKED.0.to_string()]}
+            ]
+        }),
+    );
+    assert_eq!(guild_order(&app), [SECOND, FORKED]);
+    // A duplicate named folder is ignored. This leaves Zebra unplaced,
+    // so it must precede the first named folder.
+    dispatch(
+        &mut app,
+        "USER_SETTINGS_UPDATE",
+        json!({"guild_folders": [
+            {"id": 7, "guild_ids": [FORKED.0.to_string()]},
+            {"id": 7, "guild_ids": [SECOND.0.to_string()]}
+        ]}),
+    );
+    assert_eq!(guild_order(&app), [SECOND, FORKED]);
+    dispatch(
+        &mut app,
+        "USER_SETTINGS_UPDATE",
+        json!({"guild_folders": []}),
+    );
+    assert_eq!(guild_order(&app), [SECOND, FORKED]);
 }
 
 #[test]
@@ -598,10 +659,9 @@ fn guild_delete_unavailable_keeps_record_marked() {
         json!({"id": FORKED.0.to_string()}),
     );
     assert!(!app.guilds.by_id.contains_key(&FORKED));
-    assert_eq!(
-        app.channels.by_id.keys().copied().collect::<Vec<_>>(),
-        [DM_ADA]
-    );
+    let mut left: Vec<Snowflake> = app.channels.by_id.keys().copied().collect();
+    left.sort();
+    assert_eq!(left, [CHARLIE, DM_ADA], "Personal Notes and the DM");
     assert_eq!(guild_order(&app), [SECOND]);
 
     // Deleting a guild the client does not know is a no-op.

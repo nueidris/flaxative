@@ -144,10 +144,23 @@ impl Profiles {
         self.entries.get(&key)
     }
 
+    /// The profiles cached now, in no particular order.
+    pub(crate) fn loaded(&self) -> impl Iterator<Item = &UserProfileResponse> {
+        self.entries.values().filter_map(|entry| match entry {
+            ProfileEntry::Loaded(profile) => Some(profile.as_ref()),
+            ProfileEntry::Loading | ProfileEntry::Failed => None,
+        })
+    }
+
     /// Whether a request for `key` is on its way.
     #[must_use]
     pub fn is_fetching(&self, key: ProfileKey) -> bool {
         self.in_flight.values().any(|pending| *pending == key)
+    }
+
+    /// A success is current only for the exact request id and profile context.
+    pub(crate) fn accepts_fetch(&self, id: EffectId, key: ProfileKey) -> bool {
+        self.in_flight.get(&id) == Some(&key)
     }
 
     /// Forgets everything, when the account logs out.
@@ -245,6 +258,7 @@ impl Profiles {
     fn forget_user(&mut self, user_id: Snowflake, effects: &mut Effects<'_>) {
         self.entries.retain(|key, _| key.user_id != user_id);
         self.expiry.retain(|key, _| key.user_id != user_id);
+        self.in_flight.retain(|_, key| key.user_id != user_id);
         let popout = self.open.map(|open| open.key);
         let modal = self.modal.map(|modal| ProfileKey {
             user_id: modal.user_id,
@@ -273,6 +287,8 @@ impl Profiles {
                     user_id: *user_id,
                     guild_id: *guild_id,
                 };
+                // Explicit navigation supersedes any pending trigger, even on another row.
+                self.hover = None;
                 // Clicking what opened it closes it (`PopoverPopout.tsx:454-465`).
                 if self.open.is_some_and(|open| open.key == key) {
                     self.open = None;
@@ -345,6 +361,9 @@ impl Profiles {
                     guild_id: *guild_id,
                 };
                 if *hovered {
+                    if self.hover.is_some_and(|(pending, _)| pending == key) {
+                        return Vec::new();
+                    }
                     let cached = matches!(self.entries.get(&key), Some(ProfileEntry::Loaded(_)))
                         || self.is_fetching(key);
                     self.hover = (!cached).then(|| (key, effects.schedule(PROFILE_HOVER_PRELOAD)));
@@ -430,7 +449,12 @@ impl Profiles {
             return;
         }
         self.entries.insert(key, ProfileEntry::Loading);
-        let id = effects.api(ApiRequest::FetchProfile {
+        self.request(key, effects);
+    }
+
+    /// Starts the cache's request; callers have either checked or retired the previous one.
+    fn request(&mut self, key: ProfileKey, effects: &mut Effects<'_>) {
+        let id = effects.api(ApiRequest::FetchCachedProfile {
             user_id: key.user_id,
             guild_id: key.guild_id,
         });
@@ -511,8 +535,10 @@ impl Profiles {
         match event {
             // A new session: everything may have changed.
             GatewayEvent::Ready(_) => {
+                self.hover = None;
                 self.entries.clear();
                 self.expiry.clear();
+                self.in_flight.clear();
                 // Notes are asked for again as people are shown.
                 self.notes_fetched.clear();
             }
@@ -533,6 +559,17 @@ impl Profiles {
 
     fn forget_guild(&mut self, guild_id: Snowflake) {
         self.entries.retain(|key, _| key.guild_id != Some(guild_id));
+        self.expiry.retain(|key, _| key.guild_id != Some(guild_id));
+        self.in_flight.retain(|_, key| key.guild_id != Some(guild_id));
+        if self.hover.is_some_and(|(key, _)| key.guild_id == Some(guild_id)) {
+            self.hover = None;
+        }
+    }
+
+    /// Retires the old answer and any request that could restore it.
+    fn retire(&mut self, key: ProfileKey) {
+        self.expiry.remove(&key);
+        self.in_flight.retain(|_, pending| *pending != key);
     }
 
     /// Forgets the cached profile of `user_id` in `guild_id`. A popout or a modal that shows
@@ -548,7 +585,6 @@ impl Profiles {
             user_id,
             guild_id: Some(guild_id),
         };
-        self.expiry.remove(&key);
         let popout = self.open.map(|open| open.key);
         let modal = self.modal.map(|modal| ProfileKey {
             user_id: modal.user_id,
@@ -556,23 +592,25 @@ impl Profiles {
         });
         if popout != Some(key) && modal != Some(key) {
             self.forget(user_id, guild_id);
-        } else if !self.is_fetching(key) {
+        } else {
+            self.retire(key);
             if !matches!(self.entries.get(&key), Some(ProfileEntry::Loaded(_))) {
                 self.entries.insert(key, ProfileEntry::Loading);
             }
-            let id = effects.api(ApiRequest::FetchProfile {
-                user_id,
-                guild_id: Some(guild_id),
-            });
-            self.in_flight.insert(id, key);
+            self.request(key, effects);
         }
     }
 
     fn forget(&mut self, user_id: Snowflake, guild_id: Snowflake) {
-        self.entries.remove(&ProfileKey {
+        let key = ProfileKey {
             user_id,
             guild_id: Some(guild_id),
-        });
+        };
+        self.retire(key);
+        self.entries.remove(&key);
+        if self.hover.is_some_and(|(pending, _)| pending == key) {
+            self.hover = None;
+        }
     }
 }
 

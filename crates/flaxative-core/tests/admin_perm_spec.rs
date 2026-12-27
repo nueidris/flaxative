@@ -316,7 +316,7 @@ const GUILD_COMMUNITY_WIDE: [Permissions; 13] = [
     Permissions::MANAGE_WEBHOOKS,
 ];
 
-const GUILD_MESSAGES: [Permissions; 12] = [
+const GUILD_MESSAGES: [Permissions; 14] = [
     Permissions::SEND_MESSAGES,
     Permissions::SEND_TTS_MESSAGES,
     Permissions::MANAGE_MESSAGES,
@@ -328,6 +328,8 @@ const GUILD_MESSAGES: [Permissions; 12] = [
     Permissions::USE_EXTERNAL_EMOJIS,
     Permissions::USE_EXTERNAL_STICKERS,
     Permissions::ADD_REACTIONS,
+    Permissions::SEND_POLLS,
+    Permissions::SEE_VOTES_ON_ANONYMOUS_POLLS,
     Permissions::BYPASS_SLOWMODE,
 ];
 
@@ -428,7 +430,7 @@ fn thread_bits_only_when_active() {
     let mut expected = GUILD_MESSAGES.to_vec();
     expected.extend(THREAD_BITS);
     assert_eq!(messages, expected);
-    let threads = &group(&groups, MESSAGES_MEDIA).permissions[12..];
+    let threads = &group(&groups, MESSAGES_MEDIA).permissions[GUILD_MESSAGES.len()..];
     assert_eq!(
         threads.iter().map(|row| row.title).collect::<Vec<_>>(),
         [
@@ -691,6 +693,7 @@ fn search_ranks_title_before_description() {
                 MESSAGES_MEDIA,
                 vec![
                     "Manage messages",
+                    "Create polls",
                     "Read message history",
                     "Send TTS messages"
                 ]
