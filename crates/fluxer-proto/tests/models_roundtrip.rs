@@ -19,7 +19,7 @@ use fluxer_proto::models::{
     GuildMember, GuildSticker, LoginRequest, LoginResponse, Message, MessageReference,
     MessagesQuery, MfaTotpRequest, PermissionOverwrite, PinsPage, PostData, Presence,
     PresignResponse, PurgeResult, ReactionUsersPage, ReadState, RefreshUrlsResponse, Relationship,
-    Role, RtcRegion, SavedMessage, SearchResponse, SendMessageRequest, SoundboardSound,
+    Role, RtcRegion, SavedMessage, SavedState, SearchResponse, SendMessageRequest, SoundboardSound,
     SoundboardSoundList, ThreadSearchResponse, UploadMode, UserGuildSettings, UserPartial,
     UserPatch, UserPrivate, UserProfileResponse, UserSettings, WellKnown,
 };
@@ -61,6 +61,21 @@ const IGNORED_FIELDS: &[(&str, &[&str])] = &[
     // Server administration: the identity check takes its methods from the account
     // (`SudoModeRequiredError.ts`).
     ("error_sudo_required.json", &["has_mfa", "methods"]),
+    (
+        // Asked for its `saved` only.
+        "message_with_saved.json",
+        &[
+            "channel_id",
+            "author",
+            "type",
+            "flags",
+            "content",
+            "timestamp",
+            "edited_timestamp",
+            "pinned",
+            "mention_everyone",
+        ],
+    ),
     (
         // The discovery document describes the whole instance; Foundation only needs the
         // code version and the endpoints the client talks to.
@@ -295,6 +310,20 @@ const DEFAULTED_FIELDS: &[(&str, &[&str])] = &[
     (
         "message_reactions.json",
         &["edited_timestamp", "embeds", "attachments", "stickers"],
+    ),
+    (
+        "message_poll.json",
+        &[
+            "edited_timestamp",
+            "embeds",
+            "attachments",
+            "stickers",
+            "poll.answers.*.poll_media.emoji.id",
+        ],
+    ),
+    (
+        "message_poll_result.json",
+        &["edited_timestamp", "attachments", "stickers"],
     ),
     (
         "message_sticker.json",
@@ -533,6 +562,8 @@ const FIXTURES: &[(&str, Check)] = &[
     ("message_attachments.json", roundtrip::<Message>),
     ("message_embeds.json", roundtrip::<Message>),
     ("message_reactions.json", roundtrip::<Message>),
+    ("message_poll.json", roundtrip::<Message>),
+    ("message_poll_result.json", roundtrip::<Message>),
     ("message_sticker.json", roundtrip::<Message>),
     ("message_forward.json", roundtrip::<Message>),
     ("message_thread.json", roundtrip::<Message>),
@@ -568,6 +599,7 @@ const FIXTURES: &[(&str, Check)] = &[
     ("search_results.json", roundtrip::<SearchResponse>),
     ("search_indexing.json", roundtrip::<SearchResponse>),
     ("saved_messages.json", roundtrip::<Vec<SavedMessage>>),
+    ("message_with_saved.json", roundtrip::<SavedState>),
     ("mentions.json", roundtrip::<Vec<Message>>),
     // `POST /users/@me/preload-messages` (#1259).
     ("preload_messages.json", roundtrip::<PreloadedMessages>),
@@ -812,6 +844,11 @@ const UNKNOWN_FIELD_CHECKS: &[(&str, Check)] = &[
         "message_reactions.json",
         tolerates_unknown_fields::<Message>,
     ),
+    ("message_poll.json", tolerates_unknown_fields::<Message>),
+    (
+        "message_poll_result.json",
+        tolerates_unknown_fields::<Message>,
+    ),
     ("message_sticker.json", tolerates_unknown_fields::<Message>),
     ("message_forward.json", tolerates_unknown_fields::<Message>),
     ("message_thread.json", tolerates_unknown_fields::<Message>),
@@ -899,6 +936,10 @@ const UNKNOWN_FIELD_CHECKS: &[(&str, Check)] = &[
     (
         "saved_messages.json",
         tolerates_unknown_fields::<Vec<SavedMessage>>,
+    ),
+    (
+        "message_with_saved.json",
+        tolerates_unknown_fields::<SavedState>,
     ),
     ("mentions.json", tolerates_unknown_fields::<Vec<Message>>),
     (
@@ -1401,7 +1442,8 @@ fn every_fixture_file_is_covered() {
     let on_disk: BTreeSet<String> = std::fs::read_dir(fixtures_dir())
         .expect("fixtures/rest exists")
         .map(Result::unwrap)
-        // Subdirectories (`account/`) are covered by their own tests (`tests/account_types.rs`).
+        // Subdirectories (`account/`, `mention/`) are covered by their own tests
+        // (`tests/account_types.rs`, `tests/profile.rs`).
         .filter(|entry| entry.file_type().unwrap().is_file())
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
@@ -1682,6 +1724,23 @@ fn well_known_community_guidelines() {
     );
     assert_eq!(with(json!({"legal": {"guidelines_url": null}})), None);
     assert_eq!(with(json!(null)), None);
+}
+
+/// `community.personal_notes_enabled`: only an explicit `false` turns Personal Notes off.
+#[test]
+fn well_known_personal_notes_policy() {
+    let with = |community: Value| {
+        let mut value = fixture("well_known.json");
+        value["community"] = community;
+        serde_json::from_value::<WellKnown>(value)
+            .expect("discovery document")
+            .personal_notes_enabled()
+    };
+    assert!(!with(json!({"personal_notes_enabled": false})));
+    assert!(with(json!({"personal_notes_enabled": true})));
+    assert!(with(json!({"personal_notes_enabled": "false"})));
+    assert!(with(json!({})));
+    assert!(with(json!(null)));
 }
 
 #[test]

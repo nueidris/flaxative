@@ -31,7 +31,10 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use fluxer_proto::models::{RoleCreateRequest, RolePosition, RoleUpdateRequest};
+use fluxer_proto::models::{
+    RoleCreateRequest, RolePosition, RoleUpdateRequest, SelfAssignableRoleSectionUpdate,
+    SelfAssignableRoleSectionsUpdateRequest, SelfAssignableRoleUpdate,
+};
 use fluxer_proto::{GatewayEvent, Permissions, Role, Snowflake, errors};
 
 use super::guild::{GuildSettings, GuildTab};
@@ -137,13 +140,15 @@ pub struct RolesEditor {
     /// A role was created from here: the next one to arrive is selected
     /// (`pendingRoleCreationRef`).
     pub creating: bool,
+    /// The replacement self-assignable section list, once a role choice was edited.
+    pub self_assignable_sections: Option<Vec<SelfAssignableRoleSectionUpdate>>,
 }
 
 impl RolesEditor {
     /// Whether the bar shows: edits or a pending order.
     #[must_use]
     pub fn dirty(&self) -> bool {
-        !self.edits.is_empty() || self.order.is_some()
+        !self.edits.is_empty() || self.order.is_some() || self.self_assignable_sections.is_some()
     }
 }
 
@@ -264,6 +269,10 @@ pub enum RoleAction {
     },
     /// The editor's permission search (the original's role list has none).
     Search(String),
+    /// Add or remove the selected role from member-selectable sections.
+    SetSelfAssignable(bool),
+    /// Replace the staged advanced section configuration.
+    SetSelfAssignableSections(Vec<SelfAssignableRoleSectionUpdate>),
 }
 
 /// What the Roles tab shows (`GT/GuildRolesTab.tsx`, `GT/guild_roles_tab/*`).
@@ -308,6 +317,16 @@ pub struct RoleEditorModel {
     pub can_edit: bool,
     /// "Delete role" is enabled: [`Self::can_edit`] and not @everyone.
     pub can_delete: bool,
+    /// Whether this role is in a configured self-assignable section.
+    pub self_assignable: bool,
+    /// MANAGE_GUILD, MANAGE_ROLES, rollout feature and role hierarchy all permit editing.
+    pub can_edit_self_assignable: bool,
+    /// Full advanced configuration, in display order.
+    pub self_assignable_sections: Vec<SelfAssignableRoleSectionUpdate>,
+    /// Roles available for section visibility conditions.
+    pub section_role_options: Vec<(Snowflake, String)>,
+    /// MANAGE_GUILD, MANAGE_ROLES and rollout feature permit section editing.
+    pub can_edit_self_assignable_sections: bool,
     /// The permission groups, filtered by [`Self::search`].
     pub groups: Vec<PermissionGroupModel>,
     pub search: String,
@@ -399,6 +418,7 @@ enum RoleWrite {
         /// The role selected after it (`roles[currentIndex + 1] ?? roles[0]`).
         next: Option<Snowflake>,
     },
+    SaveSections { guild_id: Snowflake },
 }
 
 impl RoleWrite {
@@ -409,7 +429,8 @@ impl RoleWrite {
             | Self::Order { guild_id, .. }
             | Self::DuplicateCreate { guild_id, .. }
             | Self::DuplicateUpdate { guild_id, .. }
-            | Self::Delete { guild_id, .. } => *guild_id,
+            | Self::Delete { guild_id, .. }
+            | Self::SaveSections { guild_id } => *guild_id,
         }
     }
 }
@@ -558,6 +579,35 @@ fn editor_model(
     let locked = perms::is_role_locked(app, guild_id, role);
     let is_everyone = role.id == guild_id;
     let can_edit = manage && !locked;
+    let guild_has_self_assignable_roles = app.guilds.by_id.get(&guild_id).is_some_and(|record| {
+        record.guild.has_feature(fluxer_proto::models::guild_features::SELF_ASSIGNABLE_ROLES)
+    });
+    let can_edit_self_assignable = can_edit
+        && !is_everyone
+        && !role.managed
+        && app
+            .guilds
+            .guild_permissions(me_of(app).unwrap_or(Snowflake(0)), guild_id)
+            .contains(Permissions::MANAGE_GUILD)
+        && app.session.self_assignable_roles_admin_active(guild_has_self_assignable_roles);
+    let sections = app
+        .guilds
+        .by_id
+        .get(&guild_id)
+        .map(|record| editable_sections(editor, record))
+        .unwrap_or_default();
+    let self_assignable = sections
+        .iter()
+        .any(|section| section.roles.iter().any(|choice| choice.id == role.id));
+    let can_edit_self_assignable_sections = manage
+        && app.guilds.guild_permissions(me_of(app).unwrap_or(Snowflake(0)), guild_id)
+            .contains(Permissions::MANAGE_GUILD)
+        && app.session.self_assignable_roles_admin_active(guild_has_self_assignable_roles);
+    let mut section_role_options = app.guilds.by_id.get(&guild_id).map_or_else(Vec::new, |record| {
+        record.roles.values().filter(|role| role.id != guild_id)
+            .map(|role| (role.id, role.name.clone())).collect::<Vec<_>>()
+    });
+    section_role_options.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
     let groups = perm_spec::search(&perm_spec::guild(app, guild_id), &editor.search)
         .into_iter()
         .map(|group| PermissionGroupModel {
@@ -588,9 +638,63 @@ fn editor_model(
         locked,
         can_edit,
         can_delete: can_edit && !is_everyone,
+        self_assignable,
+        can_edit_self_assignable,
+        self_assignable_sections: sections,
+        section_role_options,
+        can_edit_self_assignable_sections,
         groups,
         search: editor.search.clone(),
     }
+}
+
+fn editable_sections(
+    editor: &RolesEditor,
+    record: &GuildRecord,
+) -> Vec<SelfAssignableRoleSectionUpdate> {
+    editor.self_assignable_sections.clone().unwrap_or_else(|| {
+        record
+            .guild
+            .self_assignable_role_sections
+            .iter()
+            .map(|section| SelfAssignableRoleSectionUpdate {
+                id: Some(section.id),
+                content: section.content.clone(),
+                roles: section
+                    .roles
+                    .iter()
+                    .map(|role| SelfAssignableRoleUpdate {
+                        id: role.id,
+                        description: role.description.clone(),
+                    })
+                    .collect(),
+                max_roles: section.max_roles,
+                required_role_ids: section.required_role_ids.clone(),
+            })
+            .collect()
+    })
+}
+
+/// Canonical request bounds for the verified Fluxer section editor.
+fn valid_self_assignable_sections(sections: &[SelfAssignableRoleSectionUpdate]) -> bool {
+    let all_role_ids = sections
+        .iter()
+        .flat_map(|section| section.roles.iter().map(|role| role.id))
+        .collect::<std::collections::BTreeSet<_>>();
+    sections.len() <= 10
+        && all_role_ids.len() == sections.iter().map(|section| section.roles.len()).sum::<usize>()
+        && sections.iter().all(|section| {
+            section.content.chars().count() <= 1000
+                && (1..=25).contains(&section.roles.len())
+                && section.max_roles.is_none_or(|limit| {
+                    limit > 0 && usize::try_from(limit).is_ok_and(|n| n <= section.roles.len())
+                })
+                && section.required_role_ids.len() <= 25
+                && section.roles.iter().map(|role| role.id).collect::<std::collections::BTreeSet<_>>().len()
+                    == section.roles.len()
+                && section.required_role_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len()
+                    == section.required_role_ids.len()
+        })
 }
 
 /// The role context menu of the Roles tab (`AM/RoleContextMenu.tsx`, with `RoleItem.tsx`'s
@@ -688,6 +792,9 @@ pub(crate) fn reduce(
         }
         CoreEvent::Api(ApiResult::RoleDeleted { guild_id, role_id }) => {
             on_deleted(admin, *guild_id, *role_id);
+        }
+        CoreEvent::Api(ApiResult::SelfAssignableRoleSectionsUpdated { guild_id, .. }) => {
+            on_sections_updated(admin, *guild_id, ctx, effects);
         }
         CoreEvent::EffectFailed { id, error } => on_failure(admin, *id, error, ctx, effects),
         CoreEvent::Gateway(GatewayEvent::GuildRoleCreate { guild_id, role }) => {
@@ -795,6 +902,76 @@ fn on_action(
             }
         }
         RoleAction::Search(query) => editor.search.clone_from(query),
+        RoleAction::SetSelfAssignable(allow) => {
+            let list = displayed(editor, record, guild_id);
+            let Some(role) = effective_selection(editor, &list)
+                .and_then(|id| record.roles.get(&id))
+            else {
+                return;
+            };
+            if !manage
+                || role.id == guild_id
+                || role.managed
+                || perms::is_role_locked_with(ctx.guilds, me, guild_id, role)
+                || !ctx
+                    .guilds
+                    .guild_permissions(me.unwrap_or(Snowflake(0)), guild_id)
+                    .contains(Permissions::MANAGE_GUILD)
+                || !ctx.session.self_assignable_roles_admin_active(record.guild.has_feature(
+                    fluxer_proto::models::guild_features::SELF_ASSIGNABLE_ROLES,
+                ))
+            {
+                return;
+            }
+            let mut sections = editable_sections(editor, record);
+            let currently_added = sections
+                .iter()
+                .any(|section| section.roles.iter().any(|choice| choice.id == role.id));
+            if currently_added == *allow {
+                return;
+            }
+            if currently_added {
+                for section in &mut sections {
+                    section.roles.retain(|choice| choice.id != role.id);
+                }
+                sections.retain(|section| !section.roles.is_empty());
+            } else if let Some(section) = sections.iter_mut().find(|section| section.roles.len() < 25) {
+                section.roles.push(SelfAssignableRoleUpdate {
+                    id: role.id,
+                    description: String::new(),
+                });
+            } else if sections.len() < 10 {
+                sections.push(SelfAssignableRoleSectionUpdate {
+                    id: None,
+                    content: String::new(),
+                    roles: vec![SelfAssignableRoleUpdate {
+                        id: role.id,
+                        description: String::new(),
+                    }],
+                    max_roles: None,
+                    required_role_ids: Vec::new(),
+                });
+            } else {
+                return;
+            }
+            editor.self_assignable_sections = Some(sections);
+            editor.error = None;
+        }
+        RoleAction::SetSelfAssignableSections(sections) => {
+            let can_edit = manage
+                && ctx.guilds.guild_permissions(me.unwrap_or(Snowflake(0)), guild_id)
+                    .contains(Permissions::MANAGE_GUILD)
+                && ctx.session.self_assignable_roles_admin_active(record.guild.has_feature(
+                    fluxer_proto::models::guild_features::SELF_ASSIGNABLE_ROLES,
+                ));
+            if !can_edit || !valid_self_assignable_sections(sections) {
+                return;
+            }
+            if editable_sections(editor, record) != *sections {
+                editor.self_assignable_sections = Some(sections.clone());
+                editor.error = None;
+            }
+        }
         RoleAction::Create => {
             if !manage {
                 return;
@@ -1096,6 +1273,7 @@ fn on_form(admin: &mut Admin, action: &FormAction, ctx: &AdminCtx<'_>, effects: 
         FormAction::Reset => {
             editor.edits.clear();
             editor.order = None;
+            editor.self_assignable_sections = None;
             editor.error = None;
         }
         FormAction::Save => save(admin, guild_id, ctx, effects),
@@ -1156,6 +1334,17 @@ fn save(admin: &mut Admin, guild_id: Snowflake, ctx: &AdminCtx<'_>, effects: &mu
                 sent: edit,
             },
         );
+        outstanding += 1;
+    }
+    if let Some(sections) = editor.self_assignable_sections.clone() {
+        let id = effects.api(ApiRequest::UpdateSelfAssignableRoleSections {
+            guild_id,
+            request: SelfAssignableRoleSectionsUpdateRequest { sections },
+        });
+        admin
+            .role_writes
+            .writes
+            .insert(id, RoleWrite::SaveSections { guild_id });
         outstanding += 1;
     }
     admin.role_writes.save = Some(SaveRun {
@@ -1349,6 +1538,25 @@ fn on_updated(
     }
 }
 
+fn on_sections_updated(
+    admin: &mut Admin,
+    guild_id: Snowflake,
+    ctx: &AdminCtx<'_>,
+    effects: &mut Effects<'_>,
+) {
+    if admin
+        .role_writes
+        .take(guild_id, |write| matches!(write, RoleWrite::SaveSections { .. }))
+        .is_none()
+    {
+        return;
+    }
+    if let Some(editor) = editor_of(&mut admin.guild_settings, guild_id) {
+        editor.self_assignable_sections = None;
+    }
+    save_answered(admin, guild_id, false, ctx, effects);
+}
+
 /// One role PATCH of the save is answered (`failed`: refused).
 fn save_answered(
     admin: &mut Admin,
@@ -1431,7 +1639,9 @@ fn on_failure(
             }
             admin.error = Some(CREATE_FAILED.to_owned());
         }
-        RoleWrite::Save { .. } => save_answered(admin, guild_id, true, ctx, effects),
+        RoleWrite::Save { .. } | RoleWrite::SaveSections { .. } => {
+            save_answered(admin, guild_id, true, ctx, effects)
+        }
         RoleWrite::Order { purpose, .. } => match purpose {
             OrderPurpose::Save => {
                 if let Some(editor) = editor_of(&mut admin.guild_settings, guild_id) {
@@ -1448,5 +1658,46 @@ fn on_failure(
             }
         },
         RoleWrite::Delete { name, .. } => admin.error = Some(delete_failed_text(&name)),
+    }
+}
+
+#[cfg(test)]
+mod self_assignable_section_tests {
+    use super::*;
+
+    fn section() -> SelfAssignableRoleSectionUpdate {
+        SelfAssignableRoleSectionUpdate {
+            id: None,
+            content: "Choose roles".to_owned(),
+            roles: vec![SelfAssignableRoleUpdate { id: Snowflake(1), description: String::new() }],
+            max_roles: None,
+            required_role_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_canonical_section_bounds_and_ordered_lists() {
+        let mut sections = vec![section(); 10];
+        sections[0].content = "x".repeat(1000);
+        sections[0].max_roles = Some(1);
+        assert!(valid_self_assignable_sections(&sections));
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_and_duplicate_choices() {
+        let mut invalid = vec![section(); 11];
+        assert!(!valid_self_assignable_sections(&invalid));
+        invalid.truncate(1);
+        invalid[0].content = "x".repeat(1001);
+        assert!(!valid_self_assignable_sections(&invalid));
+        invalid[0] = section();
+        let duplicate = invalid[0].roles[0].clone();
+        invalid[0].roles.push(duplicate);
+        assert!(!valid_self_assignable_sections(&invalid));
+        invalid[0] = section();
+        invalid[0].max_roles = Some(2);
+        assert!(!valid_self_assignable_sections(&invalid));
+        let repeated_across_sections = vec![section(), section()];
+        assert!(!valid_self_assignable_sections(&repeated_across_sections));
     }
 }

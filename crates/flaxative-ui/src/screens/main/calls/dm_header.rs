@@ -27,6 +27,7 @@
 use flaxative_core::App;
 use flaxative_core::selectors::members::display_name;
 use flaxative_core::selectors::voice::is_speaking;
+use flaxative_core::theme_css::Part;
 use fluxer_proto::{ChannelType, Snowflake};
 use iced::widget::text::Wrapping;
 use iced::widget::{Row, Stack, button, column, container, row, svg, text};
@@ -41,6 +42,7 @@ use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
 use crate::theme::{Theme, palette};
 use crate::widgets::avatar;
+use crate::widgets::panel::panel;
 use crate::widgets::speaking_ring::speaking_ring;
 
 /// The header button's tooltips (`START_VOICE_CALL_DESCRIPTOR`, `JOIN_VOICE_CALL_DESCRIPTOR`,
@@ -116,6 +118,8 @@ pub struct CallRowModel {
     pub channel_id: Snowflake,
     /// The user first, then who is in the call, then who is rung.
     pub participants: Vec<CallParticipantModel>,
+    /// Existing watchable/active screen shares, only in the selected joined call.
+    pub streams: Vec<call::stream_tile::StreamTileModel>,
     /// In the call: its control bar.
     pub controls: Option<ControlBarModel>,
     /// Not in the call and it rings for the user: Accept and Reject instead of "Join call".
@@ -280,6 +284,7 @@ pub fn row_model(app: &App) -> Option<CallRowModel> {
     Some(CallRowModel {
         channel_id,
         participants,
+        streams: if here { call::stream_tile::model(app, channel_id) } else { Vec::new() },
         // The DM shape of "More options" ("Show my own camera", "Show non-video
         // participants"; `MoreOptions::dm`): the button is there too (#998).
         controls: here.then(|| control_bar::ControlBarModel {
@@ -296,7 +301,7 @@ pub fn row_model(app: &App) -> Option<CallRowModel> {
 /// The row: the avatars, and under them the controls.
 pub fn row_view<'a>(
     model: &CallRowModel,
-    media: &crate::screens::main::media::State,
+    media: &'a crate::screens::main::media::State,
 ) -> Element<'a, Message> {
     let avatars = Row::with_children(
         model
@@ -344,14 +349,15 @@ pub fn row_view<'a>(
         ..Padding::ZERO
     });
 
-    container(column![body, controls])
-        .width(Fill)
-        .style(|_theme: &Theme| container::Style {
-            background: Some(VOICE_SURFACE_0.into()),
-            text_color: Some(VOICE_TEXT_STRONG),
-            ..container::Style::default()
-        })
-        .into()
+    panel(
+        Part::CallBanner,
+        call::surface,
+        column![]
+            .push(call::compact::stream_stage(&model.streams, media).map(|stage| stage.map(Message::Controls)))
+            .push(body)
+            .push(controls)
+            .width(Fill),
+    )
 }
 
 /// The call's control bar for the DM's call: its disconnect button hangs up.

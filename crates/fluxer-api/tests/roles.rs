@@ -12,7 +12,10 @@
 use std::time::Duration;
 
 use fluxer_api::{ApiClient, ApiError};
-use fluxer_proto::models::{RoleCreateRequest, RolePosition, RoleUpdateRequest};
+use fluxer_proto::models::{
+    RoleCreateRequest, RolePosition, RoleUpdateRequest, SelfAssignableRoleSectionUpdate,
+    SelfAssignableRoleSectionsUpdateRequest, SelfAssignableRoleUpdate,
+};
 use fluxer_proto::{Permissions, Role, Snowflake, errors};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -150,6 +153,44 @@ async fn role_positions_204() {
         .update_role_positions(GUILD, &positions())
         .await
         .expect("reordered");
+}
+
+#[tokio::test]
+async fn self_assignable_sections_use_verified_replace_route_and_body() {
+    let server = MockServer::start().await;
+    let section = json!({
+        "id": "1533504967690694663",
+        "content": "Choose your access",
+        "roles": [{"id": "1533504967690694662", "description": "Read updates"}],
+        "max_roles": 1,
+        "required_role_ids": []
+    });
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/guilds/1533494601170563073/self-assignable-roles"))
+        .and(body_json(json!({"sections": [section.clone()]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([section.clone()])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let request = SelfAssignableRoleSectionsUpdateRequest {
+        sections: vec![SelfAssignableRoleSectionUpdate {
+            id: Some(Snowflake(1_533_504_967_690_694_663)),
+            content: "Choose your access".to_owned(),
+            roles: vec![SelfAssignableRoleUpdate {
+                id: MODERATORS,
+                description: "Read updates".to_owned(),
+            }],
+            max_roles: Some(1),
+            required_role_ids: Vec::new(),
+        }],
+    };
+    let returned = client(&server)
+        .update_self_assignable_role_sections(GUILD, &request)
+        .await
+        .expect("updated");
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].id, Snowflake(1_533_504_967_690_694_663));
 }
 
 #[tokio::test]

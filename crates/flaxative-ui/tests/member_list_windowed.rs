@@ -389,6 +389,8 @@ fn small_groups(game: bool) -> Vec<MemberGroupModel> {
         name: format!("Member {i:05}"),
         status,
         owner: i == 0,
+        role_color: None,
+        bot: false,
         avatar: Avatar::Default(0),
         custom_status: (i == 3).then(|| flaxative_core::presence::CustomStatusView {
             text: Some("heads down".to_owned()),

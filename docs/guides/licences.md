@@ -1,12 +1,12 @@
 # Licences
 
-Flaxative is under the GNU Affero General Public License, version 3 or later ([`LICENSE`](../../LICENSE)). This page lists the third-party components the packages ship and their licences. Back to the [README](../../README.md).
+Aurora is an independent fork of Flaxative. It retains the GNU Affero General Public License, version 3 or later, in [LICENSE](../../LICENSE). This page describes third-party components and notices associated with the packages. Back to the [README](../../README.md).
 
+The inherited source and package paths below are retained for attribution and compatibility.
+The distribution inventory for Rust crates and WebRTC has not yet been verified for Aurora;
+it must be checked before distribution.
 
-Flaxative is free software under the GNU Affero General Public License, version 3 or later
-(`LICENSE`). It is formerly known as Fluxer Native, a name some paths and crates still carry.
-
-Flaxative links the fork's Markdown parser (`fluxer_markdown_parser`, the same code the server
+Aurora links the inherited fork's Markdown parser (`fluxer_markdown_parser`, the same code the server
 and the web app run), which is under the GNU AGPL version 3 or later like the rest of Fluxer;
 that makes the client binary AGPL-3.0-or-later (`deny.toml`). Besides that, the packages ship
 third-party libraries under their own licences:
@@ -17,7 +17,7 @@ third-party libraries under their own licences:
   whose `avutil_license()` is not LGPL v2.1+). The libraries are separate files a user may
   replace: `usr/lib/flaxative/` in the AppImage, the DLLs next to `flaxative.exe` on Windows.
   The licence text and a notice with the exact version, the configure line and the URL and
-  SHA-256 of the source tarball (kept on the Forgejo release next to the built archives) are
+  SHA-256 of the source tarball (kept with the upstream dependency archives on Forgejo; this is not an Aurora release asset) are
   in `usr/share/doc/flaxative/licenses/ffmpeg/` (Windows: `licenses\ffmpeg\` in the install
   folder); the sources of both are `packaging/licenses/`.
 - **dav1d** (AV1 decoding, linked into libavcodec), under its BSD 2-clause licence, in
@@ -28,7 +28,7 @@ third-party libraries under their own licences:
   system voice), under the GNU GPL version 3 or later: `libespeak-ng.so.1` /
   `libespeak-ng.dll` and its data (`usr/share/flaxative/espeak-ng-data/`, Windows
   `espeak-ng-data\`), cross-built from source on Linux (`tools/espeak-ng`); the source tarball
-  is attached to the Forgejo release next to the archives. Linking it makes the program as a
+  is attached to the upstream dependency release on Forgejo, not an Aurora release asset. Linking it makes the program as a
   whole GPL-3.0-or-later, compatible with the AGPL-3.0-or-later the rest is under. Notice and
   licence in `licenses/espeak-ng/`.
 - **ONNX Runtime** (https://onnxruntime.ai, the natural voice's inference), Microsoft's CPU

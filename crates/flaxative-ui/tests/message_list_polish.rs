@@ -272,7 +272,7 @@ fn reports_viewport_at_bottom_once_per_change() {
 
     // Scrolled up: not with the wheel event, on the next frame, once.
     let wheel = Event::Mouse(mouse::Event::WheelScrolled {
-        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 180.0 },
     });
     assert_eq!(
         bottom(ui.event(&mut frame, inside, &wheel)),
@@ -284,7 +284,7 @@ fn reports_viewport_at_bottom_once_per_change() {
         Vec::<bool>::new()
     );
     let wheel_down = Event::Mouse(mouse::Event::WheelScrolled {
-        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -10.0 },
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -600.0 },
     });
     ui.event(&mut frame, inside, &wheel_down);
     assert_eq!(bottom(ui.event(&mut frame, inside, &redraw())), [true]);

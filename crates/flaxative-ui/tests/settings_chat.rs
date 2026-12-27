@@ -180,7 +180,7 @@ fn chat_settings_bind() {
         SettingsTab::AdvancedSettings,
     ))));
     let panels = settings::model(&app).panels;
-    assert!(matches!(panels[3], Panel::AdvancedChat(_)), "{panels:?}");
+    assert!(matches!(panels[4], Panel::AdvancedChat(_)), "{panels:?}");
     let model = advanced(&app);
     let configure: Vec<Group> = model
         .rows

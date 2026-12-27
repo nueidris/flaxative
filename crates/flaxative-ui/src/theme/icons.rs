@@ -242,7 +242,7 @@ icons! {
     SparkleBold => "sparkle-bold",
     /// The end states of the pins popout and the inbox (`FlagCheckeredIcon`).
     FlagCheckered => "flag-checkered-fill",
-    /// The inbox's "Bookmarks" tab (`BookmarkSimpleIcon`).
+    /// The inbox's "Bookmarks" tab and the hover bar's bookmark (`BookmarkSimpleIcon`).
     BookmarkSimple => "bookmark-simple-fill",
     /// The "Newest" sort (`ClockClockwiseIcon weight="bold"`).
     ClockClockwiseBold => "clock-clockwise-bold",
@@ -465,6 +465,8 @@ icons! {
     /// `NativeWindowControls.tsx`); its other buttons are [`IconName::MinusBold`],
     /// [`IconName::CopySimpleBold`] and [`IconName::X`].
     SquareBold => "square-bold",
+    /// Everything about polls (`ChartBarHorizontalIcon`), drawn for this client.
+    Poll => "poll",
 }
 
 /// The icon of a channel row, header or chip (`getIcon`,

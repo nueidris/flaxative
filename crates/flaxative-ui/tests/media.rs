@@ -5,8 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use flaxative_core::profiles::PROFILE_TTL;
 use flaxative_core::selectors::DmAvatar;
-use flaxative_core::{Avatar, CoreEvent};
+use flaxative_core::{ApiResult, Avatar, CoreEvent, Effect};
 use flaxative_ui::Local;
 use flaxative_ui::images::{ImageError, ImageLoader, Images, LoadedImage};
 use flaxative_ui::screens::main::{self, media};
@@ -19,6 +20,7 @@ mod common;
 use common::{ADA, BOB, CHARLIE, GUILD, app_with_history, dispatch, load_fixture_images};
 
 const MEMBER_LIST: &str = include_str!("../../../fixtures/gateway/guild_member_list_update.json");
+const PROFILE: &str = include_str!("../../../fixtures/rest/user_profile.json");
 const MEDIA: &str = "https://fluxer.forked.io/media";
 
 fn app() -> flaxative_core::App {
@@ -86,6 +88,34 @@ fn hovering_asks_for_the_animated_variant_of_that_one_thing() {
 
     local.media.unhover(media::Hovered::Member(Snowflake(ADA)));
     assert_eq!(local.media.hovered, None);
+}
+
+/// #16: the badges of a profile fetched while its popout is closed (the hover preload) are
+/// asked for at once, and no longer once its cached answer expires.
+#[test]
+fn a_preloaded_profiles_badges_are_asked_for_before_it_opens() {
+    let mut app = app();
+    let local = Local::default();
+    let badge = "https://fluxer.forked.io/badges/0123456789abcdef.webp".to_owned();
+    assert!(!wanted(&app, &local).0.contains(&badge));
+
+    let effects = app.apply(CoreEvent::Api(ApiResult::Profile {
+        user_id: Snowflake(ADA),
+        guild_id: Some(GUILD),
+        profile: Box::new(serde_json::from_str(PROFILE).expect("user_profile.json")),
+    }));
+    assert!(app.profiles.open.is_none());
+    assert!(wanted(&app, &local).0.contains(&badge));
+
+    let expiry = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Schedule { id, after } if *after == PROFILE_TTL => Some(*id),
+            _ => None,
+        })
+        .expect("an expiry timer");
+    app.apply(CoreEvent::Timer(expiry));
+    assert!(!wanted(&app, &local).0.contains(&badge));
 }
 
 #[test]

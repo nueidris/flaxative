@@ -26,6 +26,7 @@ pub mod welcome;
 use flaxative_core::selectors::members::{display_name, status_of};
 use flaxative_core::selectors::{DmAvatar, DmRowModel, dm_list, dm_row};
 use flaxative_core::settings::accessibility::DmPreviewText;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::models::RelationshipType;
 use fluxer_proto::{ChannelType, Snowflake, UserStatus};
@@ -42,8 +43,10 @@ use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
+use crate::theme::skin::{self, row_states};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
+use crate::widgets::panel::moving;
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::{avatar, group_avatar};
 
@@ -281,35 +284,14 @@ pub fn rows(app: &App) -> Vec<DmRowModel> {
         .collect()
 }
 
-/// `iced` colour of `fg` drawn over the opaque `bg`.
-fn composite(bg: Color, fg: Color) -> Color {
-    Color {
-        r: fg.r * fg.a + bg.r * (1.0 - fg.a),
-        g: fg.g * fg.a + bg.g * (1.0 - fg.a),
-        b: fg.b * fg.a + bg.b * (1.0 - fg.a),
-        a: 1.0,
-    }
-}
-
-/// The colour behind a DM list row's picture: the sidebar, with the selected or hovered
-/// row's tint over it (the cut-outs of the cluster and the dot's surround are painted in it).
+/// The colour behind the picture of a DM's or a member's row: the sidebar, with the selected
+/// or hovered row's tint over it (the cut-outs of the cluster and the dot's surround are
+/// painted in it).
 #[must_use]
 pub fn row_backdrop(selected: bool, hovered: bool) -> Color {
     let theme = crate::theme::view_theme();
-    let colors = theme.colors();
-    if selected {
-        composite(
-            colors.background_secondary,
-            colors.background_modifier_selected,
-        )
-    } else if hovered {
-        composite(
-            colors.background_secondary,
-            colors.background_modifier_hover,
-        )
-    } else {
-        colors.background_secondary
-    }
+    let sidebar = theme.colors().background_secondary;
+    palette::row_tint(&theme, selected, hovered).map_or(sidebar, |tint| skin::over(tint, sidebar))
 }
 
 /// The picture of a DM or group at `size` on a surface of colour `backdrop`: the user's
@@ -444,7 +426,7 @@ pub fn list_in<'a>(
 /// says (`flaxative_core::settings::accessibility::dm_preview`): the last message loaded, "You: "
 /// or its author's name first, its Markdown drawn on one line ([`preview_content`], which
 /// masks invite links while streaming privacy hides them, #1244), "Sent an attachment" for
-/// files alone, a system message as its row writes it. Group DMs show none.
+/// files alone, a poll's question, a system message as its row writes it. Group DMs show none.
 ///
 /// Like the original, it is the newest message known (`Messages.getCachedMessages(channel.id)
 /// ?.newest()`, `DMListItem.tsx:149`; `flaxative_core::Messages::newest`): `READY` and the DM
@@ -474,6 +456,7 @@ pub fn preview(app: &App, model: &DmRowModel) -> Option<DmPreviewText> {
             crate::widgets::message_content::system::model(app, message, None)
                 .map(|system| system.text())
         });
+    let poll = last.and_then(flaxative_core::chat::poll_summary);
     let last = match (last, author.as_deref(), system.as_deref()) {
         (None, _, _) | (Some(_), None, _) => DmLastMessage::None,
         (Some(_), Some(_), Some(text)) => DmLastMessage::System(text),
@@ -485,7 +468,7 @@ pub fn preview(app: &App, model: &DmRowModel) -> Option<DmPreviewText> {
                 DmLastMessage::Text {
                     mine,
                     author,
-                    content: &message.content,
+                    content: poll.as_deref().unwrap_or(&message.content),
                 }
             }
         }
@@ -576,8 +559,11 @@ fn list_by<'a>(
     let pending = app.map_or(0, flaxative_core::social::pending_requests);
     column![friends_entry(selected.is_none(), pending)]
         .push(notes.map(notes::entry_view))
-        .push(container(header).padding(HEADER_PADDING))
-        .push(list)
+        // Keep Friends and Personal notes reachable while browsing long lists.
+        .push(iced::widget::scrollable(column![
+            container(header).padding(HEADER_PADDING),
+            list,
+        ]).style(palette::scrollable::fade_idle).width(Fill).height(Fill))
         .into()
 }
 
@@ -730,20 +716,16 @@ pub fn row_view_with<'a>(
         })
         .on_press(super::Message::SelectChannel(channel_id))
         .style(move |theme: &Theme, _status| {
-            let colors = theme.colors();
-            button::Style {
-                background: if selected {
-                    Some(colors.background_modifier_selected.into())
-                } else if hovered {
-                    Some(colors.background_modifier_hover.into())
-                } else {
-                    None
-                },
+            let row = palette::container::list_row(theme, selected, hovered);
+            let native = button::Style {
+                background: row.background,
                 text_color: row_text_color(theme, bright, muted),
-                border: border::rounded(theme.tokens().radii.md),
+                border: row.border,
                 ..button::Style::default()
-            }
+            };
+            skin::dressed_button(theme, Part::DmItem, row_states(selected, hovered), native)
         });
+    let core = moving(Part::DmItem, row_states(selected, false), core);
     let pill = (model.unread && !selected).then(|| {
         container(
             container(space())
@@ -1050,6 +1032,8 @@ pub fn member_groups(app: &App, channel_id: Snowflake) -> Vec<MemberGroupModel> 
             name: display_name(app, user_id, None),
             status: status.clone(),
             owner: channel.owner_id == Some(user_id),
+            role_color: None,
+            bot: app.users.get(user_id).is_some_and(|user| user.bot),
             avatar: media::user_avatar(app, user_id, None),
             custom_status,
             game,
@@ -1077,9 +1061,6 @@ pub fn member_groups(app: &App, channel_id: Snowflake) -> Vec<MemberGroupModel> 
         .collect()
 }
 
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-const BACKDROP: Color = palette::BACKDROP;
-
 /// `modal` centred over `base` on the backdrop; a press on the backdrop publishes `close`.
 /// Nothing under the backdrop is hovered or clicked.
 pub fn over<'a>(
@@ -1089,10 +1070,8 @@ pub fn over<'a>(
 ) -> Element<'a, super::Message> {
     let backdrop = opaque(
         mouse_area(
-            container(space().width(Fill).height(Fill)).style(|_: &Theme| container::Style {
-                background: Some(BACKDROP.into()),
-                ..container::Style::default()
-            }),
+            container(space().width(Fill).height(Fill))
+                .style(crate::widgets::modal::backdrop_style),
         )
         .on_press(close),
     );

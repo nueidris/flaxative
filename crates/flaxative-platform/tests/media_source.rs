@@ -29,6 +29,8 @@ struct Media {
     body: Arc<Vec<u8>>,
     ranges: bool,
     status: Option<u16>,
+    /// Every block but the first is answered only after a minute.
+    stalled: bool,
     log: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -38,6 +40,7 @@ impl Media {
             body,
             ranges,
             status: None,
+            stalled: false,
             log: Arc::default(),
         }
     }
@@ -77,7 +80,13 @@ impl Respond for Media {
                 .insert_header("content-range", format!("bytes */{len}").as_str()),
             Some((start, end)) => {
                 let end = end.min(len - 1);
+                let delay = if self.stalled && start > 0 {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
+                };
                 ResponseTemplate::new(206)
+                    .set_delay(delay)
                     .insert_header("accept-ranges", "bytes")
                     .insert_header(
                         "content-range",
@@ -239,6 +248,42 @@ fn range_source_caches_and_reads_ahead() {
         2,
         "at most {CACHE_BLOCKS} blocks are kept"
     );
+}
+
+/// Quitting ends the runtime under a read-ahead: the reader waiting for that block gets an
+/// error, and so does every later read, instead of holding the process until its exit limit.
+#[test]
+fn reads_end_when_the_runtime_stops_under_a_read_ahead() {
+    let mut media = Media::new(body(BLOCK * 6), true);
+    media.stalled = true;
+    let rig = Rig::new(&media);
+    let client = tokio::runtime::Runtime::new().unwrap();
+    let source = HttpRangeSource::open(&rig.http, rig.url(), client.handle().clone()).unwrap();
+    // Block 0 is cached; reading it starts the read-ahead of blocks 1 and 2.
+    assert_eq!(read(&source, 0, 16).len(), 16);
+    eventually("the read-ahead of block 1", || media.block_requests(1) == 1);
+
+    let (results_tx, results) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Block 1 is in flight when the runtime stops; block 4 is read ahead (by the read of
+        // block 3) on a runtime already gone.
+        for index in [1, 3, 4] {
+            let result = source.read_at(index * BLOCK_SIZE, &mut [0; 16]);
+            let _ = results_tx.send((index, result.is_err()));
+        }
+    });
+    assert!(
+        results.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the read waits for the read-ahead"
+    );
+    client.shutdown_timeout(Duration::from_secs(5));
+    for index in [1, 3, 4] {
+        assert_eq!(
+            results.recv_timeout(Duration::from_secs(10)),
+            Ok((index, true)),
+            "the read of block {index} ends with an error"
+        );
+    }
 }
 
 #[test]

@@ -9,10 +9,10 @@ use fluxer_proto::models::{
     FavoriteMeme, FollowedChannel, FollowerStats, ForumPostCreated, Gif, GifFeatured, Guild,
     GuildBan, GuildEmoji, GuildMember, GuildSticker, Harvest, HarvestCreated, HarvestDownload,
     InviteMetadata, InviteResponse, MemberSearchResponse, MessageNotifications,
-    OAuth2Authorization, Passkey, PinsPage, PostData, PurgeResult, ReactionUsersPage,
-    ReadStateAckEntry, RecoveryKit, RecoveryKitStatus, Relationship, ReportFlow, ReportResponse,
-    Role, RtcRegion, SavedMessage, SearchResponse, ThreadSearchQuery, ThreadSearchResponse,
-    UserGuildSettings, UserNote, UserNotes, UserSettings,
+    OAuth2Authorization, Passkey, PinsPage, PollCreate, PollVoters, PostData, PurgeResult,
+    ReactionUsersPage, ReadStateAckEntry, RecoveryKit, RecoveryKitStatus, Relationship, ReportFlow,
+    ReportResponse, Role, RtcRegion, SavedMessage, SearchResponse, SelfAssignableRoleSection,
+    ThreadSearchQuery, ThreadSearchResponse, UserGuildSettings, UserNote, UserNotes, UserSettings,
 };
 use fluxer_proto::stream::StreamKey;
 use fluxer_proto::{
@@ -216,6 +216,12 @@ pub enum ApiResult {
     RecoveryRefused(Vec<fluxer_proto::errors::ApiFieldError>),
     LoggedOut,
     Me(Box<UserPrivate>),
+    /// The account-scoped `GET /experiments` response.
+    ExperimentAssignments {
+        request_id: EffectId,
+        owner_id: Snowflake,
+        response: Box<fluxer_proto::models::ExperimentAssignmentsResponse>,
+    },
     /// A page of history, newest first, as asked for with `before`.
     Messages {
         channel_id: Snowflake,
@@ -234,6 +240,8 @@ pub enum ApiResult {
         nonce: String,
         message: Box<Message>,
     },
+    /// The message as it is now: after an edit, after ending its poll, or as asked for with
+    /// [`ApiRequest::FetchMessage`](crate::ApiRequest::FetchMessage).
     Edited(Box<Message>),
     Deleted {
         channel_id: Snowflake,
@@ -312,8 +320,16 @@ pub enum ApiResult {
         attachment_id: Snowflake,
         text: Option<String>,
     },
-    /// The profile asked for with [`ApiRequest::FetchProfile`](crate::ApiRequest::FetchProfile).
+    /// A direct profile answer, or a current cache answer normalized by `App::run`.
     Profile {
+        user_id: Snowflake,
+        guild_id: Option<Snowflake>,
+        profile: Box<UserProfileResponse>,
+    },
+    /// A cache fetch's correlated answer. Only `App::run` may accept it and turn it
+    /// into `Profile`; an expired request must not hydrate another store.
+    CachedProfile {
+        id: EffectId,
         user_id: Snowflake,
         guild_id: Option<Snowflake>,
         profile: Box<UserProfileResponse>,
@@ -358,6 +374,22 @@ pub enum ApiResult {
         limit: u8,
         page: ReactionUsersPage,
     },
+    /// The server took the user's vote: `answers` are all they vote for now.
+    PollVoted {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answers: Vec<u32>,
+    },
+    /// A page of the users who voted for `answer`, after `after`. The answer does not say
+    /// whether there are more: a page shorter than `limit` is the last.
+    PollVoters {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answer: u32,
+        after: Option<Snowflake>,
+        limit: u8,
+        page: PollVoters,
+    },
     /// A page of pins, older than `before`.
     Pins {
         channel_id: Snowflake,
@@ -380,10 +412,21 @@ pub enum ApiResult {
         id: EffectId,
         response: Box<SearchResponse>,
     },
-    /// A page of bookmarks, older than `before`.
+    Favorites {
+        id: EffectId,
+        reply: Box<crate::chat::favorites::Reply>,
+    },
+    /// A page of bookmarks, answering the request `id`.
     SavedMessages {
-        before: Option<Snowflake>,
+        id: EffectId,
         items: Vec<SavedMessage>,
+    },
+    /// Whether a message is bookmarked, answering the request `id`; `saved` is `None` when the
+    /// server did not say.
+    SavedState {
+        id: EffectId,
+        message_id: Snowflake,
+        saved: Option<bool>,
     },
     /// A bookmark was added (`saved`) or removed.
     Saved {
@@ -661,6 +704,10 @@ pub enum ApiResult {
         guild_id: Snowflake,
         user_id: Snowflake,
         role_id: Snowflake,
+    },
+    SelfAssignableRoleSectionsUpdated {
+        guild_id: Snowflake,
+        sections: Vec<SelfAssignableRoleSection>,
     },
     MemberKicked {
         guild_id: Snowflake,
@@ -1309,13 +1356,15 @@ pub enum UserAction {
     ComposerEscape(Snowflake),
     /// Reply to a message of `channel_id`, in that channel's composer: the selected
     /// channel's, or the thread's in the side panel (#621). `mention` is the "@ On" toggle's
-    /// start state (Shift-click turns it off).
+    /// start state (Shift-click turns it off, as the toggle does).
     StartReply {
         channel_id: Snowflake,
         message_id: Snowflake,
         mention: bool,
     },
-    /// The reply bar's "@ On" in this channel's composer.
+    /// The reply bar's "@ On" in this channel's composer; asks first
+    /// ([`Confirm::ReplyMention`](crate::chat::Confirm::ReplyMention)) when the author wants
+    /// the sender warned.
     ToggleReplyMention(Snowflake),
     /// The reply bar's "x" in this channel's composer.
     CancelReply(Snowflake),
@@ -1333,6 +1382,12 @@ pub enum UserAction {
     CancelEdit(Snowflake),
     /// The answer to the `@everyone` confirm: send, or go back to the draft.
     ConfirmEveryone(bool),
+    /// "Send anyway" in the token warning: what it holds goes on, once. `CloseConfirm` goes
+    /// back to the draft.
+    ConfirmAuthToken,
+    /// "Ignore preference" in the reply mention warning: the reply takes the mention the user
+    /// chose; nothing is sent. `CloseConfirm` leaves the reply as it was.
+    ConfirmReplyMention,
     /// Attach files to a channel's composer (after a drop or a paste).
     AddFiles {
         channel_id: Snowflake,
@@ -1406,6 +1461,32 @@ pub enum UserAction {
         message_id: Snowflake,
         emoji: ReactionEmoji,
     },
+    /// "Post" in the poll form: a message with only the poll, answering the composer's reply.
+    SendPoll {
+        channel_id: Snowflake,
+        poll: Box<PollCreate>,
+    },
+    /// The user votes for exactly `answers`; none is "Remove vote".
+    VotePoll {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answers: Vec<u32>,
+    },
+    /// "End poll" on the user's own poll: asks first
+    /// ([`Confirm::EndPoll`](crate::chat::Confirm::EndPoll)) unless `confirmed`.
+    EndPoll {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        confirmed: bool,
+    },
+    /// The voter list, showing who voted for `answer`.
+    OpenPollVoters {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        answer: u32,
+    },
+    LoadMorePollVoters,
+    ClosePollVoters,
     /// An emoji was picked; `keep_open` is Shift.
     PickEmoji {
         target: PickTarget,
@@ -1467,6 +1548,12 @@ pub enum UserAction {
         channel_id: Snowflake,
         message_id: Snowflake,
     },
+    /// The bookmark action of a message came into view: ask the server whether it is
+    /// bookmarked, if that is not known or stale.
+    RefreshBookmark {
+        channel_id: Snowflake,
+        message_id: Snowflake,
+    },
     /// Forward a message to up to 5 channels, with an optional comment.
     Forward {
         channel_id: Snowflake,
@@ -1516,6 +1603,7 @@ pub enum UserAction {
     },
     /// The inbox's open tab was scrolled near its end: its next page (#395).
     LoadMoreInbox,
+    Favorites(Box<crate::chat::favorites::Action>),
     /// The X of a recent mention: "Remove mention" (`DELETE /users/@me/mentions/{mid}`,
     /// #395).
     RemoveRecentMention(Snowflake),
@@ -1782,6 +1870,7 @@ pub enum UserAction {
     CopyChannelLink(Snowflake),
     /// "Copy link" of a link channel: its URL (Daily use 17).
     CopyLinkChannelUrl(Snowflake),
+    CopyEmojiUrl(Snowflake, bool),
     /// "Notification settings" of the channel and guild menus: open the guild's
     /// notification settings modal (Daily use 17). The modal is view state of `flaxative-ui`
     /// (Daily use 30), which opens it on this action; the store does nothing with it.
@@ -2456,6 +2545,7 @@ pub enum IdKind {
     Guild,
     /// "Copy role ID" of the role context menu (Server administration 12).
     Role,
+    Emoji,
 }
 
 /// The quick switcher (spec §3.7).

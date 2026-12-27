@@ -24,8 +24,10 @@ const COLOR_MASK: u32 = 0x00ff_ffff;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommunityRights {
     /// `feature_per_guild_profiles` ([`per_guild_profiles`](crate::profile_edit::limits::per_guild_profiles)):
-    /// without it the server drops `avatar`, `banner`, `bio` and `accent_color`.
+    /// without it the server drops `banner`, `bio` and `accent_color`.
     pub per_guild: bool,
+    /// A new avatar may be set ([`community_avatar`](crate::profile_edit::limits::community_avatar)).
+    pub avatar: bool,
     /// `CHANGE_NICKNAME` in the community and not timed out: without it the server drops or
     /// refuses `nick`.
     pub nickname: bool,
@@ -34,11 +36,11 @@ pub struct CommunityRights {
 }
 
 impl CommunityRights {
-    /// "Use custom image" for the avatar: with per-community profiles, not tied to
-    /// `feature_animated_avatar` (spec §5.4, Q3).
+    /// "Use custom image" for the avatar: not tied to per-community profiles nor to
+    /// `feature_animated_avatar`, which [`images::check`] asks of an animated file.
     #[must_use]
     pub fn custom_avatar(&self) -> bool {
-        self.per_guild
+        self.avatar
     }
 
     /// "Use custom image" for the banner: with per-community profiles and
@@ -115,6 +117,32 @@ fn choice(unset: bool, hash: Option<&str>) -> AssetChoice {
     }
 }
 
+/// Whether a save that changed the avatar from `before` to `sent` left it as it was, `after`
+/// being the server's answer: an instance older than fluxer PR 4799 drops the avatar without
+/// `feature_per_guild_profiles` (`per_guild`) and still answers with success. With
+/// `per_guild` an unchanged hash is the same picture sent again.
+#[must_use]
+pub fn avatar_dropped(
+    before: &AssetChoice,
+    sent: &AssetChoice,
+    after: &AssetChoice,
+    per_guild: bool,
+) -> bool {
+    sent != before && (sent.mode() != after.mode() || (!per_guild && same_picture(before, after)))
+}
+
+/// Whether two of the server's choices are the same custom picture; the answer may leave out
+/// the `a_` of an animated hash.
+fn same_picture(a: &AssetChoice, b: &AssetChoice) -> bool {
+    let hash = |choice: &AssetChoice| match choice {
+        AssetChoice::Custom(ImageValue::Server(Some(hash))) => {
+            Some(hash.strip_prefix("a_").unwrap_or(hash).to_owned())
+        }
+        _ => None,
+    };
+    hash(a).is_some_and(|a| hash(b) == Some(a))
+}
+
 /// Whether the form holds a change: the draft differs from the server's value once the
 /// three texts are trimmed (as the global form, `MyProfileTab.tsx:438`).
 #[must_use]
@@ -140,8 +168,9 @@ fn trimmed(draft: &CommunityDraft) -> CommunityDraft {
 /// [`images::check`] becomes `Custom(Picked(file))`.
 ///
 /// An edit the rights forbid changes nothing (spec §5.5: what the server would drop never
-/// becomes dirty): the nickname without [`CommunityRights::nickname`]; the bio, the colour
-/// and a picked picture without per-community profiles; a picked banner without
+/// becomes dirty): the nickname without [`CommunityRights::nickname`]; the bio and the colour
+/// without per-community profiles; a picked avatar without
+/// [`CommunityRights::custom_avatar`]; a picked banner without
 /// [`CommunityRights::custom_banner`].
 ///
 /// # Errors

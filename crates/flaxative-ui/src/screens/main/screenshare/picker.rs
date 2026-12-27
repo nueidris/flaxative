@@ -69,6 +69,7 @@ use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
 use crate::widgets::button as buttons;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::video::{Fit, video};
 
 /// `APPS_DESCRIPTOR`.
@@ -109,8 +110,6 @@ const NARROW_MIN_HEIGHT: f32 = 460.0;
 const TINY: f32 = 520.0;
 /// `.root { border-radius: 1rem }`.
 const RADIUS: f32 = 16.0;
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-const BACKDROP: Color = palette::BACKDROP;
 
 /// `.tabs { padding: 0.25rem; gap: 0.25rem; border-radius: 0.875rem }`.
 const TABS_PADDING: f32 = 4.0;
@@ -736,12 +735,8 @@ pub fn over<'a, M: Clone + 'a>(
     let layer = stack![
         opaque(
             mouse_area(
-                container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                    container::Style {
-                        background: Some(BACKDROP.into()),
-                        ..container::Style::default()
-                    }
-                })
+                container(space().width(Fill).height(Fill))
+                    .style(crate::widgets::modal::backdrop_style)
             )
             .on_press(close)
         ),
@@ -814,12 +809,15 @@ fn view<'a>(
         .width(metrics.width)
         .height(metrics.height)
         .clip(true)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_secondary.into()),
-            border: border::rounded(RADIUS),
-            ..container::Style::default()
-        })
-        .into()
+        .style(crate::theme::skin::surface(
+            flaxative_core::theme_css::Part::Modal,
+            |theme: &Theme| container::Style {
+                background: Some(theme.colors().background_secondary.into()),
+                border: border::rounded(RADIUS),
+                ..container::Style::default()
+            },
+        ))
+        .on_glass(flaxative_core::theme_css::Part::Modal, RADIUS)
 }
 
 /// The segmented tabs (`.tabs`).

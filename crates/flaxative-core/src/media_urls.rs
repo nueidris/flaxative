@@ -782,18 +782,25 @@ pub fn custom_emoji(
     animated: bool,
     size: u16,
 ) -> Option<Url> {
-    let media = media_base(endpoints)?;
-    let options = MediaProxyOptions {
-        animated: Some(animated),
-        ..MediaProxyOptions::default()
-    };
-    let mut url = build_media_proxy_url(&format!("{media}/emojis/{}.webp", id.0), &options)?;
+    let mut url = emoji_link(endpoints, id, animated)?;
     let mut pairs: Vec<(String, String)> = url
         .query_pairs()
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
     set_param(&mut pairs, "size", size.to_string());
     url.query_pairs_mut().clear().extend_pairs(pairs);
+    Some(url)
+}
+
+/// Original expression URL without the thumbnail size.
+#[must_use]
+pub fn emoji_link(endpoints: &Endpoints, id: Snowflake, animated: bool) -> Option<Url> {
+    let media = media_base(endpoints)?;
+    let options = MediaProxyOptions {
+        animated: Some(animated),
+        ..MediaProxyOptions::default()
+    };
+    let url = build_media_proxy_url(&format!("{media}/emojis/{}.webp", id.0), &options)?;
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 

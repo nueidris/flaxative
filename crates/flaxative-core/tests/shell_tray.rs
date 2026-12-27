@@ -253,7 +253,7 @@ fn menu(head: &[&str], status: &[&str], voice: &[&str], tail: &[&str]) -> Vec<St
     }
     lines.push("—".to_owned());
     lines.extend(s(tail));
-    lines.extend(s(&["—", "Restart Flaxative", "Quit Flaxative"]));
+    lines.extend(s(&["—", "Restart Aurora", "Quit Aurora"]));
     lines
 }
 
@@ -282,18 +282,18 @@ fn menu_rows_per_state() {
         (
             "logged out",
             loaded(),
-            menu(&["Hide Flaxative"], &STATUS_NONE, &[], &[]),
+            menu(&["Hide Aurora"], &STATUS_NONE, &[], &[]),
         ),
         (
             "logged in",
             logged_in(),
-            menu(&["Hide Flaxative"], &STATUS_ONLINE, &[], &[]),
+            menu(&["Hide Aurora"], &STATUS_ONLINE, &[], &[]),
         ),
         (
             "in voice",
             in_voice(Some(FORKED), HANGOUT, LocalVoiceState::default()),
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &["Mute microphone", "Deafen", &hangout],
                 &[],
@@ -303,7 +303,7 @@ fn menu_rows_per_state() {
             "in voice, muted",
             in_voice(Some(FORKED), HANGOUT, muted),
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &["Unmute microphone", "Deafen", &hangout],
                 &[],
@@ -313,7 +313,7 @@ fn menu_rows_per_state() {
             "in voice, deafened",
             in_voice(Some(FORKED), HANGOUT, deafened),
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &["Unmute microphone", "Undeafen", &hangout],
                 &[],
@@ -323,7 +323,7 @@ fn menu_rows_per_state() {
             "in a DM call",
             in_voice(None, DM_ADA, LocalVoiceState::default()),
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &["Mute microphone", "Deafen", "Disconnect from voice"],
                 &[],
@@ -333,11 +333,11 @@ fn menu_rows_per_state() {
             "update offered",
             update_ready,
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &[],
                 &[
-                    "Update Flaxative now",
+                    "Update Aurora now",
                     "Check for updates",
                     "Copy build info",
                 ],
@@ -347,7 +347,7 @@ fn menu_rows_per_state() {
             "updater running, nothing offered",
             up_to_date,
             menu(
-                &["Hide Flaxative"],
+                &["Hide Aurora"],
                 &STATUS_ONLINE,
                 &[],
                 &["Check for updates", "Copy build info"],
@@ -356,12 +356,12 @@ fn menu_rows_per_state() {
         (
             "hidden window",
             hidden,
-            menu(&["Show Flaxative"], &STATUS_ONLINE, &[], &[]),
+            menu(&["Show Aurora"], &STATUS_ONLINE, &[], &[]),
         ),
         (
             "minimised window",
             minimised,
-            menu(&["Show Flaxative"], &STATUS_ONLINE, &[], &[]),
+            menu(&["Show Aurora"], &STATUS_ONLINE, &[], &[]),
         ),
     ];
     for (name, app, expected) in cases {
@@ -457,15 +457,15 @@ fn status_radio_follows_presence() {
 fn tooltip_per_badge() {
     let mut app = logged_in();
     for (badge, tooltip, indicator) in [
-        (BadgeState::None, "Flaxative", false),
-        (BadgeState::Dot, "Flaxative - Unread messages", true),
-        (BadgeState::Count(3), "Flaxative - Unread messages: 3", true),
+        (BadgeState::None, "Aurora", false),
+        (BadgeState::Dot, "Aurora - Unread messages", true),
+        (BadgeState::Count(3), "Aurora - Unread messages: 3", true),
         (
             BadgeState::Count(12_345),
-            "Flaxative - Unread messages: 12,345",
+            "Aurora - Unread messages: 12,345",
             true,
         ),
-        (BadgeState::Count(0), "Flaxative", false),
+        (BadgeState::Count(0), "Aurora", false),
     ] {
         std::sync::Arc::make_mut(&mut app.machine).shell.badge = badge;
         let model = model(&app);
@@ -579,11 +579,11 @@ fn every_action_maps() {
                 // Hides, then shows: the label follows what the window reports.
                 assert_eq!(windows, vec![WindowCommand::Hide]);
                 report(&mut app, WindowRequest::Hidden);
-                assert_eq!(rows(&model(&app))[0], "Show Flaxative");
+                assert_eq!(rows(&model(&app))[0], "Show Aurora");
                 let effects = app.apply(tray(TrayAction::ToggleWindow));
                 assert_eq!(window_commands(&effects), vec![WindowCommand::Show]);
                 report(&mut app, WindowRequest::Shown);
-                assert_eq!(rows(&model(&app))[0], "Hide Flaxative");
+                assert_eq!(rows(&model(&app))[0], "Hide Aurora");
                 // A minimised window is shown, not hidden.
                 report(&mut app, WindowRequest::Minimized);
                 let effects = app.apply(tray(TrayAction::ToggleWindow));
@@ -674,8 +674,38 @@ fn every_action_maps() {
                     "{windows:?}"
                 );
             }
+            TrayAction::TurnOffTheme => {
+                assert_eq!(windows, vec![WindowCommand::TurnOffTheme]);
+            }
         }
     }
+}
+
+#[test]
+fn the_theme_can_be_turned_off_while_the_window_wears_it() {
+    let mut app = logged_in();
+    let mut worn = |worn| {
+        let effects = app.apply(CoreEvent::User(UserAction::Shell(
+            ShellAction::CustomTheme(worn),
+        )));
+        let models = sent(&effects);
+        assert!(models.len() <= 1);
+        let model = models.into_iter().next();
+        model.map(|model| rows(&model.expect("the tray is shown")))
+    };
+    let mut without = menu(&["Hide Aurora"], &STATUS_ONLINE, &[], &[]);
+    without.dedup_by(|a, b| a == "—" && b == "—");
+    assert_eq!(
+        worn(true).expect("a new menu"),
+        menu(
+            &["Hide Aurora"],
+            &STATUS_ONLINE,
+            &[],
+            &["Turn off custom theme"]
+        )
+    );
+    assert_eq!(worn(true), None);
+    assert_eq!(worn(false), Some(without));
 }
 
 #[test]
@@ -696,7 +726,7 @@ fn copy_build_info_of_a_development_build() {
     assert_eq!(
         rows(&model(&app)),
         menu(
-            &["Hide Flaxative"],
+            &["Hide Aurora"],
             &STATUS_ONLINE,
             &[],
             &["Copy build info"]
@@ -715,7 +745,7 @@ fn hidden() -> App {
     let mut app = logged_in();
     report(&mut app, WindowRequest::Hidden);
     app.apply(CoreEvent::User(UserAction::WindowVisible(false)));
-    assert_eq!(rows(&model(&app))[0], "Show Flaxative");
+    assert_eq!(rows(&model(&app))[0], "Show Aurora");
     app
 }
 
@@ -742,7 +772,7 @@ fn tray_lost_while_hidden_shows_window_once() {
             "{lost:?}"
         );
         report(&mut app, WindowRequest::Shown);
-        assert_eq!(rows(&model_or_hide(&app))[0], "Hide Flaxative");
+        assert_eq!(rows(&model_or_hide(&app))[0], "Hide Aurora");
     }
 
     // A visible window stays as it is; a tray that is there changes nothing.
@@ -813,7 +843,7 @@ fn close_to_tray_hide_shows_in_the_menu() {
     assert_eq!(models.len(), 1, "the menu changed");
     assert_eq!(
         models[0].as_ref().map(|model| rows(model)[0].clone()),
-        Some("Show Flaxative".to_owned())
+        Some("Show Aurora".to_owned())
     );
     let effects = app.apply(tray(TrayAction::ToggleWindow));
     assert_eq!(window_commands(&effects), vec![WindowCommand::Show]);
@@ -851,7 +881,7 @@ fn tray_click_hides_a_front_window_and_raises_one_behind() {
     let effects = app.apply(tray(TrayAction::ToggleWindow));
     assert_eq!(window_commands(&effects), vec![WindowCommand::Show]);
     // The menu's "Hide Flaxative" still hides it.
-    assert_eq!(rows(&model(&app))[0], "Hide Flaxative");
+    assert_eq!(rows(&model(&app))[0], "Hide Aurora");
     let effects = app.apply(tray(TrayAction::HideWindow));
     assert_eq!(window_commands(&effects), vec![WindowCommand::Hide]);
 
@@ -899,9 +929,9 @@ fn model_or_hide(app: &App) -> TrayModel {
         appearance: TrayAppearance::Mono,
         menu: vec![TrayItem::Action {
             label: if app.machine.shell.window.shown() {
-                "Hide Flaxative".to_owned()
+                "Hide Aurora".to_owned()
             } else {
-                "Show Flaxative".to_owned()
+                "Show Aurora".to_owned()
             },
             action: if app.machine.shell.window.shown() {
                 TrayAction::HideWindow
@@ -984,13 +1014,13 @@ fn tray_row_only_while_camera_on() {
         lines
     };
     let without = collapsed(menu(
-        &["Hide Flaxative"],
+        &["Hide Aurora"],
         &STATUS_ONLINE,
         &["Mute microphone", "Deafen", &hangout],
         &[],
     ));
     let with = collapsed(menu(
-        &["Hide Flaxative"],
+        &["Hide Aurora"],
         &STATUS_ONLINE,
         &["Mute microphone", "Deafen", "Turn off camera", &hangout],
         &[],
@@ -1058,24 +1088,24 @@ fn tray_action_turns_camera_off() {
 fn tooltip_suffix() {
     let mut app = connected();
     std::sync::Arc::make_mut(&mut app.machine).shell.badge = BadgeState::None;
-    assert_eq!(model(&app).tooltip, "Flaxative");
+    assert_eq!(model(&app).tooltip, "Aurora");
     camera(&mut app, CameraAction::Toggle);
     std::sync::Arc::make_mut(&mut app.machine).shell.badge = BadgeState::None;
-    assert_eq!(model(&app).tooltip, "Flaxative - Camera on");
+    assert_eq!(model(&app).tooltip, "Aurora - Camera on");
     // After the unread badge.
     std::sync::Arc::make_mut(&mut app.machine).shell.badge = BadgeState::Count(12_345);
     assert_eq!(
         model(&app).tooltip,
-        "Flaxative - Unread messages: 12,345 - Camera on"
+        "Aurora - Unread messages: 12,345 - Camera on"
     );
     std::sync::Arc::make_mut(&mut app.machine).shell.badge = BadgeState::Dot;
     assert_eq!(
         model(&app).tooltip,
-        "Flaxative - Unread messages - Camera on"
+        "Aurora - Unread messages - Camera on"
     );
     camera(&mut app, CameraAction::TurnOff);
     std::sync::Arc::make_mut(&mut app.machine).shell.badge = BadgeState::Dot;
-    assert_eq!(model(&app).tooltip, "Flaxative - Unread messages");
+    assert_eq!(model(&app).tooltip, "Aurora - Unread messages");
 }
 
 /// Streaming privacy's "Hide personal information" (Settings plan Task 22; spec §11): the

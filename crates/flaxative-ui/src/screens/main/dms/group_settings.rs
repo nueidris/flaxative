@@ -871,8 +871,8 @@ pub fn view<'a>(
         .and_then(|icon| media.image(icon, Animate::No))
         .or_else(|| picked.cloned())
     {
-        Some(handle) => avatar::view(avatar::Source::Image(handle), ICON_SIZE, None),
-        None if model.icon.is_some() => avatar::view(avatar::Source::Placeholder, ICON_SIZE, None),
+        Some(handle) => avatar::icon(avatar::Source::Image(handle), ICON_SIZE),
+        None if model.icon.is_some() => avatar::icon(avatar::Source::Placeholder, ICON_SIZE),
         None => container(
             svg(icons::svg(IconName::Plus))
                 .width(PLACEHOLDER_GLYPH)

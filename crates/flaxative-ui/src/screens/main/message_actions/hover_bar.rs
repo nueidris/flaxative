@@ -3,23 +3,25 @@
 //! toolbar at the top right of the hovered row, its bottom 0.625 rem under the message's top
 //! edge, with 1.75 rem buttons and 20 px icons. Its items are the store's
 //! ([`ActionsModel::bar`](flaxative_core::chat::ActionsModel), with "Publish" of an
-//! announcement message from [`publish`]); Shift expands it, and the chat
-//! settings hide it, reduce it to More or leave out the quick reactions.
+//! announcement message from [`publish`]) without those a permission denies; Shift expands
+//! it, and the chat settings hide it, reduce it to More or leave out the quick reactions. A
+//! line stands between the quick reactions and the buttons.
 //!
 //! [`model`] is the testable half; [`view`] draws the bar and [`over`] floats it over its
 //! row, as an overlay so that it may stick out above the row (`.actionBarContainer` is
 //! positioned outside the message).
 
-use flaxative_core::chat::{BarItem, EmojiRef, MessageAction};
+use flaxative_core::chat::{ActionBlock, BarItem, EmojiRef, MessageAction};
 use flaxative_core::selectors::quick_reactions;
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::{App, Auth, MessageState};
 use fluxer_proto::Snowflake;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
 use iced::widget::tooltip::Position;
-use iced::widget::{Row, button, container, float, mouse_area, svg};
-use iced::{Element as IcedElement, Event, Length, Rectangle, Size, Vector, border, mouse};
+use iced::widget::{Row, button, container, float, mouse_area, space, svg};
+use iced::{Center, Element as IcedElement, Event, Length, Rectangle, Size, Vector, border, mouse};
 use url::Url;
 
 use super::{Message, icon, label};
@@ -28,8 +30,9 @@ use crate::screens::main::announcements::publish;
 use crate::screens::main::expressions::emoji_grid;
 use crate::screens::main::media;
 use crate::theme::icons;
-use crate::theme::{Theme, palette};
+use crate::theme::{Theme, palette, skin};
 use crate::widgets::emoji::{self, EmojiImages};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::{popout, tooltip::tooltip_for};
 
 /// `--action-toolbar-item-size: 1.75rem`.
@@ -43,6 +46,9 @@ const BORDER: f32 = 1.0;
 const RADIUS: f32 = 8.0;
 /// `--action-toolbar-item-radius: 0.375rem`.
 const ITEM_RADIUS: f32 = 6.0;
+/// `.divider { width: 0.0625rem; height: 1.25rem; margin-inline: 0.25rem }`.
+const DIVIDER: Size = Size::new(1.0, 20.0);
+const DIVIDER_MARGIN: f32 = 4.0;
 /// The bar's height.
 pub const HEIGHT: f32 = ITEM_SIZE + 2.0 * (PADDING + BORDER);
 /// `.actionBarContainer { padding-inline-end: 0.875rem }`: from the row's right edge.
@@ -64,7 +70,7 @@ const DISABLED_OPACITY: f32 = 0.5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarButton {
     pub action: MessageAction,
-    /// Its tooltip.
+    /// Its tooltip: the item's name, or why a blocked edit is disabled.
     pub label: &'static str,
     pub icon: icons::IconName,
     pub enabled: bool,
@@ -72,17 +78,22 @@ pub struct BarButton {
     pub danger: bool,
 }
 
-/// One item of the bar: a quick reaction or a button.
+/// One item of the bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BarEntry {
     Reaction(EmojiRef),
+    /// The line after the quick reactions.
+    Divider,
     Button(BarButton),
 }
 
 fn button_of(item: BarItem) -> BarButton {
     BarButton {
         action: item.action,
-        label: label(item.action),
+        label: item
+            .reason
+            .and_then(ActionBlock::text)
+            .unwrap_or(label(item.action)),
         icon: icon(item.action),
         enabled: item.enabled,
         danger: item.action.is_danger(),
@@ -130,18 +141,19 @@ pub fn model(
             ..more
         }))]);
     }
-    let mut entries = Vec::with_capacity(actions.bar.len() + 2);
+    let mut entries = Vec::with_capacity(actions.bar.len() + 3);
     for item in actions.bar {
         match item.action {
             MessageAction::QuickReactions(n) => {
                 if settings.show_message_action_bar_quick_reactions {
-                    entries.extend(
-                        quick_reactions(app, usize::from(n))
-                            .into_iter()
-                            .map(BarEntry::Reaction),
-                    );
+                    let reactions = quick_reactions(app, Some(channel_id), usize::from(n));
+                    if !reactions.is_empty() {
+                        entries.extend(reactions.into_iter().map(BarEntry::Reaction));
+                        entries.push(BarEntry::Divider);
+                    }
                 }
             }
+            _ if item.reason.is_some_and(ActionBlock::hides) => {}
             _ => entries.push(BarEntry::Button(button_of(item))),
         }
     }
@@ -160,6 +172,16 @@ pub fn animates(emoji: &EmojiRef, animate: bool, hovered: Option<Snowflake>) -> 
         } => animate || hovered == Some(*id),
         _ => false,
     }
+}
+
+/// The hover label of a quick reaction (`QuickReactionButton`): name the emoji and action.
+#[must_use]
+pub fn quick_reaction_tooltip(emoji: &EmojiRef) -> String {
+    let name = match emoji {
+        EmojiRef::Unicode(glyph) => glyph.as_str().to_owned(),
+        EmojiRef::Custom { name, .. } => format!(":{name}:"),
+    };
+    format!("{name} · Click to react")
 }
 
 /// The animated quick reactions the bar of `message_id` plays now, `hovered` being the
@@ -211,6 +233,8 @@ pub fn view<'a>(
                     emoji: emoji.clone(),
                 })
                 .into();
+            let item: Element<'a, Message> =
+                tooltip_for(item, &quick_reaction_tooltip(emoji), Position::Top).into();
             match emoji {
                 // Only an animated emoji follows the pointer (`beginEmojiHover`).
                 EmojiRef::Custom {
@@ -230,11 +254,13 @@ pub fn view<'a>(
                 _ => item,
             }
         }
+        BarEntry::Divider => divider(),
         BarEntry::Button(entry) => button_view(*entry, channel_id, message_id),
     });
-    let bar = container(Row::with_children(items))
+    let bar = container(Row::with_children(items).align_y(Center))
         .padding(PADDING)
-        .style(bar_style);
+        .style(bar_style)
+        .on_glass(Part::MessageActions, RADIUS);
     mouse_area(bar)
         .on_enter(Message::BarHovered {
             message_id,
@@ -245,6 +271,17 @@ pub fn view<'a>(
             entered: false,
         })
         .into()
+}
+
+/// `.divider`, in the colour of the bar's border.
+fn divider<'a>() -> Element<'a, Message> {
+    let line = container(space())
+        .width(DIVIDER.width)
+        .height(DIVIDER.height)
+        .style(|theme: &Theme| {
+            container::Style::default().background(theme.colors().background_modifier_accent)
+        });
+    container(line).padding([0.0, DIVIDER_MARGIN]).into()
 }
 
 /// A button of the bar with its tooltip.
@@ -357,10 +394,7 @@ fn emoji_picture<'a>(
                     ICON_SIZE,
                 )))
                 .into(),
-            emoji::EmojiRef::Custom { .. } => iced::widget::space()
-                .width(ICON_SIZE)
-                .height(ICON_SIZE)
-                .into(),
+            emoji::EmojiRef::Custom { .. } => space().width(ICON_SIZE).height(ICON_SIZE).into(),
         },
     }
 }
@@ -370,13 +404,14 @@ fn emoji_picture<'a>(
 /// software renderer keeps a shadow on screen after its widget is gone).
 fn bar_style(theme: &Theme) -> container::Style {
     let colors = theme.colors();
-    container::Style {
+    let native = container::Style {
         background: Some(palette::form_surface(theme).into()),
         border: border::rounded(RADIUS)
             .width(BORDER)
             .color(colors.background_modifier_accent),
         ..container::Style::default()
-    }
+    };
+    skin::dressed(theme, Part::MessageActions, States::NONE, native)
 }
 
 /// `row` with `bar` (when there is one) floating at its top right: the bar's bottom edge

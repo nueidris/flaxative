@@ -76,6 +76,7 @@ fn defaults_are_the_originals_but_autostart_and_the_coloured_icon() {
     assert!(!settings.direct_input);
     assert_eq!(settings.portal_consent, PortalConsent::Unset);
     assert!(!settings.status_api_control);
+    assert!(!settings.disable_builtin_keybinds);
 
     let local = LocalSettings::new(Uuid::nil(), String::new());
     assert_eq!(*local.shell, ShellSettings::default());
@@ -158,6 +159,9 @@ fn changed(key: ShellSettingKey) -> ShellSettingChange {
             ShellSettingChange::PortalConsent(PortalConsent::Declined)
         }
         ShellSettingKey::StatusApiControl => ShellSettingChange::StatusApiControl(true),
+        ShellSettingKey::DisableBuiltinKeybinds => {
+            ShellSettingChange::DisableBuiltinKeybinds(true)
+        }
     }
 }
 
@@ -314,6 +318,7 @@ fn shell_setting_key_index(key: ShellSettingKey) -> usize {
         ShellSettingKey::DirectInput => 10,
         ShellSettingKey::PortalConsent => 11,
         ShellSettingKey::StatusApiControl => 12,
+        ShellSettingKey::DisableBuiltinKeybinds => 13,
     }
 }
 
@@ -343,6 +348,7 @@ fn tray_action_index(action: &TrayAction) -> usize {
         TrayAction::AddAccount => 17,
         // "Hide Flaxative", no longer the icon's toggle (#1545).
         TrayAction::HideWindow => 18,
+        TrayAction::TurnOffTheme => 19,
     }
 }
 

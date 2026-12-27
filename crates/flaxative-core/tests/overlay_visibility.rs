@@ -404,6 +404,6 @@ fn every_reason_has_its_own_words_for_the_log() {
     ];
     let words: std::collections::HashSet<_> = all.iter().map(|because| because.reason()).collect();
     assert_eq!(words.len(), all.len());
-    assert_eq!(HiddenBecause::Focused.reason(), "Flaxative focused");
+    assert_eq!(HiddenBecause::Focused.reason(), "Aurora focused");
     assert_eq!(HiddenBecause::NotInCall.reason(), "not in call");
 }

@@ -1382,9 +1382,9 @@ fn icon_field<'a>(
         ImageValue::Server(None) => None,
     };
     let preview: Element<'a, Message> = match picture {
-        Some(handle) => avatar::view(avatar::Source::Image(handle), ICON_SIZE, None),
+        Some(handle) => avatar::icon(avatar::Source::Image(handle), ICON_SIZE),
         None if matches!(model.icon.value, ImageValue::Picked(_)) => {
-            avatar::view(avatar::Source::Placeholder, ICON_SIZE, None)
+            avatar::icon(avatar::Source::Placeholder, ICON_SIZE)
         }
         None => container(
             text(crate::screens::main::acronym(&model.name))

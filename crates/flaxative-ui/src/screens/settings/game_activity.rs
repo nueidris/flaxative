@@ -49,9 +49,9 @@ pub const TITLE: &str = "Game activity";
 /// The main switch.
 pub const DETECT_LABEL: &str = "Detect the games I run";
 /// Its description.
-pub const DETECT_DESCRIPTION: &str = "Flaxative looks at the programs you are running on this \
+pub const DETECT_DESCRIPTION: &str = flaxative_core::product_text!("", " looks at the programs you are running on this \
      computer to see whether one is a game. Nothing leaves this computer unless the next \
-     switch is on.";
+     switch is on.");
 /// "Show what I'm playing to others".
 pub const SHARE_LABEL: &str = "Show what I'm playing to others";
 /// Its help.
@@ -59,9 +59,9 @@ pub const SHARE_DESCRIPTION: &str =
     "Others see 'Playing <game>' and since when. Nothing else is sent.";
 /// Its help on a server with game icons (game icons spec §7.6, §5.4): a Steam game also
 /// sends its app id there, so that its icon can be shown.
-pub const SHARE_DESCRIPTION_ICONS: &str = "Others see 'Playing <game>' and since when. For \
-     Steam games, Flaxative also tells the server which Steam game it is, so its icon can be \
-     shown. Nothing else is sent.";
+pub const SHARE_DESCRIPTION_ICONS: &str = flaxative_core::product_text!("Others see 'Playing <game>' and since when. For \
+     Steam games, ", " also tells the server which Steam game it is, so its icon can be \
+     shown. Nothing else is sent.");
 /// The note on a server without the capability (spec §5.3).
 pub const UNSUPPORTED_NOTE: &str = "This server does not support game activity. Games are \
      still detected for the stream button and the overlay.";

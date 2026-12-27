@@ -378,3 +378,31 @@ fn the_stream_menu_has_show_large_for_a_small_watched_stream() {
         [stream_menu::STOP_WATCHING]
     );
 }
+
+#[test]
+fn server_voice_chat_keeps_the_watchable_live_stage_in_the_same_call() {
+    let mut app = in_call();
+    streamer(&mut app, ADA, ADAS);
+    let mut local = Local::default();
+    local.call.server_voice_chat_open = true;
+    local.call.on_screen = true;
+    assert!(call::on_screen(&app, &local.call));
+    let mut harness = Harness::sized(Size::new(1280.0, 900.0));
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let (_, bounds) = harness.placed(&mut frame).into_iter()
+        .find(|(label, _)| label == stream_tile::WATCH_STREAM)
+        .expect("the real server stage still renders its watchable stream with chat open");
+    let messages = harness.click(&mut frame, Point::new(bounds.center_x(), bounds.center_y()), mouse::Button::Left);
+    drop(frame);
+    let wanted = key(ADAS);
+    assert!(messages.contains(&main::Message::Call(call::Message::WatchStream(wanted.clone()))));
+    let actions = main::update(&mut local, main::Message::Call(call::Message::WatchStream(wanted.clone())), &app);
+    assert!(matches!(actions.as_slice(), [UserAction::WatchStream(watched)] if *watched == wanted));
+    for action in actions { user(&mut app, action); }
+    local.call.sync(&app);
+    assert_eq!(large(&app, &local.call), Some(wanted));
+    assert!(call::on_screen(&app, &local.call));
+    assert!(local.call.server_voice_chat_open, "chat stays open");
+}

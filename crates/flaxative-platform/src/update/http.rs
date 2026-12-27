@@ -9,16 +9,9 @@ use fluxer_proto::update::{Channel, Manifest, ManifestError, parse_manifest};
 use reqwest::redirect;
 use url::Url;
 
-/// The fixed `update-feed` release the channel feeds live on (update §3.3); also the base URL
-/// of Velopack's `HttpSource` on Windows.
-#[cfg(not(feature = "preview"))]
-pub const FEED_BASE: &str =
-    "https://git.forked.io/charles/fluxer-native/releases/download/update-feed";
-/// The Preview build's own feed release, `update-feed-preview` (multi-instance spec §13),
-/// moved only by `.forgejo/workflows/preview.yaml`; never the nightly feed.
-#[cfg(feature = "preview")]
-pub const FEED_BASE: &str =
-    "https://git.forked.io/charles/fluxer-native/releases/download/update-feed-preview";
+/// A loopback sentinel used only when Aurora has no feed configured. The app runtime must
+/// report the feed unavailable and never request this URL or pass it to an installer.
+pub const FEED_BASE: &str = "http://127.0.0.1:0/updates-unconfigured";
 
 /// The largest manifest read; a bigger body is refused unread.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;

@@ -276,16 +276,196 @@ fn control_bar_actions_emit_events() {
         ]
     );
 
-    // The header's chat button only changes the view: the compact view over the chat.
-    assert!(!local.call.chat_open);
+    // The header's chat button only changes the server call-local view.
+    assert!(!local.call.server_voice_chat_open);
     let told = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
     assert!(told.is_empty());
-    assert!(local.call.chat_open);
+    assert!(local.call.server_voice_chat_open);
+    assert!(!local.call.chat_open, "DM chat stays independent");
 
     // Muted: the bar shows it as the user area does.
     let mut muted = in_call();
     user(&mut muted, UserAction::ToggleSelfMute);
     assert!(control_bar::model(&muted).mute.active);
+}
+
+#[test]
+fn server_chat_replaces_members_without_changing_their_preference() {
+    let mut app = in_call();
+    for pref in [true, false] {
+        app.ui.member_list_open = pref;
+        let mut local = Local::default();
+        let told = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
+        assert!(told.is_empty());
+        assert!(local.call.server_voice_chat_open);
+        assert_eq!(app.ui.member_list_open, pref);
+        assert!(!local.call.chat_open);
+
+        let told = main::update(&mut local, Message::ToggleMembers, &app);
+        assert!(!local.call.server_voice_chat_open);
+        if pref {
+            assert!(told.is_empty());
+        } else {
+            assert!(matches!(told.as_slice(), [UserAction::ToggleMemberList]));
+        }
+        assert_eq!(app.ui.member_list_open, pref, "only an explicit member action writes preference");
+    }
+}
+
+#[test]
+fn server_voice_chat_divider_drags_without_resizing_normal_sidebar() {
+    use iced::Event;
+    let app = in_call();
+    let mut local = Local::default();
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut harness = Harness::sized(Size::new(1280.0, 720.0));
+    assert!(main::update(&mut local, Message::VoiceChatResized(500), &app).is_empty());
+    assert_eq!(local.call.voice_chat_width, None);
+    let _ = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    // Right sidebar starts at 1280 - native membership panel width (264). Drag it left.
+    let at = Point::new(1016.0, 300.0);
+    let moved = Point::new(850.0, 300.0);
+    let _ = harness.event(
+        &mut frame,
+        at,
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+    );
+    let messages = harness.event(
+        &mut frame,
+        moved,
+        &Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+    );
+    let resize = messages
+        .into_iter()
+        .find(|message| matches!(message, Message::VoiceChatResized(_)))
+        .expect("real divider emits resize");
+    assert!(matches!(resize, Message::VoiceChatResized(width) if width > 400));
+    drop(frame);
+    let _ = main::update(&mut local, resize, &app);
+    assert!(local.call.voice_chat_width.is_some_and(|width| width > 400));
+    assert_eq!(app.machine.ui.sidebar_width, model.sidebar.width);
+    let _ = main::update(&mut local, Message::VoiceChatResized(u16::MAX), &app);
+    assert_eq!(local.call.voice_chat_width, Some(900));
+    let _ = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
+    let _ = main::update(&mut local, Message::VoiceChatResized(230), &app);
+    assert_eq!(
+        local.call.voice_chat_width,
+        Some(900),
+        "closed server chat ignores drag messages"
+    );
+    assert!(!local.call.chat_open, "DM remains independent");
+}
+
+#[test]
+fn unjoined_voice_chat_shows_gateway_participants_and_resizable_chat_until_join() {
+    use flaxative_core::Effect;
+    use iced::Event;
+
+    let mut app = app();
+    voice_update(&mut app, voice_state(ADA, ADAS));
+    voice_update(&mut app, voice_state(BOB, BOBS));
+    // Opening from another rail context first selects the owning guild, not voice transport.
+    user(&mut app, UserAction::SelectGuild(None));
+    let mut local = Local::default();
+    let open = Message::VoiceChannelAction {
+        channel_id: HANGOUT,
+        action: main::VoiceChannelAction::OpenChat,
+    };
+    let actions = main::update(&mut local, open.clone(), &app);
+    assert!(matches!(
+        actions.as_slice(),
+        [UserAction::SelectGuild(Some(guild)), UserAction::SelectChannel(channel)]
+            if *guild == GUILD && *channel == HANGOUT
+    ));
+    for action in actions {
+        let effects = app.apply(CoreEvent::User(action));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect, Effect::Voice(_) | Effect::Camera(_) | Effect::Capture(_)
+        )), "opening text chat has no voice/camera/capture effects");
+    }
+    assert!(app.voice.connection.target().is_none());
+    assert!(matches!(
+        call::model(&app),
+        Some(CallViewModel::Join(join)) if join.channel_id == HANGOUT && join.participants == 2
+    ));
+    assert_eq!(local.account.voice_chat_preview, Some(HANGOUT));
+    assert!(local.call.server_voice_chat_open);
+    local.account.messages.sync(&app);
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut harness = Harness::sized(Size::new(1280.0, 720.0));
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let placed = harness.placed(&mut frame);
+    for participant in flaxative_core::selectors::voice_channel_participants(&app, HANGOUT) {
+        assert!(placed.iter().any(|(label, bounds)| {
+            label == &participant.display_name
+                && bounds.center().x > 320.0 && bounds.center().x < 1016.0
+        }), "participant name belongs in the middle preview: {}", participant.display_name);
+    }
+    assert!(placed.iter().any(|(label, bounds)| {
+        label == call::JOIN_VOICE && bounds.center().x > 320.0 && bounds.center().x < 1016.0
+    }));
+    assert!(harness.has_focusable(&mut frame, flaxative_ui::widgets::composer::EDITOR_ID));
+
+    // The existing trailing divider behaves exactly like the joined server call's chat.
+    let at = Point::new(1016.0, 300.0);
+    let moved = Point::new(850.0, 300.0);
+    let _ = harness.event(
+        &mut frame, at, &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+    );
+    let resize = harness.event(
+        &mut frame, moved, &Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+    ).into_iter()
+        .find(|message| matches!(message, Message::VoiceChatResized(_)))
+        .expect("unjoined chat has a real draggable divider");
+    drop(frame);
+    let _ = main::update(&mut local, resize, &app);
+    assert!(local.call.voice_chat_width.is_some_and(|width| width > 400));
+    assert_eq!(app.machine.ui.sidebar_width, model.sidebar.width);
+    let _ = main::update(&mut local, Message::VoiceChatResized(u16::MAX), &app);
+    assert_eq!(local.call.voice_chat_width, Some(900));
+    let _ = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
+    assert_eq!(local.account.voice_chat_preview, None);
+    assert!(!local.call.server_voice_chat_open);
+    let _ = main::update(&mut local, Message::VoiceChatResized(250), &app);
+    assert_eq!(local.call.voice_chat_width, Some(900), "closed preview cannot resize");
+    assert!(app.voice.connection.target().is_none());
+
+    // Ordinary channel navigation also removes an open disconnected preview.
+    assert!(matches!(main::update(&mut local, open.clone(), &app).as_slice(),
+        [UserAction::SelectChannel(channel)] if *channel == HANGOUT));
+    let _ = main::update(&mut local, Message::SelectChannel(common::GENERAL), &app);
+    assert_eq!(local.account.voice_chat_preview, None);
+    assert!(!local.call.server_voice_chat_open);
+
+    // Reopen without joining, choose a moderate width, then click the real Join button.
+    assert!(matches!(main::update(&mut local, open, &app).as_slice(),
+        [UserAction::SelectChannel(channel)] if *channel == HANGOUT));
+    let _ = main::update(&mut local, Message::VoiceChatResized(350), &app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let join_at = harness.placed(&mut frame).into_iter()
+        .find(|(label, _)| label == call::JOIN_VOICE)
+        .expect("Join still visible")
+        .1.center();
+    let join = harness.click(&mut frame, join_at, mouse::Button::Left)
+        .into_iter()
+        .find(|message| matches!(message, Message::Call(call::Message::Join { .. })))
+        .expect("actual Join button");
+    drop(frame);
+    let actions = main::update(&mut local, join, &app);
+    assert!(matches!(
+        actions.as_slice(),
+        [UserAction::JoinVoice { guild_id: Some(guild), channel_id }] if *guild == GUILD && *channel_id == HANGOUT
+    ));
+    assert_eq!(local.account.voice_chat_preview, None);
+    assert!(local.call.server_voice_chat_open);
+    assert_eq!(local.call.voice_chat_width, Some(350));
+    for action in actions {
+        user(&mut app, action);
+    }
+    assert!(matches!(call::model(&app), Some(CallViewModel::Call(_))));
 }
 
 #[test]

@@ -18,7 +18,7 @@
 //! The volume and mute are the video players' ([`MediaVolume`](super::MediaVolume), saved under
 //! `[media]`). The player ids are drawn from [`PLAYER_BASE`] up, far from the video players',
 //! and the attachment's player counts against [`MAX_VIDEO_PLAYERS`](super::MAX_VIDEO_PLAYERS)
-//! (the playback runtime opens at most eight players). The soundboard keeps the clip cache.
+//! (the playback runtime opens at most eight players for the store). The soundboard keeps the clip cache.
 //!
 //! The lightbox shows the `index`th media item of one message: of its image and video
 //! attachments, in message order ([`media_count`], `UserAction::OpenMedia`), or of one of its

@@ -27,6 +27,7 @@ use crate::chat::ClipboardWrite;
 use crate::effect::{Effect, Effects};
 use crate::event::{CoreEvent, IdKind, InviteAction, MuteTarget, UserAction};
 use crate::session::Session;
+use crate::settings::SettingsAction;
 use crate::{channel_create, invites, notif_settings, read_state, selectors};
 
 /// `EDIT_CHANNEL_DESCRIPTOR`.
@@ -134,6 +135,58 @@ pub fn channel(app: &App, channel_id: Snowflake) -> MenuModel {
 
     let (manage, destructive) = channel_admin_rows(app, channel);
 
+    // Favorite channels are account preferences (field 40), not saved-message bookmarks.
+    // Only channels the current account can see are offered here.
+    if let Some(current) = app.user_settings.queue.prefs()
+        && let Some(edit) = crate::settings::favorite_channel_toggle(app, channel_id)
+    {
+        let favorite = !edit.favorite;
+        invite.push(MenuItem::action(
+            "favorite-channel",
+            if favorite {
+                "Remove from Favorite channels"
+            } else {
+                "Add to Favorite channels"
+            },
+            UserAction::Settings(SettingsAction::EditFavoriteChannel(edit)),
+        ));
+        if favorite && !current.favorites.categories.is_empty() {
+            let move_to = |category_id| {
+                UserAction::Settings(SettingsAction::MoveFavoriteChannel(
+                    fluxer_proto::prefs::FavoriteChannelCategoryEdit {
+                        channel_id: channel_id.to_string(),
+                        guild_id: guild_id.to_string(),
+                        category_id,
+                    },
+                ))
+            };
+            let mut targets = vec![MenuItem::action(
+                "favorite-move-ungrouped",
+                "Uncategorized",
+                move_to(None),
+            )];
+            let mut categories = current.favorites.categories.iter().collect::<Vec<_>>();
+            categories.sort_by_key(|category| category.position);
+            targets.extend(categories.into_iter().map(|category| {
+                MenuItem::action(
+                    MenuItemId::from(format!("favorite-move-{}", category.id)),
+                    category.name.clone(),
+                    move_to(Some(category.id.clone())),
+                )
+            }));
+            invite.push(MenuItem {
+                id: MenuItemId::from("favorite-move-to"),
+                label: "Move Favorite to".into(),
+                kind: MenuItemKind::Submenu {
+                    items: targets,
+                    on_press: None,
+                },
+                danger: false,
+                hint: None,
+            });
+        }
+    }
+
     // `debugItems`: "Debug channel" in developer mode (#1243), then the copy row.
     let mut ids: Vec<MenuItem> = debug_channel(app, channel_id).into_iter().collect();
     ids.push(MenuItem::action(
@@ -187,16 +240,25 @@ fn delete(channel_id: Snowflake) -> UserAction {
     }))
 }
 
+/// The same current permission and supported settings tabs for a channel's menu and row action.
+#[must_use]
+pub fn can_edit_channel(app: &App, channel_id: Snowflake) -> bool {
+    app.channels.by_id.get(&channel_id).is_some_and(|channel| {
+        let mine = mine(app, channel);
+        (mine.contains(Permissions::MANAGE_CHANNELS)
+            || (channel.r#type == ChannelType::GuildVoice
+                && mine.contains(Permissions::UPDATE_RTC_REGION)))
+            && !perms::channel_tabs(app, channel_id).is_empty()
+    })
+}
+
 /// "Edit channel" and "Duplicate channel" (the manage group), and "Delete channel" (the
 /// destructive group).
 fn channel_admin_rows(app: &App, channel: &Channel) -> (Vec<MenuItem>, Vec<MenuItem>) {
     let mine = mine(app, channel);
     let manage_channels = mine.contains(Permissions::MANAGE_CHANNELS);
-    let can_edit = manage_channels
-        || (channel.r#type == ChannelType::GuildVoice
-            && mine.contains(Permissions::UPDATE_RTC_REGION));
     let mut manage = Vec::new();
-    if can_edit && !perms::channel_tabs(app, channel.id).is_empty() {
+    if can_edit_channel(app, channel.id) {
         manage.push(MenuItem::action(
             MenuItemId::EDIT_CHANNEL,
             EDIT_CHANNEL,
@@ -391,6 +453,11 @@ pub(crate) fn reduce(
 ) {
     let text = match event {
         CoreEvent::User(UserAction::CopyId(_, id)) => Some(id.to_string()),
+        CoreEvent::User(UserAction::CopyEmojiUrl(id, animated)) => session
+            .endpoints
+            .as_ref()
+            .and_then(|ep| crate::media_urls::emoji_link(ep, *id, *animated))
+            .map(|url| url.to_string()),
         CoreEvent::User(UserAction::CopyChannelLink(channel_id)) => {
             link_with(session, channels, *channel_id)
         }

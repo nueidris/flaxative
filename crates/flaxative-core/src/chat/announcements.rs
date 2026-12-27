@@ -263,8 +263,8 @@ fn record(
 }
 
 /// `canCrosspostMessage`, without what this client does not model (blocked interactions,
-/// verification levels): an announcement channel, a sent DEFAULT message without snapshots
-/// that is not itself a copy, SEND_MESSAGES, and the author or MANAGE_MESSAGES.
+/// verification levels): an announcement channel, a sent DEFAULT message without snapshots or
+/// a poll that is not itself a copy, SEND_MESSAGES, and the author or MANAGE_MESSAGES.
 fn crosspostable(
     guilds: &Guilds,
     me: Snowflake,
@@ -277,6 +277,7 @@ fn crosspostable(
         || record.state != MessageState::Sent
         || message.r#type != MessageType::Default
         || !message.message_snapshots.is_empty()
+        || message.poll.is_some()
         || is_copy(message)
     {
         return false;
@@ -358,6 +359,7 @@ fn nudge(
         record.state == MessageState::Sent
             && record.message.author.id == me
             && record.message.r#type == MessageType::Default
+            && record.message.poll.is_none()
             && !is_copy(&record.message)
     })?;
     let id = newest.message.id;

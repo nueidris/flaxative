@@ -16,7 +16,7 @@ use fluxer_proto::{Snowflake, Timestamp};
 use iced::widget::{Row, button, container, row, svg, text};
 use iced::{Fill, Padding, Pixels, border};
 
-use super::{BOX_HEIGHT, BOX_PADDING_Y, MARGIN_BOTTOM, MARGIN_X, Message, UPLOAD_GAP, buttons};
+use super::{BOX_HEIGHT, BOX_PADDING_Y, Message, UPLOAD_GAP, buttons};
 use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_MONO, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
@@ -140,20 +140,8 @@ pub fn view<'a>(model: &BarrierView) -> Element<'a, Message> {
     // `.barrierLayout { min-height: var(--textarea-min-height) }`: the padding and one row
     // of controls make the composer's height.
     debug_assert!((BOX_PADDING_Y * 2.0 + CONTROL_HEIGHT - BOX_HEIGHT).abs() < f32::EPSILON);
-    let boxed = container(layout)
-        .width(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_textarea.into()),
-            border: border::rounded(theme.tokens().radii.xl),
-            ..container::Style::default()
-        });
-    container(boxed)
-        .padding(Padding {
-            top: 0.0,
-            right: MARGIN_X,
-            bottom: MARGIN_BOTTOM,
-            left: MARGIN_X,
-        })
+    container(super::boxed(layout))
+        .padding(super::margins())
         .width(Fill)
         .into()
 }

@@ -51,6 +51,20 @@ pub enum SavedMessageStatus {
     Unknown,
 }
 
+/// What `GET /channels/{id}/messages/{mid}?with_saved=true` says about the user's bookmark;
+/// the rest of the message is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedState {
+    pub id: Snowflake,
+    /// `None` when the server could not read it, or is too old to know `with_saved`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<bool>,
+}
+
 /// Body of `POST /users/@me/saved-messages` (`SaveMessageRequest`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveMessageRequest {

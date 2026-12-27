@@ -1133,3 +1133,101 @@ fn keybind_gating() {
         .voice_note_busy = true;
     assert!(flaxative_ui::keybinds::send_voice_message(&app, &local).is_none());
 }
+
+/// "Disable built-ins" turns the table off wherever the focus is; the open switcher's keys and
+/// the settings' Ctrl+F are no keybinds and stay.
+#[test]
+fn disabled_builtins_turn_the_table_off() {
+    let off = Context {
+        builtins_disabled: true,
+        ..main_screen()
+    };
+    for focus in [
+        Focus::Nothing,
+        Focus::Composer,
+        Focus::PanelComposer,
+        Focus::Input,
+    ] {
+        let context = Context { focus, ..off };
+        for keybind in table() {
+            assert_eq!(
+                resolve(keybind.chord, &context),
+                None,
+                "{} from {focus:?}",
+                keybind.label
+            );
+        }
+    }
+    let code = key::Code::KeyK;
+    assert_eq!(
+        route(ch('k').ctrl(), &off, Some(code), None),
+        Route::Key { code, text: None }
+    );
+    let captured = Context {
+        captured: true,
+        ..off
+    };
+    assert_eq!(
+        route(ch('k').ctrl(), &captured, Some(code), None),
+        Route::Drop
+    );
+    assert_eq!(keybinds::tab(&off, true), Tab::Next);
+
+    let switcher = Context {
+        switcher_open: true,
+        ..off
+    };
+    assert_eq!(
+        resolve(ch('k').ctrl(), &switcher),
+        Some(Command::Switcher(SwitcherAction::Toggle))
+    );
+    assert_eq!(
+        resolve(Chord::new(Key::Escape), &switcher),
+        Some(Command::Switcher(SwitcherAction::Close))
+    );
+    let settings = Context {
+        settings_open: true,
+        ..off
+    };
+    assert_eq!(
+        resolve(ch('f').ctrl(), &settings),
+        Some(Command::FocusSearch)
+    );
+    for chord in [ch(',').ctrl(), ch('/').ctrl(), ch('h').ctrl().shift()] {
+        assert_eq!(resolve(chord, &settings), None);
+    }
+}
+
+#[test]
+fn disabled_builtins_follow_the_store() {
+    use flaxative_core::shell::{ShellAction, ShellSettingChange};
+    use main::expressions;
+    let mut app = common::dailyuse_app();
+    user(&mut app, UserAction::SelectGuild(Some(GUILD)));
+    user(&mut app, UserAction::SelectChannel(GENERAL));
+    let mut local = Local::default();
+    local.account.messages.sync(&app);
+    let emojis =
+        || main::Message::Expressions(expressions::Message::Shortcut(expressions::Tab::Emojis));
+    main::update(&mut local, emojis(), &app);
+    assert!(local.expressions.is_open());
+    main::update(&mut local, emojis(), &app);
+    assert!(!local.expressions.is_open());
+
+    user(
+        &mut app,
+        UserAction::Shell(ShellAction::SetSetting(
+            ShellSettingChange::DisableBuiltinKeybinds(true),
+        )),
+    );
+    assert!(keybinds::context(&app, &local, Focus::Nothing, false).builtins_disabled);
+    main::update(&mut local, emojis(), &app);
+    assert!(!local.expressions.is_open());
+
+    local.soundboard.open = true;
+    let _ = escape_last(&mut local, &app, false);
+    assert!(!local.soundboard.open, "Escape still closes what is open");
+    for guild in [false, true] {
+        assert!(escape_last(&mut local, &app, guild).is_empty());
+    }
+}

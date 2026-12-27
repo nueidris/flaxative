@@ -81,6 +81,7 @@ fn round_trip() {
         direct_input: true,
         portal_consent: PortalConsent::Declined,
         status_api_control: true,
+        disable_builtin_keybinds: true,
     };
     let mouse = KeyCombo {
         key: "Mouse4".to_owned(),
@@ -727,4 +728,35 @@ fn newer_entries_survive_a_save() {
     settings::save(&paths, &again).expect("save");
     let twice: toml::Table = read(&paths).parse().expect("valid TOML");
     assert_eq!(twice, saved);
+}
+
+#[test]
+fn a_removed_sound_volume_stays_removed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::under(dir.path());
+    write(
+        &paths,
+        &(header()
+            + "[notifications.sounds]\nmaster_volume = 80\nsound_volume_mute = 150\n"
+            + "sound_volume_future-sound = 40\nsound_volume_deaf = { curve = 3 }\nnested = { a = 1 }\n"),
+    );
+    let mut local = settings::load(&paths);
+    assert_eq!(
+        local.notification_sounds.get("sound_volume_mute"),
+        Some(&StoredValue::Int(150))
+    );
+    local.notification_sounds.remove("sound_volume_mute");
+    settings::save(&paths, &local).expect("save");
+
+    let saved: toml::Table = read(&paths).parse().expect("valid TOML");
+    let sounds = &saved["notifications"]["sounds"];
+    assert_eq!(sounds.get("sound_volume_mute"), None);
+    assert_eq!(sounds["master_volume"].as_integer(), Some(80));
+    assert_eq!(sounds["sound_volume_future-sound"].as_integer(), Some(40));
+    assert_eq!(sounds["nested"]["a"].as_integer(), Some(1));
+    assert_eq!(sounds["sound_volume_deaf"]["curve"].as_integer(), Some(3));
+    assert_eq!(
+        settings::load(&paths).notification_sounds,
+        local.notification_sounds
+    );
 }

@@ -5,6 +5,7 @@
 //! the line jumps to it. A target that is gone reads "Original message was deleted"; one the
 //! client does not have and the server did not send, "Original message failed to load".
 
+use flaxative_core::chat::poll_summary;
 use flaxative_core::{App, Avatar};
 use fluxer_proto::{Message as ProtoMessage, Snowflake};
 use iced::advanced::layout::{self, Layout};
@@ -93,7 +94,8 @@ pub struct LoadedReply {
     /// The colour of the author's highest coloured role.
     pub color: Option<Color>,
     pub avatar: Avatar,
-    /// The target's text; `None` when it has none ("Message contains attached media").
+    /// The target's text, "Poll: {question}" of a poll; `None` when it has none ("Message
+    /// contains attached media").
     pub content: Option<String>,
 }
 
@@ -160,7 +162,11 @@ pub fn model(app: &App, message: &ProtoMessage, guild: Option<Snowflake>) -> Opt
         mention,
         color: message_row::author_color(app, guild, author.id),
         avatar: message_row::author_avatar(app, guild, author),
-        content: (!target.content.is_empty()).then(|| target.content.clone()),
+        content: if target.content.is_empty() {
+            poll_summary(target)
+        } else {
+            Some(target.content.clone())
+        },
     })))
 }
 
@@ -242,7 +248,8 @@ fn loaded<'a>(reply: &LoadedReply, ctx: &RowCtx<'_>) -> Element<'a, Message> {
             avatar::Source::Default(flaxative_core::media_urls::default_avatar_index(author))
         }
     };
-    let picture = popout::trigger(
+    let picture = popout::profile_trigger(
+        Some(author),
         avatar::view_on(
             picture,
             AVATAR_SIZE,
@@ -268,7 +275,7 @@ fn loaded<'a>(reply: &LoadedReply, ctx: &RowCtx<'_>) -> Element<'a, Message> {
                     .scale_alpha(NAME_OPACITY),
             ),
         });
-    let name = popout::trigger(name, move |bounds| Message::OpenProfile {
+    let name = popout::profile_trigger(Some(author), name, move |bounds| Message::OpenProfile {
         user_id: author,
         bounds,
     });

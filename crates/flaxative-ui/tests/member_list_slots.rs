@@ -159,6 +159,8 @@ fn member(user: u64, custom_status: bool, game: Option<GameBlock>) -> MemberMode
         name: format!("member {user}"),
         status: UserStatus::Online,
         owner: false,
+        role_color: None,
+        bot: false,
         avatar: Avatar::Default(0),
         custom_status: custom_status.then(|| flaxative_core::presence::CustomStatusView {
             text: Some("heads down".to_owned()),

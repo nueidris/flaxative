@@ -17,11 +17,12 @@
 //! - "Add friend": the tag parsed as `AddFriendForm.tsx` does ([`parse_tag`]) and the
 //!   answer's line ([`add_friend_error`]).
 //! - the friends page ([`friends_page`]): tabs, pending badge, search, sections, rows and
-//!   empty states of `DMFriendsView.tsx`; the "Active now" sidebar is left out (spec §17
-//!   Q7).
+//!   empty states of `DMFriendsView.tsx`; [`active_now`] supplies the voice activity sidebar.
 //! - the blocked users of Settings → Account ([`blocked_users`]), the friend row's "More"
 //!   menu ([`friend_more_menu`]), the DM welcome's buttons ([`welcome_buttons`]) and the
 //!   confirm texts ([`confirm_text`]).
+
+pub mod active_now;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

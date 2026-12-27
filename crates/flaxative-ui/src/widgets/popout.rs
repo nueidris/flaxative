@@ -12,7 +12,7 @@
 //! [`Placement`], such as the soundboard's `top-start` above the voice panel's button.
 
 use iced::advanced::widget::{Operation, Tree, tree};
-use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
+use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer};
 use iced::widget::{mouse_area, space, stack};
 use iced::{Element as IcedElement, Event, Fill, Length, Point, Rectangle, Size, Vector, mouse};
 
@@ -139,16 +139,58 @@ pub fn view_at<'a, Message: Clone + 'a>(
         .on_press(on_close.clone())
         .on_right_press(on_close)
         .interaction(mouse::Interaction::Idle);
+    layers(
+        crate::widgets::covered::covered(base.into()),
+        backdrop.into(),
+        popout.into(),
+        anchor,
+        placement,
+        None,
+    )
+}
+
+pub(crate) fn profile<'a, M: Clone + 'a>(
+    base: Element<'a, M>,
+    card: Element<'a, M>,
+    anchor: Rectangle,
+    close: M,
+    switch: impl Fn(fluxer_proto::Snowflake, Rectangle) -> M + 'a,
+    slide: Option<fluxer_proto::Snowflake>,
+) -> Element<'a, M> {
+    let backdrop = mouse_area(space().width(Fill).height(Fill)).on_right_press(close.clone());
+    let base = crate::widgets::covered::under_profile(
+        base,
+        Box::new(move |hit| hit.map_or_else(|| close.clone(), |(id, bounds)| switch(id, bounds))),
+    );
+    layers(
+        base,
+        backdrop.into(),
+        card,
+        anchor,
+        Placement::RightStart,
+        slide,
+    )
+}
+
+fn layers<'a, M: Clone + 'a>(
+    base: Element<'a, M>,
+    backdrop: Element<'a, M>,
+    popout: Element<'a, M>,
+    anchor: Rectangle,
+    placement: Placement,
+    slide: Option<fluxer_proto::Snowflake>,
+) -> Element<'a, M> {
     // The cursor over the popout must not reach the backdrop.
     let popout = mouse_area(popout).interaction(mouse::Interaction::Idle);
     stack![
         // Nothing of the screen under the popout floats over it (#660).
-        crate::widgets::covered::covered(base.into()),
+        base,
         backdrop,
         IcedElement::new(Placed {
             content: popout.into(),
             anchor,
             placement,
+            slide,
         })
     ]
     .width(Fill)
@@ -161,23 +203,62 @@ struct Placed<'a, Message> {
     content: Element<'a, Message>,
     anchor: Rectangle,
     placement: Placement,
+    slide: Option<fluxer_proto::Snowflake>,
+}
+
+// PopoverPopouts.tsx: 10px over 140ms ease-out. Key by user so
+// replacing a skeleton with its loaded card never replays the slide.
+#[derive(Default)]
+struct Entrance {
+    user: Option<fluxer_proto::Snowflake>,
+    start: Option<iced::time::Instant>,
+    remaining: f32,
+}
+
+impl Entrance {
+    fn advance(&mut self, now: iced::time::Instant) {
+        let start = *self.start.get_or_insert(now);
+        let progress = now.saturating_duration_since(start).as_secs_f32() / 0.14;
+        self.remaining = if progress >= 1.0 {
+            0.0
+        } else {
+            1.0 - flaxative_core::theme_css::Easing::EaseOut.at(progress)
+        };
+    }
+
+    fn shift(&self, child: Layout<'_>, anchor: Rectangle) -> Vector {
+        let direction = if child.bounds().x < anchor.x {
+            -1.0
+        } else {
+            1.0
+        };
+        Vector::new(direction * 10.0 * self.remaining, 0.0)
+    }
 }
 
 impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        self.content.as_widget().tag()
+        tree::Tag::of::<Entrance>()
     }
 
     fn state(&self) -> tree::State {
-        self.content.as_widget().state()
+        tree::State::new(Entrance {
+            user: self.slide,
+            ..Entrance::default()
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.content.as_widget().children()
+        vec![Tree::new(&self.content)]
     }
 
     fn diff(&self, tree: &mut Tree) {
-        self.content.as_widget().diff(tree);
+        if tree.state.downcast_ref::<Entrance>().user != self.slide {
+            tree.state = self.state();
+            tree.children = self.children();
+        } else {
+            tree.diff_children(std::slice::from_ref(&self.content));
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -192,7 +273,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
     ) -> layout::Node {
         let bounds = limits.width(Fill).height(Fill).max();
         let node = self.content.as_widget_mut().layout(
-            tree,
+            &mut tree.children[0],
             renderer,
             &layout::Limits::new(Size::ZERO, bounds),
         );
@@ -214,7 +295,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
         if let Some(child) = layout.children().next() {
             self.content
                 .as_widget_mut()
-                .operate(tree, child, renderer, operation);
+                .operate(&mut tree.children[0], child, renderer, operation);
         }
     }
 
@@ -230,8 +311,26 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
         viewport: &Rectangle,
     ) {
         if let Some(child) = layout.children().next() {
+            let entrance = tree.state.downcast_mut::<Entrance>();
+            if entrance.user.is_some()
+                && (entrance.start.is_none() || entrance.remaining > 0.0)
+                && let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            {
+                entrance.advance(*now);
+                if entrance.remaining > 0.0 {
+                    shell.request_redraw();
+                }
+            }
+            let shift = entrance.shift(child, self.anchor);
             self.content.as_widget_mut().update(
-                tree, event, child, cursor, renderer, clipboard, shell, viewport,
+                &mut tree.children[0],
+                event,
+                child,
+                cursor - shift,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
             );
         }
     }
@@ -248,9 +347,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
             .children()
             .next()
             .map_or(mouse::Interaction::None, |child| {
-                self.content
-                    .as_widget()
-                    .mouse_interaction(tree, child, cursor, viewport, renderer)
+                self.content.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    child,
+                    cursor
+                        - tree
+                            .state
+                            .downcast_ref::<Entrance>()
+                            .shift(child, self.anchor),
+                    viewport,
+                    renderer,
+                )
             })
     }
 
@@ -265,9 +372,26 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
         viewport: &Rectangle,
     ) {
         if let Some(child) = layout.children().next() {
-            self.content
-                .as_widget()
-                .draw(tree, renderer, theme, style, child, cursor, viewport);
+            let shift = tree
+                .state
+                .downcast_ref::<Entrance>()
+                .shift(child, self.anchor);
+            let draw = |renderer: &mut iced::Renderer| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child,
+                    cursor - shift,
+                    viewport,
+                )
+            };
+            if shift == Vector::ZERO {
+                draw(renderer);
+            } else {
+                renderer.with_translation(shift, draw);
+            }
         }
     }
 
@@ -280,9 +404,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Placed<'_, Message> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
         let child = layout.children().next()?;
-        self.content
-            .as_widget_mut()
-            .overlay(tree, child, renderer, viewport, translation)
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child,
+            renderer,
+            viewport,
+            translation
+                + tree
+                    .state
+                    .downcast_ref::<Entrance>()
+                    .shift(child, self.anchor),
+        )
     }
 }
 
@@ -294,7 +426,16 @@ pub fn trigger<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_press: impl Fn(Rectangle) -> Message + 'a,
 ) -> Element<'a, Message> {
+    profile_trigger(None, content, on_press)
+}
+
+pub(crate) fn profile_trigger<'a, Message: 'a>(
+    user: Option<fluxer_proto::Snowflake>,
+    content: impl Into<Element<'a, Message>>,
+    on_press: impl Fn(Rectangle) -> Message + 'a,
+) -> Element<'a, Message> {
     IcedElement::new(Trigger {
+        user: user.map(ProfileTarget),
         content: content.into(),
         on_press: Box::new(on_press),
         on_release: false,
@@ -310,12 +451,82 @@ pub fn trigger_on_click<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     IcedElement::new(Trigger {
         content: content.into(),
+        user: None,
         on_press: Box::new(on_click),
         on_release: true,
     })
 }
 
+struct ProfileTarget(fluxer_proto::Snowflake);
+
+/// Hit-test only explicit profile anchors in the existing layout. Iced scrollables
+/// translate children at draw time. MessageList positions its rows during layout.
+pub(super) struct ProfileHit {
+    point: Point,
+    offset: Vector,
+    scroll: Option<(Rectangle, Vector)>,
+    pub(super) target: Option<(fluxer_proto::Snowflake, Rectangle)>,
+}
+
+impl ProfileHit {
+    pub(super) fn new(point: Point) -> Self {
+        Self {
+            point,
+            offset: Vector::ZERO,
+            scroll: None,
+            target: None,
+        }
+    }
+}
+
+impl Operation for ProfileHit {
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn iced::advanced::widget::operation::scrollable::Scrollable,
+    ) {
+        let positioned = id == Some(&iced::advanced::widget::Id::new(super::message_list::ID));
+        self.scroll = Some((
+            bounds,
+            if positioned {
+                Vector::ZERO
+            } else {
+                translation
+            },
+        ));
+    }
+
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        let old = self.offset;
+        if let Some((bounds, shift)) = self.scroll.take() {
+            if !bounds.contains(self.point + old) {
+                return;
+            }
+            self.offset += shift;
+        }
+        visit(self);
+        self.offset = old;
+    }
+
+    fn custom(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if bounds.contains(self.point + self.offset)
+            && let Some(user) = state.downcast_ref::<ProfileTarget>()
+        {
+            self.target = Some((user.0, bounds + (Vector::ZERO - self.offset)));
+        }
+    }
+}
+
 struct Trigger<'a, Message> {
+    user: Option<ProfileTarget>,
     content: Element<'a, Message>,
     on_press: Box<dyn Fn(Rectangle) -> Message + 'a>,
     /// Report on the release ([`trigger_on_click`]), not the press.
@@ -366,6 +577,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Trigger<'_, Message> {
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
+        if let Some(user) = &mut self.user {
+            operation.custom(None, layout.bounds(), user);
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -495,6 +709,45 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Trigger<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_entrance_settles_after_140ms() {
+        let mut entrance = Entrance::default();
+        let now = iced::time::Instant::now();
+        entrance.advance(now);
+        assert!(entrance.remaining > 0.99);
+        entrance.advance(now + std::time::Duration::from_millis(70));
+        assert!((0.0..0.5).contains(&entrance.remaining));
+        entrance.advance(now + std::time::Duration::from_millis(140));
+        assert!(entrance.remaining.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn profile_backdrop_retargets_only_profile_triggers() {
+        use crate::offscreen::Offscreen;
+        use fluxer_proto::Snowflake;
+        let mut renderer = Offscreen::tiny_skia();
+        let view = || {
+            let target = profile_trigger(Some(Snowflake(42)), space().width(70).height(40), |_| 99);
+            let other = mouse_area(space().width(70).height(40)).on_press(88);
+            let base = iced::widget::column![target, other]
+                .width(Fill)
+                .height(Fill);
+            profile(
+                base.into(),
+                space().width(80).height(80).into(),
+                Rectangle::new(Point::ORIGIN, Size::new(80.0, 40.0)),
+                0,
+                |id, _| id.0,
+                None,
+            )
+        };
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let mut at = |x, y| renderer.event(view(), (400, 300), Point::new(x, y), &click);
+        assert_eq!(at(20.0, 20.0), [42]);
+        assert_eq!(at(20.0, 60.0), [0]);
+        assert!(at(110.0, 30.0).is_empty());
+    }
 
     #[test]
     fn top_start_opens_above_and_flips_below_when_the_top_is_short() {

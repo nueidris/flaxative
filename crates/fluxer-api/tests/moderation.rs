@@ -291,6 +291,33 @@ async fn add_and_remove_member_role_204() {
         .expect("removed");
 }
 
+/// Self-service role selection uses the distinct authenticated `@me` route (204).
+#[tokio::test]
+async fn add_and_remove_own_member_role_204() {
+    let server = MockServer::start().await;
+    let role_path = format!("/api/v1/guilds/{GUILD}/members/@me/roles/{ROLE}");
+    Mock::given(method("PUT"))
+        .and(path(role_path.clone()))
+        .and(no_body)
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(role_path))
+        .and(no_body)
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = client(&server);
+    api.add_own_member_role(GUILD, ROLE).await.expect("added");
+    api.remove_own_member_role(GUILD, ROLE)
+        .await
+        .expect("removed");
+}
+
 /// Kick (`DELETE …/members/{u}`, no reason) and revoke ban (`DELETE …/bans/{u}`): 204.
 #[tokio::test]
 async fn kick_and_unban_204() {

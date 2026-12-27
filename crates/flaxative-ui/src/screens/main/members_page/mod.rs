@@ -39,6 +39,7 @@ use flaxative_core::admin::members::{
     MembersFilter, MembersPageAction, MembersPageModel, MembersPageState, PAGE_SIZES, SORT_OPTIONS,
 };
 use flaxative_core::menus::UserMenuContext;
+use flaxative_core::theme_css::Part;
 use flaxative_core::ui::MainArea;
 use flaxative_core::{App, Avatar, ProfileTab, UserAction, member_avatar, user_avatar};
 use fluxer_proto::Snowflake;
@@ -53,6 +54,7 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::widgets::context_menu::{self, Item, Menu};
+use crate::widgets::panel::panel;
 
 /// The header's label (`MEMBERS_DESCRIPTOR`).
 pub const MEMBERS: &str = "Members";
@@ -459,21 +461,23 @@ pub fn view<'a>(
         Some(Popup::Roles { user_id, .. }) => Some(user_id),
         _ => menu_user,
     };
-    container(
-        iced::widget::column![
-            toolbar::view(model),
-            table::view(app, model, media, active, utc_offset, state.jump),
-        ]
-        .spacing(12),
+    panel(
+        Part::MembersPage,
+        |theme: &Theme| container::Style {
+            background: Some(theme.colors().background_secondary_lighter.into()),
+            ..container::Style::default()
+        },
+        container(
+            iced::widget::column![
+                toolbar::view(model),
+                table::view(app, model, media, active, utc_offset, state.jump),
+            ]
+            .spacing(12),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding([16.0, 20.0]),
     )
-    .width(Fill)
-    .height(Fill)
-    .padding([16.0, 20.0])
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_secondary_lighter.into()),
-        ..container::Style::default()
-    })
-    .into()
 }
 
 /// `base` with the page's open menu and its date range modal over it.

@@ -1846,7 +1846,7 @@ fn trimmer_selection_is_dragged_and_keyed_in_the_window() {
         ("voice panel", panel(), false),
     ] {
         let mut local = local_with_trimmer(&app, open);
-        local.call.chat_open = chat_open;
+        local.call.server_voice_chat_open = chat_open;
         assert_eq!(
             trimmer_selection(&local),
             Duration::ZERO..Duration::from_secs(30)

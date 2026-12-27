@@ -339,6 +339,64 @@ fn voice_server_update_sfu_and_p2p() {
     }
 }
 
+/// The fixture is synthetic: only the `fluxer_voice` marker is known, not the engine's other
+/// members.
+#[test]
+fn voice_server_update_fluxer_voice_is_never_the_sfu_form() {
+    let marked = dispatch("voice_server_update_fluxer_voice");
+    let GatewayEvent::VoiceServerUpdate(update) = &marked else {
+        panic!("not a VOICE_SERVER_UPDATE");
+    };
+    assert_eq!(
+        *update,
+        VoiceServerUpdate::FluxerVoice {
+            connection_id: "amber-kestrel".to_owned(),
+            guild_id: Some(sf(GUILD)),
+            channel_id: Some(sf(VOICE_CHANNEL)),
+        }
+    );
+    assert_eq!(update.connection_id(), Some("amber-kestrel"));
+    // The credentials are not kept.
+    let text = format!("{marked:?}");
+    assert!(!text.contains("fixture.fluxer-voice.token"), "{text}");
+
+    // The marker decides, whatever else the payload has or lacks.
+    let mut d = fixture("voice_server_update_fluxer_voice").d.expect("d");
+    d["p2p"] = json!(true);
+    d["later"] = json!({"nested": true});
+    let members = d.as_object_mut().expect("object");
+    members.remove("token");
+    members.remove("endpoint");
+    assert_eq!(
+        GatewayEvent::from_dispatch("VOICE_SERVER_UPDATE", d).expect("marked"),
+        marked
+    );
+
+    // False or null is the LiveKit form, as when the member is absent.
+    for unmarked in [json!(false), Value::Null] {
+        let mut d = fixture("voice_server_update").d.expect("d");
+        d["fluxer_voice"] = unmarked;
+        assert_eq!(
+            GatewayEvent::from_dispatch("VOICE_SERVER_UPDATE", d).expect("unmarked"),
+            dispatch("voice_server_update")
+        );
+    }
+
+    // A marker that cannot be read, or a call that cannot be named, is malformed rather than
+    // taken for LiveKit.
+    let mut unreadable = fixture("voice_server_update").d.expect("d");
+    unreadable["fluxer_voice"] = json!("yes");
+    for d in [
+        unreadable,
+        json!({"fluxer_voice": true, "token": "t", "endpoint": "wss://x"}),
+    ] {
+        assert!(matches!(
+            GatewayEvent::from_dispatch("VOICE_SERVER_UPDATE", d),
+            Err(ProtoError::Malformed { .. })
+        ));
+    }
+}
+
 #[test]
 fn voice_server_update_debug_hides_secrets() {
     let event = dispatch("voice_server_update");

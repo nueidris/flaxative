@@ -76,6 +76,13 @@ pub fn reduced_motion(local: &AccessibilityLocal, system: Option<bool>) -> Reduc
     }
 }
 
+/// Whether wheel detents glide. Desktop smooth scrolling is independent from Reduce motion:
+/// the latter wins without overwriting this device's explicit preference.
+#[must_use]
+pub fn smooth_scrolling(local: &AccessibilityLocal, system: Option<bool>) -> bool {
+    local.smooth_scrolling && !reduced_motion(local, system).active
+}
+
 // --- Animation ----------------------------------------------------------------------------
 
 /// "Sticker animations" (the account's `animate_stickers`, `StickerAnimationOptions`,
@@ -445,6 +452,33 @@ pub const fn confirm_join_switch(values: &AccessibilityValues) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_glide_preserves_the_independent_device_preference() {
+        for smooth_scrolling in [true, false] {
+            for sync_reduced_motion in [true, false] {
+                for reduced_motion in [true, false] {
+                    let local = AccessibilityLocal {
+                        smooth_scrolling,
+                        sync_reduced_motion,
+                        reduced_motion,
+                        ..AccessibilityLocal::default()
+                    };
+                    for system in [None, Some(false), Some(true)] {
+                        let reduce = if sync_reduced_motion {
+                            system.unwrap_or(reduced_motion)
+                        } else {
+                            reduced_motion
+                        };
+                        assert_eq!(
+                            smooth_scrolling && !reduce,
+                            super::smooth_scrolling(&local, system)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sticker_values_round_trip_and_out_of_range_is_always() {

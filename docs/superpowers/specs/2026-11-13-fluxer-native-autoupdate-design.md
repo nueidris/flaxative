@@ -785,7 +785,12 @@ whoever controls Charles's Forgejo or CI token can ship a build — §3.6 closes
 3. ~~The exe→zip switch as a one-time manual step?~~ Answered 2026-11-13 (decision 3): no zip;
    Windows becomes a Velopack installer (§5.3). The switch from the portable exe to the
    installer is the one-time manual step.
-4. Signatures (§3.6): when stable starts, or never?
+4. Signatures (§3.6): when stable starts, or never? Until this is answered the client checks
+   SHA-256 only (`VerifyPolicy::Sha256Only`), which does not protect against whoever can publish
+   the feed. Needed before any verification code is worth adding: who holds the key and its
+   backup, how a lost or leaked key is replaced (one baked key, or two), and the order of the
+   rollout: the `stable` feed must be signed before a build that requires the signature ships,
+   or that build can no longer update.
 5. (new) Code-signing the Setup.exe (SmartScreen warns on an unsigned installer, as for the
    fork's), and whether stable installers should default to the stable channel (that needs a
    separate `--channel stable` build at promotion time instead of re-publishing the nightly

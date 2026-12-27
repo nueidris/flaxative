@@ -133,8 +133,8 @@ use fluxer_proto::limits::{
     self, FEATURE_ANIMATED_AVATAR, FEATURE_ANIMATED_BANNER, MAX_BIO_LENGTH,
 };
 use fluxer_proto::{
-    BIO_MAX, DEFAULT_PROFILE_ACCENT_COLOR, Envelope, GLOBAL_NAME_MAX, GatewayEvent, PRONOUNS_MAX,
-    USERNAME_MAX, UserPatch, UserPrivate,
+    BIO_MAX, DEFAULT_PROFILE_ACCENT_COLOR, Envelope, GLOBAL_NAME_MAX, GatewayEvent, GuildMember,
+    PRONOUNS_MAX, USERNAME_MAX, UserPartial, UserPatch, UserPrivate,
 };
 
 const ME_PROFILE: &str = include_str!("../../../fixtures/rest/user_me_profile.json");
@@ -314,6 +314,59 @@ fn mention_patch_is_unchanged_on_the_wire() {
         serde_json::to_string(&patch).expect("serialises"),
         r#"{"mention_flags":2}"#
     );
+}
+
+#[test]
+fn mention_reply_flags_read_from_users_and_members_and_go_back_unchanged() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../fixtures/rest/mention/reply_flags.json"
+    ))
+    .expect("reply_flags.json");
+    let member: Value = serde_json::from_str(include_str!("../../../fixtures/rest/member.json"))
+        .expect("member.json");
+    let with = |base: &Value, wire: &Value| {
+        let mut value = base.clone();
+        let fields = value.as_object_mut().expect("object");
+        fields.remove("mention_flags");
+        fields.extend(wire.as_object().expect("wire fields").clone());
+        value
+    };
+    let unchanged = |written: Value, wire: &Value| {
+        for key in ["mention_flags", "mention_reply_flags"] {
+            assert_eq!(written.get(key), wire.get(key), "{key} of {wire}");
+        }
+    };
+    for case in &cases {
+        let wire = &case["wire"];
+        let flags = case["flags"].as_u64().expect("flags");
+
+        let me = private(with(&me_profile(), wire));
+        assert_eq!(u64::from(me.mention_reply().bits()), flags, "{wire}");
+        assert_eq!(me.partial().mention_reply(), me.mention_reply());
+        unchanged(serde_json::to_value(&me).expect("serialises"), wire);
+        unchanged(
+            serde_json::to_value(UserPartial::from(me)).expect("serialises"),
+            wire,
+        );
+
+        let member: GuildMember =
+            serde_json::from_value(with(&member, wire)).expect("the member parses");
+        assert_eq!(u64::from(member.mention_reply().bits()), flags, "{wire}");
+        unchanged(serde_json::to_value(&member).expect("serialises"), wire);
+    }
+}
+
+#[test]
+fn unreadable_mention_flags_cost_only_themselves() {
+    let mut value = me_profile();
+    value["mention_flags"] = json!(2);
+    for bad in [json!("5"), json!(-1), json!(5.5), Value::Null] {
+        value["mention_reply_flags"] = bad;
+        let me = private(value.clone());
+        assert_eq!(me.mention_reply_flags, None);
+        assert_eq!(me.mention_reply().bits(), 2);
+        assert_eq!(me.username, "charles");
+    }
 }
 
 #[test]

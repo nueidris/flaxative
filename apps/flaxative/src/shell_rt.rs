@@ -339,6 +339,8 @@ impl ActiveWindow {
 pub struct ShellWindowHost {
     events: mpsc::UnboundedSender<Option<WindowRef>>,
     window: ActiveWindow,
+    #[cfg(windows)]
+    fullscreen: Arc<Mutex<flaxative_platform::fullscreen::FullscreenWindow>>,
 }
 
 impl WindowHost for ShellWindowHost {
@@ -347,7 +349,34 @@ impl WindowHost for ShellWindowHost {
         let _ = self.events.send(Some(window));
     }
 
+    #[cfg(windows)]
+    fn before_fullscreen(&self) {
+        let window = *self.window.lock();
+        if let Some(window) = window {
+            self.fullscreen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepare(window.window_handle());
+        }
+    }
+
+    #[cfg(windows)]
+    fn after_fullscreen(&self, fullscreen: bool) {
+        let window = *self.window.lock();
+        if let Some(window) = window {
+            self.fullscreen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish(window.window_handle(), fullscreen);
+        }
+    }
+
     fn closed(&self) {
+        #[cfg(windows)]
+        self.fullscreen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed();
         // Waits for an activation under way: the window closes after this returns.
         self.window.set(None);
         let _ = self.events.send(None);
@@ -371,6 +400,10 @@ pub fn window_host() -> (ShellWindowHost, WindowHostEvents) {
         ShellWindowHost {
             events: sender,
             window: window.clone(),
+            #[cfg(windows)]
+            fullscreen: Arc::new(Mutex::new(
+                flaxative_platform::fullscreen::FullscreenWindow::default(),
+            )),
         },
         WindowHostEvents {
             events: receiver,

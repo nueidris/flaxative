@@ -23,7 +23,7 @@ pub mod update;
 
 pub use enums::{
     ChannelType, EmbedType, ExplicitContentFilter, ForumLayout, ForumSortOrder, ForumTagSetting,
-    MessageType, MfaLevel, UserStatus, VerificationLevel,
+    MessageType, MfaLevel, PollResultsVisibility, UserStatus, VerificationLevel,
 };
 pub use enums::{
     FriendSourceFlags, GroupDmAddFlags, IncomingCallFlags, ProfilePrivacy, Theme, TimeFormat,
@@ -43,6 +43,7 @@ pub use models::{
     Attachment, AttachmentFlags, AuthToken, CallEligibility, CallRingRequest, Channel,
     ChannelFlags, CreateDmRequest, CreateSoundboardSoundRequest, EditMessageRequest, Embed,
     EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia, EmbedProvider, Endpoints, EntranceSound,
+    ExperimentAssignments, ExperimentAssignmentsResponse, SelfAssignableRolesAssignment,
     EntranceSoundLibrary, EntranceSoundPlay, EntranceSoundPlayRequest, EntranceSoundRenameRequest,
     EntranceSoundScope, EntranceSoundSelection, EntranceSoundSelectionRequest,
     EntranceSoundUploadRequest, FavoriteMeme, ForgotPasswordRequest, Gif, GifCategory, GifConfig,

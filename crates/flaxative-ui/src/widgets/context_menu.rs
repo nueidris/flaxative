@@ -33,6 +33,7 @@
 //! Nothing here knows what the menu is for: the message, channel, guild, user and voice
 //! participant menus are all built from it.
 
+use flaxative_core::theme_css::Part;
 use iced::advanced::text::{self as core_text, Paragraph as _};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
@@ -48,6 +49,8 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS, FONT_SANS_MEDIUM};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::inline_flow::measure_text;
 
 /// `.contextMenu { min-width: min(13rem, 100vw - 1.5rem) }`.
@@ -410,7 +413,7 @@ pub fn view<'a, Message: Clone + 'a>(
         offset += height;
     }
 
-    let mut cards = vec![card(rows)];
+    let mut cards = vec![card(Part::ContextMenu, rows)];
     let mut widths = vec![width];
     let mut open_row = None;
     if let Some((row, items)) = submenu {
@@ -422,7 +425,7 @@ pub fn view<'a, Message: Clone + 'a>(
                 plain_row(item, width, height)
             })
             .collect();
-        cards.push(card(rows));
+        cards.push(card(Part::Submenu, rows));
         widths.push(width);
         open_row = Some(row);
     }
@@ -817,12 +820,15 @@ fn mix(a: Color, b: Color, share: f32) -> Color {
 
 /// `.contextMenu`: the rows on a bordered card, as wide as it is given. The cursor over the
 /// card does not reach the backdrop under it.
-fn card<'a, Message: Clone + 'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+fn card<'a, Message: Clone + 'a>(
+    part: Part,
+    rows: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
     let card = container(Column::with_children(rows).width(Fill))
         .width(Fill)
         // `box-sizing: border-box`: the border is inside the card, around the padding.
         .padding(CARD_INSET)
-        .style(|theme: &Theme| {
+        .style(surface(part, |theme: &Theme| {
             let colors = theme.colors();
             // `--form-surface-background` is `--background-tertiary` in the dark theme.
             container::Style {
@@ -832,7 +838,8 @@ fn card<'a, Message: Clone + 'a>(rows: Vec<Element<'a, Message>>) -> Element<'a,
                     .color(colors.background_modifier_accent),
                 ..container::Style::default()
             }
-        });
+        }))
+        .on_glass(part, CARD_RADIUS);
     mouse_area(card)
         .interaction(mouse::Interaction::Idle)
         .into()

@@ -527,8 +527,12 @@ fn saved_media_modal_validation() {
         forward: Some(form),
         ..Default::default()
     };
-    forward::update(&mut actions_state, forward::Message::Toggle(common::DM_ADA));
-    let sent = forward::update(&mut actions_state, forward::Message::Send);
+    forward::update(
+        &mut actions_state,
+        forward::Message::Toggle(common::DM_ADA),
+        &app,
+    );
+    let sent = forward::update(&mut actions_state, forward::Message::Send, &app);
     assert_actions!(
         sent,
         [UserAction::ForwardAttachment {

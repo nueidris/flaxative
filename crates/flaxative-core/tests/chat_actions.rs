@@ -172,8 +172,8 @@ fn embed() -> Value {
 #[test]
 fn bar_items_own_vs_other_and_shift() {
     use MessageAction::{
-        AddReaction, CopyId, CopyLink, CreateThread, Delete, Edit, Forward, MarkUnread, More, Pin,
-        QuickReactions, Reply,
+        AddReaction, Bookmark, CopyId, CopyLink, CreateThread, Delete, Edit, Forward, MarkUnread,
+        More, Pin, QuickReactions, RemoveBookmark, Reply,
     };
     let mut app = app();
     load(
@@ -182,6 +182,7 @@ fn bar_items_own_vs_other_and_shift() {
         vec![
             message(M1, TEXT, ADA, json!({})),
             message(M2, TEXT, ME, json!({})),
+            message(M3, TEXT, ADA, json!({"type": 7})),
         ],
     );
 
@@ -203,8 +204,8 @@ fn bar_items_own_vs_other_and_shift() {
             .all(|item| item.enabled && item.reason.is_none())
     );
 
-    // Shift: the quick reactions hide; Copy ID, Copy link, Mark unread, Pin and (with Edit in
-    // the tail) Reply come first; Delete replaces More.
+    // Shift: the quick reactions hide; Copy ID, Copy link, Mark unread, Bookmark, Pin and
+    // Reply come first; Delete replaces More.
     let own = message_actions(&app, TEXT, M2, true);
     assert_eq!(
         bar(&own),
@@ -212,6 +213,7 @@ fn bar_items_own_vs_other_and_shift() {
             CopyId,
             CopyLink,
             MarkUnread,
+            Bookmark,
             Pin,
             Reply,
             AddReaction,
@@ -227,27 +229,51 @@ fn bar_items_own_vs_other_and_shift() {
             CopyId,
             CopyLink,
             MarkUnread,
+            Bookmark,
             Pin,
-            AddReaction,
             Reply,
+            AddReaction,
             Forward,
             Delete
         ]
     );
 
-    // Threads, once the guild has them.
+    // Threads, once the guild has them: after Pin under Shift and in the menu, not in the
+    // compact bar. A saved message offers to remove its bookmark.
     app.chat.threads.enabled.insert(GUILD);
+    app.apply(CoreEvent::Gateway(
+        GatewayEvent::from_dispatch(
+            "SAVED_MESSAGE_CREATE",
+            serde_json::to_value(message(M1, TEXT, ADA, json!({}))).expect("json"),
+        )
+        .expect("saved message create"),
+    ));
     let other = message_actions(&app, TEXT, M1, false);
     assert_eq!(
         bar(&other),
+        [QuickReactions(3), AddReaction, Reply, Forward, More]
+    );
+    assert!(menu(&other).concat().contains(&CreateThread));
+    assert_eq!(
+        bar(&message_actions(&app, TEXT, M1, true)),
         [
-            QuickReactions(3),
-            AddReaction,
-            Reply,
-            Forward,
+            CopyId,
+            CopyLink,
+            MarkUnread,
+            RemoveBookmark,
+            Pin,
             CreateThread,
-            More
+            Reply,
+            AddReaction,
+            Forward,
+            Delete
         ]
+    );
+
+    // A message no user wrote has no bookmark, pin, reply, edit or forward.
+    assert_eq!(
+        bar(&message_actions(&app, TEXT, M3, true)),
+        [CopyId, CopyLink, MarkUnread, AddReaction, Delete]
     );
 
     // Without MANAGE_MESSAGES somebody else's message keeps More under Shift.

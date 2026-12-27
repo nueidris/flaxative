@@ -6,6 +6,7 @@
 use flaxative_core::App;
 use flaxative_core::chat::search::{Suggestion, SuggestionKind};
 use flaxative_core::selectors::search_suggestions;
+use flaxative_core::theme_css::Part;
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, container, row, scrollable, space, svg, text};
 use iced::{Border, Center, Fill, Padding, Pixels};
@@ -15,7 +16,9 @@ use crate::Element;
 use crate::screens::main::status_popout::ellipsize_in;
 use crate::theme::fonts::{FONT_SANS, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::inline_flow::measure_text;
 
 /// The popout's width: the bar's (`--message-search-bar-width`, 15.25 rem), at least 380 px
@@ -135,7 +138,7 @@ pub fn view<'a>(sections: &[SectionModel], selected: Option<usize>) -> Element<'
     container(scrollable(list).style(palette::scrollable::default))
         .width(WIDTH)
         .max_height(MAX_HEIGHT)
-        .style(|theme: &Theme| {
+        .style(surface(Part::SearchPopout, |theme: &Theme| {
             let colors = theme.colors();
             // `.popoutContainer`: `--form-surface-background`, the lighter shadow in the
             // light theme (`MessageSearchBar.module.css:143-155`).
@@ -150,8 +153,8 @@ pub fn view<'a>(sections: &[SectionModel], selected: Option<usize>) -> Element<'
                 shadow: palette::popout_shadow(theme),
                 ..container::Style::default()
             }
-        })
-        .into()
+        }))
+        .on_glass(Part::SearchPopout, 8.0)
 }
 
 /// "Clear" with its trash icon, in the header's muted text, brighter when hovered.

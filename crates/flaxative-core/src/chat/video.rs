@@ -73,7 +73,8 @@ pub struct GifvPolicy {
     pub unfocused: bool,
 }
 
-/// GIFVs playing at once. With [`MAX_VIDEO_PLAYERS`], the playback runtime's limit (8).
+/// GIFVs playing at once. With [`MAX_VIDEO_PLAYERS`], the playback runtime's limit but for the
+/// one it keeps for the video behind the client.
 pub const MAX_GIFV_PLAYERS: usize = 4;
 /// The playback rates the rate button cycles through (`VIDEO_PLAYBACK_RATES`).
 pub const VIDEO_PLAYBACK_RATES: [f32; 4] = [1.0, 1.5, 2.0, 0.75];

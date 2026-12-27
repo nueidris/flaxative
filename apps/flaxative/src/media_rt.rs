@@ -215,15 +215,13 @@ impl MediaRuntime {
     fn len(&self) -> usize {
         self.players.len()
     }
-}
 
-impl Drop for MediaRuntime {
-    /// The runtime is going (the client quits, or its runtime task ends): the players still
-    /// open are dropped on a thread of their own. A player's drop waits for its threads,
-    /// up to `PLAYER_STOP_WAIT` while one closes its hardware decoder (#1389); this runs on
-    /// the runtime task's worker, which must not stall for that. `main` waits for the
-    /// players' threads before the process exits (`runtime::wait_for_gpu_threads`).
-    fn drop(&mut self) {
+    /// Closes every player: the client quits. The players still open are dropped on a thread
+    /// of their own. A player's drop waits for its threads, up to `PLAYER_STOP_WAIT` while one
+    /// closes its hardware decoder (#1389); this runs on the runtime task's worker, which must
+    /// not stall for that. `main` waits for the players' threads before the process exits
+    /// (`runtime::wait_for_gpu_threads`).
+    pub(crate) fn shutdown(&mut self) {
         let players: Vec<Player> = self
             .players
             .drain()
@@ -244,6 +242,13 @@ impl Drop for MediaRuntime {
             // The players go with the closure, here.
             tracing::warn!(%error, "cannot start a thread to close the video players");
         }
+    }
+}
+
+impl Drop for MediaRuntime {
+    /// For a runtime task that ends without the shutdown, and players opened after it.
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -724,6 +729,21 @@ mod tests {
             "the drop waited {:?}",
             started.elapsed()
         );
+        assert!(flaxative_media_playback::wait_for_players(
+            Duration::from_secs(30)
+        ));
+        assert!(closed.load(Ordering::SeqCst), "the player was closed");
+
+        // Quitting closes the players while the rest of the runtime still shuts down.
+        let (mut media, closed) = runtime_with_a_slow_player();
+        let started = Instant::now();
+        media.shutdown();
+        assert!(
+            started.elapsed() < quick,
+            "the shutdown waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(media.len(), 0);
         assert!(flaxative_media_playback::wait_for_players(
             Duration::from_secs(30)
         ));

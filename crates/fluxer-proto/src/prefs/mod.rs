@@ -4,12 +4,15 @@
 //!
 //! The client reads and writes only the picker fields: emoji, sticker and saved-media frecency
 //! and favourites (20–22), the skin tone (23), favourite GIFs (25), soundboard favourites (26)
-//! and `sanitize_urls` (82); and, one level down, seventeen members of the `accessibility`
+//! Favorite channels (40) and `sanitize_urls` (82); and, one level down, seventeen members
+//! of the `accessibility`
 //! block (1, [`accessibility`]) and the three of the `privacy` block (80, [`privacy`]), which
-//! are rewritten member by member the same way. Everything else in the snapshot belongs to other clients and must
-//! never be clobbered, so [`SyncedPreferences`] keeps the bytes it was decoded from and
-//! [`encode`](SyncedPreferences::encode) rewrites only the top-level fields whose value changed,
-//! copying every other field, known or not, byte for byte and in place. `encode(decode(x)) == x`.
+//! are rewritten member by member the same way. The `keybinds` block (111, [`KeybindSettings`])
+//! is read whole and changed one record at a time. Everything else in the snapshot belongs to
+//! other clients and must never be clobbered, so [`SyncedPreferences`] keeps the bytes it was
+//! decoded from and [`encode`](SyncedPreferences::encode) rewrites only the top-level fields
+//! whose value changed, copying every other field, known or not, byte for byte and in place.
+//! `encode(decode(x)) == x`.
 //!
 //! This is the same field-by-field merge the original does
 //! (`fluxer_app/src/features/user/state/SyncedPreferencesEngine.ts`, `replaceField`). The
@@ -23,6 +26,8 @@
 //! ```
 
 pub mod accessibility;
+mod favorites;
+mod keybinds;
 mod pickers;
 pub mod privacy;
 pub mod wire;
@@ -32,7 +37,15 @@ use base64::engine::general_purpose::{
     STANDARD, STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_INDIFFERENT,
 };
 
-pub use accessibility::{AccessibilityPrefs, AccessibilityValues, DmMessagePreviewMode, DmPreview};
+pub use accessibility::{
+    AccessibilityPrefs, AccessibilityValues, ChannelTypingIndicatorMode, ChannelTypingMode,
+    DmMessagePreviewMode, DmPreview,
+};
+pub use favorites::{
+    FavoriteCategory, FavoriteCategoryCollapse, FavoriteCategoryEdit, FavoriteChannel,
+    FavoriteChannelCategoryEdit, FavoriteChannelEdit, FavoriteChannelReorderEdit, FavoritesState,
+};
+pub use keybinds::{CustomKeybind, KeybindCombo, KeybindEdit, KeybindSettings};
 pub use pickers::{
     EmojiPickerState, FavoriteGifEntry, FavoriteGifMediaFormat, FavoriteGifSettings,
     MemesPickerState, StickerPickerState, UnknownFields, UsageStat,
@@ -72,13 +85,17 @@ const EMOJI: u32 = 23;
 const FAVORITE_GIFS: u32 = 25;
 /// `SyncedPreferences.soundboard_picker` (`SoundboardPickerState { favorite_sound_keys = 1 }`).
 const SOUNDBOARD_PICKER: u32 = 26;
+/// `SyncedPreferences.favorites` (Favorite channels, not bookmarks).
+const FAVORITES: u32 = 40;
 /// `SyncedPreferences.privacy` (`PrivacyPreferences`).
 const PRIVACY: u32 = 80;
 /// `SyncedPreferences.sanitize_urls`.
 const SANITIZE_URLS: u32 = 82;
+/// `SyncedPreferences.keybinds` (`KeybindSettings`).
+const KEYBINDS: u32 = 111;
 
 /// The top-level fields the client owns, in field-number order.
-const OWNED: [u32; 9] = [
+const OWNED: [u32; 11] = [
     ACCESSIBILITY,
     EMOJI_PICKER,
     STICKER_PICKER,
@@ -86,8 +103,10 @@ const OWNED: [u32; 9] = [
     EMOJI,
     FAVORITE_GIFS,
     SOUNDBOARD_PICKER,
+    FAVORITES,
     PRIVACY,
     SANITIZE_URLS,
+    KEYBINDS,
 ];
 
 /// A decoded `SyncedPreferences` snapshot: the picker fields, parsed, plus the snapshot's
@@ -108,12 +127,16 @@ pub struct SyncedPreferences {
     pub skin_tone: String,
     /// `favorite_gifs = 25`.
     pub favorite_gifs: FavoriteGifSettings,
+    /// Account-synced Favorite channel shortcuts and organization, field 40.
+    pub favorites: FavoritesState,
     /// `soundboard_picker.favorite_sound_keys` (26.1): favourite soundboard sounds (#92).
     pub soundboard_favorites: Vec<String>,
     /// `sanitize_urls = 82`: strip tracking parameters from links in sent messages.
     pub sanitize_urls: bool,
     /// `privacy = 80`.
     pub privacy: PrivacyPrefs,
+    /// `keybinds = 111`: the account's synced shortcuts, changed one record at a time.
+    pub keybinds: KeybindSettings,
     /// Unknown fields inside `emoji` (23).
     emoji_unknown: UnknownFields,
     /// Unknown fields inside `soundboard_picker` (26).
@@ -122,7 +145,7 @@ pub struct SyncedPreferences {
     raw: Vec<u8>,
     /// The encoding of each [`OWNED`] field as decoded; a field whose encoding still matches
     /// is copied from `raw` instead of being rewritten.
-    decoded: [Vec<u8>; 9],
+    decoded: [Vec<u8>; 11],
 }
 
 impl SyncedPreferences {
@@ -151,6 +174,7 @@ impl SyncedPreferences {
         // Every occurrence of a block, concatenated: protobuf merges them.
         let (mut accessibility, mut accessibility_present) = (Vec::new(), false);
         let mut privacy = Vec::new();
+        let mut keybinds = Vec::new();
         for field in wire::fields(&raw)? {
             match (field.number, field.value) {
                 (ACCESSIBILITY, WireValue::Len(bytes)) => {
@@ -158,6 +182,7 @@ impl SyncedPreferences {
                     accessibility_present = true;
                 }
                 (PRIVACY, WireValue::Len(bytes)) => privacy.extend_from_slice(bytes),
+                (KEYBINDS, WireValue::Len(bytes)) => keybinds.extend_from_slice(bytes),
                 (EMOJI_PICKER, WireValue::Len(bytes)) => prefs.emoji_picker.merge_from(bytes)?,
                 (STICKER_PICKER, WireValue::Len(bytes)) => {
                     prefs.sticker_picker.merge_from(bytes)?;
@@ -168,6 +193,7 @@ impl SyncedPreferences {
                     prefs.favorite_gifs.merge_from(bytes)?;
                 }
                 (SOUNDBOARD_PICKER, WireValue::Len(bytes)) => soundboard.merge_from(bytes)?,
+                (FAVORITES, WireValue::Len(bytes)) => prefs.favorites.merge_from(bytes)?,
                 (SANITIZE_URLS, WireValue::Varint(value)) => prefs.sanitize_urls = value != 0,
                 // Not ours, or ours with a wire type the schema does not give it: kept in
                 // `raw` and copied back unchanged.
@@ -176,6 +202,7 @@ impl SyncedPreferences {
         }
         prefs.accessibility = AccessibilityPrefs::from_bytes(accessibility, accessibility_present)?;
         prefs.privacy = PrivacyPrefs::from_bytes(privacy)?;
+        prefs.keybinds = KeybindSettings::from_bytes(keybinds);
         prefs.skin_tone = emoji.skin_tone;
         prefs.emoji_unknown = emoji.unknown;
         prefs.soundboard_favorites = soundboard.favorite_sound_keys;
@@ -245,7 +272,7 @@ impl SyncedPreferences {
     }
 
     /// Each [`OWNED`] field as this client writes it (tag included), empty when default.
-    fn owned_encodings(&self) -> [Vec<u8>; 9] {
+    fn owned_encodings(&self) -> [Vec<u8>; 11] {
         let message = |number: u32, encoded: Vec<u8>| {
             let mut out = Vec::new();
             wire::put_message_field(&mut out, number, &encoded);
@@ -269,8 +296,10 @@ impl SyncedPreferences {
             message(EMOJI, emoji.encode()),
             message(FAVORITE_GIFS, self.favorite_gifs.encode()),
             message(SOUNDBOARD_PICKER, soundboard.encode()),
+            message(FAVORITES, self.favorites.encode()),
             message(PRIVACY, self.privacy.to_bytes()),
             sanitize,
+            message(KEYBINDS, self.keybinds.to_bytes()),
         ]
     }
 }

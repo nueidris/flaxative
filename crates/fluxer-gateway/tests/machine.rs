@@ -454,6 +454,99 @@ fn resumed_dispatch_returns_to_ready() {
     assert_eq!(*m.state(), ready);
 }
 
+/// A machine that sent RESUME on a new socket and was given the clock (`t0`), as it asked.
+fn resuming_machine(t0: Instant) -> GatewayMachine {
+    let mut m = ready_machine();
+    m.handle(Input::SocketClosed(Some(1006)));
+    m.handle(Input::SocketOpen);
+    let out = m.handle(Input::Frame(hello()));
+    assert_eq!(scheduled(&out), vec![Duration::ZERO]);
+    let out = m.handle(Input::Tick(t0));
+    assert!(sent(&out).is_empty(), "only reads the clock: {out:?}");
+    assert_eq!(scheduled(&out), vec![Duration::from_secs(20)]);
+    m
+}
+
+#[test]
+fn an_unanswered_resume_identifies_afresh_after_20s() {
+    let t0 = Instant::now();
+    let mut m = resuming_machine(t0);
+    // Neither an early tick nor an acknowledged heartbeat moves the deadline.
+    m.handle(Input::Frame(Envelope::new(Opcode::HeartbeatAck, None)));
+    let out = m.handle(Input::Tick(t0 + Duration::from_millis(19_999)));
+    assert!(!has_reconnect(&out), "{out:?}");
+    assert_eq!(scheduled(&out), vec![Duration::from_millis(1)]);
+
+    let out = m.handle(Input::Tick(t0 + Duration::from_secs(20)));
+    let (resume, after, _) = reconnect(&out);
+    assert!(!resume);
+    // The second attempt since the session last worked: the backoff goes on.
+    assert!(
+        (Duration::from_secs(1)..=Duration::from_secs(2)).contains(&after),
+        "{after:?}"
+    );
+    m.handle(Input::SocketOpen);
+    let out = m.handle(Input::Frame(hello()));
+    assert_eq!(sent(&out)[0].op, Opcode::Identify);
+}
+
+#[test]
+fn a_replay_keeps_the_resume_alive_while_it_advances() {
+    let t0 = Instant::now();
+    let mut m = resuming_machine(t0);
+    m.handle(Input::Frame(dispatch(
+        "WEBHOOKS_UPDATE",
+        2,
+        json!({"id": "1"}),
+    )));
+    let restarted = t0 + Duration::from_secs(20);
+    let out = m.handle(Input::Tick(restarted));
+    assert!(!has_reconnect(&out), "{out:?}");
+
+    // A replay that stops half way is given up like one that never started.
+    let out = m.handle(Input::Tick(restarted + Duration::from_secs(20)));
+    assert!(!reconnect(&out).0);
+}
+
+#[test]
+fn a_resumed_session_has_no_deadline_and_keeps_its_first_heartbeat() {
+    let t0 = Instant::now();
+    let mut m = resuming_machine(t0);
+    m.handle(Input::Frame(dispatch("RESUMED", 2, json!({}))));
+
+    // The tick asked for the deadline finds nothing due.
+    let woken = t0 + Duration::from_secs(20);
+    let out = m.handle(Input::Tick(woken));
+    assert!(!has_reconnect(&out) && sent(&out).is_empty(), "{out:?}");
+    let first = woken + scheduled(&out)[0];
+    assert!(
+        (Duration::from_millis(33_000)..=Duration::from_millis(34_500)).contains(&(first - t0)),
+        "first heartbeat at {:?}",
+        first - t0
+    );
+    let out = m.handle(Input::Tick(first));
+    assert_eq!(sent(&out), vec![&Envelope::heartbeat(Some(2))]);
+}
+
+#[test]
+fn a_missing_ack_while_resuming_keeps_the_session() {
+    let mut hello = hello();
+    hello.d = Some(json!({"heartbeat_interval": 1_000}));
+    let mut m = ready_machine();
+    m.handle(Input::SocketClosed(Some(1006)));
+    m.handle(Input::SocketOpen);
+    m.handle(Input::Frame(hello));
+    let t0 = Instant::now();
+    m.handle(Input::Tick(t0));
+    let out = m.handle(Input::Tick(t0 + Duration::from_secs(1)));
+    assert_eq!(sent(&out), vec![&Envelope::heartbeat(Some(1))]);
+    let out = m.handle(Input::Tick(t0 + Duration::from_secs(16)));
+    assert!(
+        reconnect(&out).0,
+        "a dead socket says nothing of the session"
+    );
+}
+
 #[test]
 fn ready_dispatch_is_delivered_with_its_seq() {
     let mut m = machine();

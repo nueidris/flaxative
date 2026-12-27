@@ -153,7 +153,7 @@ settings page is `screens/settings/voice_video/` (screenshot `settings_voice`); 
 | Voice settings | `inputDeviceId`, `outputDeviceId` | done | "Input device", "Output device"; the default device is marked |
 | Voice settings | `videoDeviceId` | done | `VoiceSettings::video_device`, chosen in Settings → Voice & video and the camera menu (Camera 14, 15) |
 | Voice settings | `inputVolume`, `outputVolume` (0–200) | done | |
-| Voice settings | `echoCancellation` | done | Partial: the switch is stored and part of the capture configuration, but the audio stack has no echo canceller yet (spec Q3, #90) |
+| Voice settings | `echoCancellation` | done | Partial: the audio stack has no echo canceller yet (spec Q3, #90), so the switch is shown disabled and marked unavailable; a stored choice is kept, but does not hold back the stereo microphone |
 | Voice settings | `autoGainControl` | done | |
 | Voice settings | `noiseSuppressionBackendPrefV1` | done | Partial: only RNNoise and none run; the other backends fall back to RNNoise (spec Q4, #91) |
 | Voice settings | `stereoMicrophonePrefV1` | done | |

@@ -136,6 +136,17 @@ fn tooltip_over_a_picture_names_who_reacted() {
         }
     }
     let (pill, entered) = found.expect("the partyparrot pill is on screen under the picture");
+    let right = harness.event(&mut frame, pill,
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+    assert!(matches!(right.as_slice(), [Message::Messages(messages::Message::Reactions {
+        event: reactions::Message::Context(PARROT, _), ..
+    })]), "one custom menu, no row menu or reaction toggle: {right:?}");
+    let mut probe = Local::default();
+    for event in right {
+        assert!(main::update(&mut probe, event, &app).is_empty());
+    }
+    assert!(matches!(probe.account.menus.open.map(|o| o.target),
+        Some(main::menus::Target::Reaction(_))));
     let tree = frame.into_tree();
 
     // Hovering the pill plays its emoji.
@@ -295,6 +306,53 @@ fn tooltip_over_a_picture_names_who_reacted() {
     ));
     drop(frame);
     assert!(update_all(&mut local, &mut app, published).is_empty());
+}
+
+#[test]
+fn reaction_menu_rechecks_identity_and_membership() {
+    use main::menus::{self, Message as Menu, Target};
+    use flaxative_core::{Auth, IdKind, UserAction};
+    let mut app = app_with_history(vec![picture_message()]);
+    app.chat.expressions.guild_emojis.clear();
+    let open = |app: &App| {
+        let mut local = Local::default();
+        let event = Message::Messages(messages::Message::Reactions {
+            message: Snowflake(PICTURE),
+            event: reactions::Message::Context(PARROT, Point::ORIGIN),
+        });
+        assert!(main::update(&mut local, event, app).is_empty());
+        let Target::Reaction(target) = local.account.menus.open.as_ref().unwrap().target
+            else { panic!("expected emoji menu") };
+        (local, target)
+    };
+    let instance = app.session.instance.to_string();
+    let (mut local, target) = open(&app);
+    let model = menus::model(&app, Target::Reaction(target));
+    assert!(matches!(menus::action_at(&model, 0, None),
+        Some((_, UserAction::CopyId(IdKind::Emoji, PARROT)))));
+    assert!(matches!(menus::action_at(&model, 1, None),
+        Some((_, UserAction::CopyEmojiUrl(PARROT, true)))));
+    assert_eq!(model.groups[0].len(), 2);
+    let pick = |target, key: &'static str| Message::Menus(
+        Menu::PickEmoji(target, instance.clone(), key.into()));
+    // A generic stale row index cannot bypass the scoped reaction action.
+    assert!(main::update(&mut local, Message::Menus(Menu::Pick(0)), &app).is_empty());
+    assert!(main::update(&mut local, pick(target, "emoji-add"), &app).is_empty());
+
+    app.chat.expressions.guild_emojis.insert(common::GUILD, vec![
+        serde_json::from_value(json!({"id": PARROT.to_string(), "name": "partyparrot",
+            "animated": true})).unwrap()
+    ]);
+    app.chat.expressions.favorite_emojis.clear();
+    let (mut local, target) = open(&app);
+    assert!(matches!(main::update(&mut local, pick(target, "emoji-add"), &app).as_slice(),
+        [UserAction::ToggleFavoriteEmoji(_)]));
+    let (mut local, target) = open(&app);
+    app.chat.expressions.guild_emojis.clear();
+    assert!(main::update(&mut local, pick(target, "emoji-add"), &app).is_empty());
+    let (mut local, target) = open(&app);
+    app.session.auth = Auth::LoggedOut { error: None };
+    assert!(main::update(&mut local, pick(target, "emoji-id"), &app).is_empty());
 }
 
 #[test]

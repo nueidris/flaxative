@@ -7,6 +7,7 @@
 use flaxative_core::chat::autocomplete::{
     AutocompleteItem, AutocompleteModel, AutocompleteSection, SectionKind,
 };
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, Auth};
 use fluxer_proto::Snowflake;
 use iced::widget::{Column, button, container, image, row, scrollable, space, svg, text};
@@ -19,8 +20,10 @@ use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
+use crate::theme::skin::surface;
 use crate::widgets::avatar;
 use crate::widgets::emoji::{self, EmojiImages, EmojiRef};
+use crate::widgets::glass::OnGlass as _;
 
 /// `.scroller { max-height: 30.625rem }`.
 pub const MAX_HEIGHT: f32 = 490.0;
@@ -242,7 +245,7 @@ pub fn view<'a, Message: Clone + 'a>(
     container(scrollable(list).height(iced::Length::Shrink))
         .max_height(MAX_HEIGHT)
         .width(Fill)
-        .style(|theme: &Theme| {
+        .style(surface(Part::Autocomplete, |theme: &Theme| {
             let colors = theme.colors();
             container::Style {
                 background: Some(colors.background_primary.into()),
@@ -256,8 +259,8 @@ pub fn view<'a, Message: Clone + 'a>(
                 },
                 ..container::Style::default()
             }
-        })
-        .into()
+        }))
+        .on_glass(Part::Autocomplete, 8.0)
 }
 
 fn section_heading<'a, Message: 'a>(title: &str) -> Element<'a, Message> {

@@ -6,6 +6,7 @@
 use flaxative_core::media_urls::default_avatar_index;
 use flaxative_core::selectors::composer::Slowmode;
 use flaxative_core::selectors::members::display_name;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, Avatar, typing_users};
 use fluxer_proto::Snowflake;
 use iced::widget::tooltip::Position;
@@ -14,10 +15,12 @@ use iced::{Center, Fill, Padding, Pixels};
 
 use crate::Element;
 use crate::screens::main::media;
+use crate::screens::main::threads::notices;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_MEDIUM;
 use crate::theme::icons::{self, IconName};
 use crate::widgets::avatar;
+use crate::widgets::panel::boxed;
 use crate::widgets::tooltip::tooltip_for;
 
 /// `--composer-status-row-height`: 1.5 rem.
@@ -26,6 +29,37 @@ pub const HEIGHT: f32 = 24.0;
 const LINE_HEIGHT: f32 = 18.0;
 /// The typing text (`--message-typing-text-font-size`).
 const TYPING_TEXT_SIZE: f32 = 11.0;
+
+/// How high the rail is: [`HEIGHT`], and the box a theme draws round the typing line.
+///
+/// The CSS box belongs inside the status row. Its vertical padding is reserved even while
+/// nobody types, so typing never moves the composer or the last message.
+#[must_use]
+pub fn rail_height() -> f32 {
+    let Some(skin) = crate::theme::view_theme().skin() else {
+        return HEIGHT;
+    };
+    let [top, _, bottom, _] = skin.padding(Part::TypingSlot);
+    let line = skin.line(Part::TypingSlot);
+    HEIGHT + top.unwrap_or_default() + bottom.unwrap_or_default() + 2.0 * line
+}
+
+/// The space a theme leaves between the messages panel and the composer's box in `channel`.
+///
+/// The rail is then the end of the messages panel, which the list keeps free, and the space
+/// is under the rail. So the typing line is over neither the last message nor the panel's
+/// edge, however small the space is.
+#[must_use]
+pub fn panel_gap(app: &App, channel: Snowflake) -> Option<f32> {
+    crate::theme::view_theme()
+        .skin()
+        .and_then(|skin| skin.gaps(Part::Chat).1)
+        .filter(|_| {
+            // A barrier has no status rail, and a thread's notice is over it.
+            super::barrier::model(app, channel).is_none() && notices::model(app, channel).is_none()
+        })
+}
+
 /// `.label { font-size: 0.75rem; line-height: 1rem }`, the clock 12 px.
 const SLOWMODE_TEXT_SIZE: f32 = 12.0;
 const CLOCK_SIZE: f32 = 12.0;
@@ -230,7 +264,7 @@ fn avatar_stack<'a, Message: 'a>(
     Some(stack.into())
 }
 
-/// The rail: `typing` on the left, `slowmode` on the right, [`HEIGHT`] high, `inset` from
+/// The rail: `typing` on the left, `slowmode` on the right, at least [`HEIGHT`] high, `inset` from
 /// the sides of the composer box.
 pub fn view<'a, Message: 'a>(
     typing: Option<&str>,
@@ -248,7 +282,9 @@ pub fn view_with_avatars<'a, Message: 'a>(
     slowmode: Option<&SlowmodeView>,
     inset: f32,
 ) -> Element<'a, Message> {
+    let line_shown = typing.is_some();
     let line = text(typing.unwrap_or_default().to_owned())
+        .font(FONT_SANS_MEDIUM)
         .size(TYPING_TEXT_SIZE)
         .line_height(Pixels(LINE_HEIGHT))
         .wrapping(text::Wrapping::None)
@@ -261,7 +297,12 @@ pub fn view_with_avatars<'a, Message: 'a>(
         .push(line)
         .spacing(TYPING_AVATAR_GAP)
         .align_y(Center);
-    let mut rail = row![container(typing).width(Fill)].align_y(Center);
+    let typing: Element<'a, Message> = if line_shown {
+        boxed(Part::TypingSlot, typing)
+    } else {
+        typing.into()
+    };
+    let mut rail = row![container(typing).width(Fill).clip(true)].align_y(Center);
     if let Some(slowmode) = slowmode {
         let active = slowmode.active;
         let color = move |theme: &Theme| {
@@ -289,13 +330,14 @@ pub fn view_with_avatars<'a, Message: 'a>(
         ]
         .spacing(SLOWMODE_GAP)
         .align_y(Center);
+        let indicator = boxed(Part::SlowmodeSlot, indicator);
         rail = rail.push(tooltip_for(indicator, &slowmode.tooltip, Position::Top));
     } else {
         rail = rail.push(space().width(0));
     }
     container(rail)
         .width(Fill)
-        .height(HEIGHT)
+        .height(rail_height())
         .align_y(Center)
         .padding(Padding {
             top: 0.0,

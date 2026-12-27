@@ -133,7 +133,7 @@ fn profile_fetches(effects: &[Effect]) -> Vec<(Snowflake, Option<Snowflake>)> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Api {
-                req: ApiRequest::FetchProfile { user_id, guild_id },
+                req: ApiRequest::FetchCachedProfile { user_id, guild_id },
                 ..
             } => Some((*user_id, *guild_id)),
             _ => None,

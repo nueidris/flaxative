@@ -44,6 +44,7 @@ use crate::theme::fonts::{FONT_SANS, FONT_SANS_BOLD, FONT_SANS_MEDIUM, FONT_SANS
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
 use crate::widgets::emoji_text;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::{avatar, badge, tooltip};
 
 /// The search field's widget id: it takes the keyboard focus when the switcher opens.
@@ -415,10 +416,8 @@ pub fn over<'a, M: Clone + 'a>(
     let card = view(&model, app, media).map(on);
     let backdrop = opaque(
         mouse_area(
-            container(space().width(Fill).height(Fill)).style(|_: &Theme| container::Style {
-                background: Some(crate::widgets::modal::BACKDROP.into()),
-                ..container::Style::default()
-            }),
+            container(space().width(Fill).height(Fill))
+                .style(crate::widgets::modal::backdrop_style),
         )
         .on_press(close),
     );
@@ -500,23 +499,26 @@ pub fn view<'a>(
     container(card)
         .max_width(WIDTH)
         .clip(true)
-        .style(|theme: &Theme| {
-            let colors = theme.colors();
-            container::Style {
-                background: Some(colors.background_secondary.into()),
-                text_color: Some(colors.text_primary),
-                border: border::rounded(RADIUS)
-                    .width(1.0)
-                    .color(colors.background_header_secondary),
-                shadow: Shadow {
-                    color: palette::shadow(0.3),
-                    offset: Vector::new(0.0, 12.0),
-                    blur_radius: 32.0,
-                },
-                ..container::Style::default()
-            }
-        })
-        .into()
+        .style(crate::theme::skin::surface(
+            flaxative_core::theme_css::Part::Modal,
+            |theme: &Theme| {
+                let colors = theme.colors();
+                container::Style {
+                    background: Some(colors.background_secondary.into()),
+                    text_color: Some(colors.text_primary),
+                    border: border::rounded(RADIUS)
+                        .width(1.0)
+                        .color(colors.background_header_secondary),
+                    shadow: Shadow {
+                        color: palette::shadow(0.3),
+                        offset: Vector::new(0.0, 12.0),
+                        blur_radius: 32.0,
+                    },
+                    ..container::Style::default()
+                }
+            },
+        ))
+        .on_glass(flaxative_core::theme_css::Part::Modal, RADIUS)
 }
 
 fn muted(theme: &Theme) -> text::Style {

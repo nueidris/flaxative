@@ -116,6 +116,8 @@ pub struct ShellSettings {
     pub portal_consent: PortalConsent,
     /// "Let companion apps control your voice" (new, spec §11). Off by default.
     pub status_api_control: bool,
+    /// "Disable built-ins" of Settings → Keybinds: only the user's own shortcuts work.
+    pub disable_builtin_keybinds: bool,
 }
 
 impl Default for ShellSettings {
@@ -134,6 +136,7 @@ impl Default for ShellSettings {
             direct_input: false,
             portal_consent: PortalConsent::Unset,
             status_api_control: false,
+            disable_builtin_keybinds: false,
         }
     }
 }
@@ -155,11 +158,12 @@ pub enum ShellSettingKey {
     DirectInput,
     PortalConsent,
     StatusApiControl,
+    DisableBuiltinKeybinds,
 }
 
 impl ShellSettingKey {
     /// Every setting, in the order of the settings file.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ShowTrayIcon,
         Self::ColoredTrayIcon,
         Self::DarkTaskbarBadge,
@@ -173,6 +177,7 @@ impl ShellSettingKey {
         Self::DirectInput,
         Self::PortalConsent,
         Self::StatusApiControl,
+        Self::DisableBuiltinKeybinds,
     ];
 
     /// The setting's name in the `[shell]` table.
@@ -193,6 +198,7 @@ impl ShellSettingKey {
             Self::DirectInput => "direct_input",
             Self::PortalConsent => "portal_consent",
             Self::StatusApiControl => "status_api_control",
+            Self::DisableBuiltinKeybinds => "disable_builtin_keybinds",
         }
     }
 
@@ -220,6 +226,7 @@ pub enum ShellSettingChange {
     DirectInput(bool),
     PortalConsent(PortalConsent),
     StatusApiControl(bool),
+    DisableBuiltinKeybinds(bool),
 }
 
 impl ShellSettingChange {
@@ -240,6 +247,7 @@ impl ShellSettingChange {
             Self::DirectInput(_) => ShellSettingKey::DirectInput,
             Self::PortalConsent(_) => ShellSettingKey::PortalConsent,
             Self::StatusApiControl(_) => ShellSettingKey::StatusApiControl,
+            Self::DisableBuiltinKeybinds(_) => ShellSettingKey::DisableBuiltinKeybinds,
         }
     }
 
@@ -259,6 +267,7 @@ impl ShellSettingChange {
             ShellSettingKey::UnreadBadge => Self::UnreadBadge(on),
             ShellSettingKey::DirectInput => Self::DirectInput(on),
             ShellSettingKey::StatusApiControl => Self::StatusApiControl(on),
+            ShellSettingKey::DisableBuiltinKeybinds => Self::DisableBuiltinKeybinds(on),
             ShellSettingKey::InputHook | ShellSettingKey::PortalConsent => return None,
         })
     }
@@ -289,6 +298,7 @@ impl ShellSettings {
             ShellSettingChange::DirectInput(on) => self.direct_input = on,
             ShellSettingChange::PortalConsent(consent) => self.portal_consent = consent,
             ShellSettingChange::StatusApiControl(on) => self.status_api_control = on,
+            ShellSettingChange::DisableBuiltinKeybinds(on) => self.disable_builtin_keybinds = on,
         }
     }
 
@@ -327,6 +337,9 @@ impl ShellSettings {
             ShellSettingKey::DirectInput => StoredValue::Bool(self.direct_input),
             ShellSettingKey::PortalConsent => text(self.portal_consent.as_str()),
             ShellSettingKey::StatusApiControl => StoredValue::Bool(self.status_api_control),
+            ShellSettingKey::DisableBuiltinKeybinds => {
+                StoredValue::Bool(self.disable_builtin_keybinds)
+            }
         }
     }
 
@@ -468,6 +481,11 @@ impl StoredNotificationSounds {
     /// Stores `value` under this name.
     pub fn set(&mut self, name: impl Into<String>, value: StoredValue) {
         self.entries.insert(name.into(), value);
+    }
+
+    /// Removes the value stored under this name.
+    pub fn remove(&mut self, name: &str) {
+        self.entries.remove(name);
     }
 
     /// Every entry, by name, for the `[notifications.sounds]` table.

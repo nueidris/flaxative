@@ -1,7 +1,7 @@
 //! Bookmarks ("saved messages") and recent mentions
 //! (`api/user/controllers/UserContentController.ts`).
 
-use fluxer_proto::models::{MentionsQuery, SaveMessageRequest, SavedMessage};
+use fluxer_proto::models::{MentionsQuery, SaveMessageRequest, SavedMessage, SavedState};
 use fluxer_proto::{Message, Snowflake};
 use reqwest::Method;
 
@@ -22,6 +22,18 @@ impl ApiClient {
         if let Some(before) = before {
             request = request.query(&[("before", before.to_string())]);
         }
+        self.execute_json(request, Retry::Once).await
+    }
+
+    /// `GET /channels/{channel}/messages/{message}?with_saved=true`: whether the user has
+    /// bookmarked this message.
+    pub async fn saved_state(&self, channel: Snowflake, message: Snowflake) -> Result<SavedState> {
+        let request = self
+            .request(
+                Method::GET,
+                self.api_url(&format!("/channels/{channel}/messages/{message}")),
+            )
+            .query(&[("with_saved", "true")]);
         self.execute_json(request, Retry::Once).await
     }
 

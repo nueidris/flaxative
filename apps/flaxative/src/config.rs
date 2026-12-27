@@ -89,6 +89,9 @@ pub struct Config {
     /// `--no-games`: no game detection for this run (Game activity spec §6.5); the settings
     /// say so (`Reason::Off`).
     pub no_games: bool,
+    /// `--no-custom-theme`: the user's CSS theme is not worn for this run, so that one which
+    /// makes the client unusable can be turned off or removed in the settings.
+    pub no_custom_theme: bool,
 }
 
 /// The command line or the environment cannot be used.
@@ -199,6 +202,9 @@ struct Args {
     /// Detect no games for this run
     #[arg(long)]
     no_games: bool,
+    /// Leave the custom CSS theme off for this run
+    #[arg(long)]
+    no_custom_theme: bool,
     /// A fluxer:// or flaxative:// link, as the desktop passes it
     #[arg(value_name = "LINK", hide = true)]
     link: Option<String>,
@@ -286,6 +292,7 @@ impl Config {
                 .unwrap_or_default(),
             no_overlay: args.no_overlay,
             no_games: args.no_games,
+            no_custom_theme: args.no_custom_theme,
         })
     }
 
@@ -618,6 +625,13 @@ mod tests {
     fn no_games_option() {
         assert!(!parse(&[]).expect("config").no_games);
         assert!(parse(&["--no-games"]).expect("config").no_games);
+    }
+
+    #[test]
+    fn no_custom_theme_option() {
+        assert!(!parse(&[]).expect("config").no_custom_theme);
+        let config = parse(&["--no-custom-theme"]).expect("config");
+        assert!(config.no_custom_theme);
     }
 
     #[test]

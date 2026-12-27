@@ -321,7 +321,7 @@ pub fn frame<'a, M: 'a>(picture: Option<Handle>) -> Element<'a, M> {
             .content_fit(ContentFit::Cover)
             .width(PREVIEW_WIDTH)
             .height(PREVIEW_HEIGHT)
-            .border_radius(RADIUS)
+            .border_radius(crate::theme::view_corner(RADIUS))
             .into(),
         None => space().width(PREVIEW_WIDTH).height(PREVIEW_HEIGHT).into(),
     };

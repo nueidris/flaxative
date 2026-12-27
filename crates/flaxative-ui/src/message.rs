@@ -20,6 +20,16 @@ pub enum UiMessage {
     /// Something done to the accounts themselves (a rail click, the Accounts tab), sent to
     /// the runtime as `ClientEvent::Client` (multi-instance plan Task 19).
     Client(ClientAction),
+    /// Start the native tab target picker, subject to the shipped tab limit.
+    DesktopTabNew,
+    /// Open or dismiss a saved location's compact actions menu.
+    DesktopTabMenu(Option<(u64, iced::Point)>),
+    /// A location-tab context-menu action, with the menu dismissed first.
+    DesktopTabMenuAction(flaxative_core::desktop_tabs::DesktopTabAction),
+    /// Open or dismiss a saved tab group's compact actions menu.
+    DesktopTabGroupMenu(Option<(u64, iced::Point)>),
+    /// A tab-group context-menu action, with the menu dismissed first.
+    DesktopTabGroupMenuAction(flaxative_core::desktop_tabs::DesktopTabAction),
     /// The login screen's "Remove this account" of a signed-out account and its confirm
     /// (review of #1455, finding 1): `Remove` asks ([`crate::app::Local::removing_account`]),
     /// `CancelRemove` gives it up, `ConfirmRemove` sends `ClientAction::Remove`.
@@ -86,6 +96,8 @@ pub enum UiMessage {
     ActivityTick,
     /// A code block was highlighted in the background (#539): the screen is drawn again.
     Highlighted,
+    /// A new/removed video wallpaper frame; the draw reads its newest bus generation directly.
+    WallpaperFrame,
     /// A frame of the display while an animation plays: the animation clock.
     Tick(std::time::Instant),
     /// The runtime asks for this text on the clipboard (`Effect::Clipboard`; "Copy Text",

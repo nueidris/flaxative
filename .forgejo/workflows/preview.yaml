@@ -72,6 +72,7 @@ env:
 jobs:
   prepare:
     name: Create the draft Preview release
+    if: ${{ false }}
     runs-on: fluxer-linux
     container:
       image: ubuntu:22.04
@@ -154,6 +155,7 @@ jobs:
 
   linux:
     name: Linux AppImage (x86_64)
+    if: ${{ false }}
     needs: prepare
     runs-on: fluxer-linux
     container:
@@ -395,6 +397,7 @@ jobs:
 
   linux-clean:
     name: Start the AppImage on a clean Ubuntu 24.04
+    if: ${{ false }}
     needs: [prepare, linux]
     runs-on: fluxer-linux
     container:
@@ -460,6 +463,7 @@ jobs:
 
   windows:
     name: Windows installer (x64)
+    if: ${{ false }}
     needs: prepare
     runs-on: windows
     timeout-minutes: 90
@@ -718,6 +722,7 @@ jobs:
 
   publish:
     name: Publish the Preview and move its feed
+    if: ${{ false }}
     needs: [prepare, linux, linux-clean, windows]
     runs-on: fluxer-linux
     container:

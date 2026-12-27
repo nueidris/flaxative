@@ -21,6 +21,8 @@ regex.workspace = true
 secrecy.workspace = true
 # The single-instance channel's messages (Desktop shell Task 10).
 serde_json.workspace = true
+sha2.workspace = true
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true

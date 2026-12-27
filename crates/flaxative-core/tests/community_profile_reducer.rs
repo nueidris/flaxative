@@ -10,8 +10,9 @@ use flaxative_core::admin::{AdminAction, MemberAction};
 use flaxative_core::chat::port::FileRef;
 use flaxative_core::event::SettingsTab;
 use flaxative_core::profile_edit::community::{
-    AssetChoice, AssetMode, COMMUNITY_PROFILE_UPDATED, CommunityDraft, CommunityEdit,
-    CommunityField, CommunityFieldErrors, CommunityLoad, ProfileScope,
+    AssetChoice, AssetMode, COMMUNITY_AVATAR_NOT_CHANGED, COMMUNITY_PROFILE_UPDATED,
+    CommunityDraft, CommunityEdit, CommunityField, CommunityFieldErrors, CommunityLoad,
+    ProfileScope,
 };
 use flaxative_core::profile_edit::{self, ImageNotice, ImageSlot, ProfileAction, ProfileField};
 use flaxative_core::{
@@ -984,21 +985,165 @@ fn rights_come_from_the_inputs() {
     cedit(&mut app, CommunityField::Nick("New".to_owned()));
     assert_eq!(cform(&app).draft.nick, "New");
 
-    // Without per-community profiles: the four fields the server would drop do not move,
-    // the modes do.
+    // Without per-community profiles: the three fields the server would drop do not move,
+    // the avatar and the modes do.
+    let mut app = loaded_free();
+    cedit(&mut app, CommunityField::Bio("Bio".to_owned()));
+    cedit(&mut app, CommunityField::AccentColor(Some(0x00ff_0000)));
+    cedit(&mut app, CommunityField::Banner(png(4)));
+    assert_eq!(cform(&app).draft, usual_draft());
+    cedit(&mut app, CommunityField::Avatar(png(3)));
+    assert_eq!(
+        cform(&app).draft.avatar,
+        AssetChoice::Custom(ImageValue::Picked(png(3)))
+    );
+    cedit(&mut app, CommunityField::AvatarMode(AssetMode::Unset));
+    assert_eq!(cform(&app).draft.avatar, AssetChoice::Unset);
+}
+
+/// [`loaded`] on an instance without per-community profiles.
+fn loaded_free() -> App {
     let mut app = support::app();
     limits(&mut app, false, 10 * MIB);
     open_tab(&mut app);
     select(&mut app, ProfileScope::Community(GUILD));
     let answer = usual_answer(&app, GUILD);
     app.apply(answer);
-    cedit(&mut app, CommunityField::Bio("Bio".to_owned()));
-    cedit(&mut app, CommunityField::AccentColor(Some(0x00ff_0000)));
-    cedit(&mut app, CommunityField::Avatar(png(3)));
-    cedit(&mut app, CommunityField::Banner(png(4)));
+    app
+}
+
+#[test]
+fn a_free_static_avatar_saves_on_the_servers_hash() {
+    let mut app = loaded_free();
+    let global = app.profile_edit.form.clone();
+    let user_avatar = me(&app).avatar.clone();
+    cedit(&mut app, CommunityField::Avatar(png(5)));
+    let effects = app.apply(profile(ProfileAction::Save));
+    assert!(sent(&effects).is_empty(), "the global profile is not sent");
+    let save = only_member_save(&effects);
+    assert_eq!(save.guild_id, GUILD);
+    assert_eq!(save.avatar.map(|file| file.id), Some(5));
+    assert!(save.patch.is_empty());
+    let answer = member(&app, &json!({ "nick": "Nick", "avatar": "bbbb2222" }));
+    app.apply(saved_event(GUILD, answer));
+    let hash = AssetChoice::Custom(ImageValue::Server(Some("bbbb2222".to_owned())));
+    assert_eq!(cform(&app).draft.avatar, hash);
+    assert_eq!(community(&app).errors, CommunityFieldErrors::default());
+    assert_eq!(app.admin.toast.as_deref(), Some(COMMUNITY_PROFILE_UPDATED));
+    assert_eq!(app.profile_edit.form, global);
+    assert_eq!(me(&app).avatar, user_avatar);
+}
+
+#[test]
+fn an_avatar_the_server_dropped_is_rolled_back_and_said() {
+    // An older instance answers 200 with the member's old avatar, or with none.
+    for returned in [
+        json!({ "nick": "New", "avatar": "aaaa1111" }),
+        json!({ "nick": "New" }),
+    ] {
+        let mut app = loaded_free();
+        cedit(&mut app, CommunityField::Avatar(png(5)));
+        cedit(&mut app, CommunityField::Nick("New".to_owned()));
+        only_member_save(&app.apply(profile(ProfileAction::Save)));
+        let toasts = app.admin.toasts;
+        let answer = member(&app, &returned);
+        let effects = app.apply(saved_event(GUILD, answer.clone()));
+        assert!(member_saves(&effects).is_empty(), "nothing is sent again");
+        let form = cform(&app);
+        let expected = returned
+            .get("avatar")
+            .map_or(AssetChoice::Inherit, |_| usual_draft().avatar);
+        assert_eq!(form.server.avatar, expected);
+        assert_eq!(form.draft.avatar, expected, "rolled back");
+        assert_eq!(form.draft.nick, "New", "the rest was saved");
+        assert!(!profile_edit::community::draft::dirty(form));
+        assert_eq!(
+            community(&app).errors.avatar.as_deref(),
+            Some(COMMUNITY_AVATAR_NOT_CHANGED)
+        );
+        assert_eq!(
+            app.admin.toast.as_deref(),
+            Some(COMMUNITY_AVATAR_NOT_CHANGED)
+        );
+        assert_eq!(app.admin.toasts, toasts + 1, "one toast");
+        // The next member update is followed, not taken for this save's echo.
+        let effects = app.apply(member_update(GUILD, answer));
+        assert_eq!(fetches(&effects).len(), 1);
+        // Another choice clears the message.
+        cedit(&mut app, CommunityField::AvatarMode(AssetMode::Unset));
+        assert_eq!(community(&app).errors.avatar, None);
+    }
+
+    // With per-community profiles the same hash is the same picture sent again.
+    let mut app = loaded();
+    cedit(&mut app, CommunityField::Avatar(png(5)));
+    only_member_save(&app.apply(profile(ProfileAction::Save)));
+    let answer = member(&app, &usual_member());
+    app.apply(saved_event(GUILD, answer));
+    assert_eq!(community(&app).errors.avatar, None);
+    assert_eq!(app.admin.toast.as_deref(), Some(COMMUNITY_PROFILE_UPDATED));
+}
+
+#[test]
+fn a_refused_avatar_keeps_the_draft_and_says_why() {
+    let picked = AssetChoice::Custom(ImageValue::Picked(png(5)));
+    // 400 on `avatar`: under it.
+    let mut app = loaded_free();
+    cedit(&mut app, CommunityField::Avatar(png(5)));
+    let id = only_member_save(&app.apply(profile(ProfileAction::Save))).id;
+    let effects = app.apply(fail(
+        id,
+        CoreError::Invalid {
+            message: "Invalid Form Body".to_owned(),
+            fields: vec![ApiFieldError {
+                path: "avatar".to_owned(),
+                code: Some("ANIMATED_AVATARS_REQUIRE_PREMIUM".to_owned()),
+                message: "Animated avatars require Premium.".to_owned(),
+            }],
+        },
+    ));
+    assert!(member_saves(&effects).is_empty(), "no retry");
+    assert_eq!(
+        community(&app).errors.avatar.as_deref(),
+        Some("Animated avatars require Premium.")
+    );
+    assert_eq!(cform(&app).draft.avatar, picked);
+    assert_eq!(cform(&app).server, usual_draft());
+
+    // 403: in the bar. "Reset" puts the server's avatar back.
+    let id = only_member_save(&app.apply(profile(ProfileAction::Save))).id;
+    let refusal = CoreError::Http {
+        status: 403,
+        code: Some("PROFILE_EMAIL_VERIFICATION_REQUIRED".to_owned()),
+        message: "Email verification is required for this action.".to_owned(),
+    };
+    let text = profile_edit::refusal_text(&refusal);
+    let effects = app.apply(fail(id, refusal));
+    assert!(member_saves(&effects).is_empty(), "no retry");
+    assert_eq!(cform(&app).error.as_deref(), Some(text.as_str()));
+    assert_eq!(cform(&app).draft.avatar, picked);
+    app.apply(profile(ProfileAction::Reset));
     assert_eq!(cform(&app).draft, usual_draft());
-    cedit(&mut app, CommunityField::AvatarMode(AssetMode::Unset));
-    assert_eq!(cform(&app).draft.avatar, AssetChoice::Unset);
+}
+
+#[test]
+fn an_unverified_account_may_only_remove_its_community_avatar() {
+    let mut app = loaded();
+    app.session.interaction_tier_enforced = true;
+    let update = user_update(&app, |user| {
+        user.account_tier = Some(fluxer_proto::ACCOUNT_TIER_UNVERIFIED.to_owned());
+    });
+    app.apply(update);
+    cedit(&mut app, CommunityField::Avatar(png(5)));
+    assert_eq!(cform(&app).draft, usual_draft());
+    cedit(&mut app, CommunityField::AvatarMode(AssetMode::Inherit));
+    let save = only_member_save(&app.apply(profile(ProfileAction::Save)));
+    assert_eq!(save.patch.avatar, Some(None));
+    assert!(save.avatar.is_none());
+    let answer = member(&app, &json!({ "nick": "Nick" }));
+    app.apply(saved_event(GUILD, answer));
+    assert_eq!(cform(&app).draft.avatar, AssetChoice::Inherit);
+    assert_eq!(app.admin.toast.as_deref(), Some(COMMUNITY_PROFILE_UPDATED));
 }
 
 #[test]

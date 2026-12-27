@@ -15,9 +15,10 @@
 //! toggle. Personal notes show their icon and "Personal notes", Pins only (no call buttons).
 //! Every other channel shows its type's icon (`ChannelIcon`, spec §18.2), and the chat button
 //! of a voice channel counts the chat's unread messages while the chat is hidden.
-//! A thread in the full view (Text chat 44) has the
-//! [thread crumb](super::threads::crumb) for its title and the thread's buttons (the bell,
-//! "Threads", "Thread members") in place of the member list toggle.
+//! Text and announcement channels with threads have a "Threads" browser button. A thread
+//! in the full view (Text chat 44) has the [thread crumb](super::threads::crumb) for its
+//! title and the thread's buttons (the bell, "Threads", "Thread members") in place of the
+//! member list toggle.
 //! An announcement channel has "Follow" after its name when the user may follow it
 //! somewhere ([`announcements::follow`], `ChannelHeader.tsx:873-878`).
 
@@ -37,11 +38,13 @@ use super::{Message, announcements, call, search, threads};
 use crate::Element;
 use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
-use crate::theme::{DARK, Theme, palette};
+use crate::theme::{DARK, Theme, palette, skin};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
+use crate::widgets::panel::panel;
 use crate::widgets::tooltip;
 use flaxative_core::selectors::sidebar::ChannelIcon;
+use flaxative_core::theme_css::Part;
 
 /// The channel name: body size, semibold.
 const NAME_SIZE: f32 = 16.0;
@@ -66,14 +69,20 @@ pub struct Tools<'q> {
     pub search_scope: Option<search::bar::Scope>,
     /// The inbox popout is open.
     pub inbox_open: bool,
+    /// Guild-scoped notification settings for the open channel, if it belongs to a guild.
+    pub notification_settings: Option<Snowflake>,
     /// "Follow" after the name of this announcement channel (Text chat 48).
     pub follow: Option<Snowflake>,
+    /// The selected text channel's thread browser and whether it is open.
+    pub thread_browser: Option<(Snowflake, bool)>,
     /// "Keyboard hints": the pins and inbox tooltips show their shortcut (Settings plan
     /// Task 20).
     pub keyboard_hints: bool,
     /// The thread side panel is open beside the channel: no topic, a narrower search bar
     /// (`.headerContainerThreadPanelOpen`, #656).
     pub thread_panel: Option<PanelHeader>,
+    /// The ordinary header is narrow enough to compact the search and tool gaps.
+    pub compact: bool,
 }
 
 /// The header beside the thread panel (`.headerContainerThreadPanelOpen`): wide, or at most
@@ -108,6 +117,25 @@ pub fn search_width(panel: Option<PanelHeader>) -> f32 {
     }
 }
 
+/// Normal headers need room for the fixed controls, search and a visible channel name.
+/// The existing thread-panel width query is independent.
+pub const COMPACT_MAX: f32 = 680.0;
+
+#[must_use]
+pub fn compact(width: f32) -> bool {
+    crate::widgets::width_switch::is_narrow(width, COMPACT_MAX)
+}
+
+#[must_use]
+pub fn toolbar_gap(compact: bool) -> f32 {
+    if compact { 12.0 } else { DARK.spacing.s4 }
+}
+
+#[must_use]
+pub fn laid_out_search_width(panel: Option<PanelHeader>, compact: bool) -> f32 {
+    if compact { search::bar::WIDTH_COLLAPSED } else { search_width(panel) }
+}
+
 /// The pins button's shortcut (`chat_toggle_pins`, `ChannelPinsButton.tsx:70`).
 pub const PINS_KEYS: &[&str] = &["Ctrl", "P"];
 /// The inbox button's shortcut (`chat_toggle_inbox`, `UtilityButtons.tsx:107`).
@@ -133,6 +161,7 @@ pub const HIDE_MEMBERS: &str = "Hide members";
 )]
 pub fn view<'a>(
     header: &HeaderModel,
+    favorite: Option<(super::FavoriteActor, fluxer_proto::prefs::FavoriteChannelEdit)>,
     chat: Option<bool>,
     calls: &[CallButtonModel],
     tools: Tools<'_>,
@@ -144,6 +173,7 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let layout = DARK.layout;
     let spacing = DARK.spacing;
+    let gap = toolbar_gap(tools.compact);
 
     let thread_title = thread.map(|thread| {
         crumb::title(thread, names)
@@ -152,7 +182,7 @@ pub fn view<'a>(
     let thread_buttons = thread.map(|thread| {
         crumb::buttons(thread)
             .into_iter()
-            .fold(row![].spacing(spacing.s4), |buttons, button| {
+            .fold(row![].spacing(gap), |buttons, button| {
                 buttons
                     .push(button.map(|message| Message::Threads(threads::Message::Header(message))))
             })
@@ -190,7 +220,7 @@ pub fn view<'a>(
             let topic = header
                 .topic
                 .as_ref()
-                .filter(|_| tools.thread_panel.is_none())
+                .filter(|_| tools.thread_panel.is_none() && !tools.compact)
                 .map(|topic| {
                     // One line: the first line of the topic, cut where the header ends.
                     let first_line = topic.lines().next().unwrap_or_default().to_owned();
@@ -285,7 +315,7 @@ pub fn view<'a>(
     let call = (!calls.is_empty()).then(|| {
         calls
             .iter()
-            .fold(row![].spacing(spacing.s4), |buttons, button| {
+            .fold(row![].spacing(gap), |buttons, button| {
                 buttons.push(tool_button(
                     button.icon,
                     button.in_call,
@@ -305,7 +335,42 @@ pub fn view<'a>(
             tooltip::shown_keys(PINS_KEYS, hints),
         )
     });
-    let search_width = search_width(tools.thread_panel);
+    let notification_settings = tools.notification_settings.map(|guild_id| {
+        tool_button(
+            IconName::Bell,
+            false,
+            Message::NotificationSettings(super::modals::notification_settings::Message::Open(
+                guild_id,
+            )),
+            "Notification settings",
+        )
+    });
+    let thread_browser = tools.thread_browser.map(|(parent, open)| {
+        tool_button(
+            IconName::Chats,
+            open,
+            Message::Threads(threads::Message::OpenBrowser(parent)),
+            crumb::THREADS,
+        )
+    });
+    let favorite = favorite.map(|(actor, edit)| {
+        let on = !edit.favorite;
+        tool_button(
+            if on {
+                IconName::StarFill
+            } else {
+                IconName::StarRegular
+            },
+            on,
+            Message::SetFavoriteChannel { actor, edit },
+            if on {
+                "Remove from Favorite channels"
+            } else {
+                "Add to Favorite channels"
+            },
+        )
+    });
+    let search_width = laid_out_search_width(tools.thread_panel, tools.compact);
     let search_bar = tools.search.map(|query| {
         search::bar::view_width(query, search_width, tools.search_scope).map(Message::Search)
     });
@@ -322,7 +387,7 @@ pub fn view<'a>(
     let dm_buttons = dm.map(|dm| {
         dm.buttons
             .iter()
-            .fold(row![].spacing(spacing.s4), |buttons, button| {
+            .fold(row![].spacing(gap), |buttons, button| {
                 buttons.push(tool_button(
                     button.icon,
                     false,
@@ -338,13 +403,17 @@ pub fn view<'a>(
             .push(thread_buttons)
             .push(dm_buttons)
             .push(chat)
+            // Canonical order, with Pins still adjacent to the member/search tools.
+            .push(notification_settings)
+            .push(thread_browser)
+            .push(favorite)
             .push(pins)
             .push(toggle)
             .push(search_bar)
             .push(update)
             .push(inbox)
             // `--channel-header-gap: var(--spacing-4)`
-            .spacing(spacing.s4)
+            .spacing(gap)
             .align_y(Center),
     )
     .width(Fill)
@@ -356,13 +425,35 @@ pub fn view<'a>(
         right: spacing.s4,
         ..Padding::ZERO
     })
-    .style(|theme: &Theme| container::Style {
+    .style(skin::surface(Part::ChannelHeaderInner, bar_style));
+
+    framed(Part::ChannelHeader, bar)
+}
+
+pub(super) fn bar_style(theme: &Theme) -> container::Style {
+    container::Style {
         background: Some(theme.colors().background_secondary_lighter.into()),
         text_color: Some(theme.colors().text_primary),
         ..container::Style::default()
-    });
+    }
+}
 
-    column![bar, divider()].into()
+/// `bar` with the line under it, as the header panel `part`. A theme that takes the line away
+/// or outlines the panel leaves the line's place, so the header keeps its height.
+pub(super) fn framed<'a, M: 'a>(part: Part, bar: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let hidden = crate::theme::view_theme()
+        .skin()
+        .is_some_and(|skin| skin.hides(Part::FrameDivider) || skin.outlines(part));
+    let line = if hidden {
+        space().height(1).into()
+    } else {
+        divider()
+    };
+    panel(
+        part,
+        |_: &Theme| container::Style::default(),
+        column![bar.into(), line],
+    )
 }
 
 /// The header of a community's members page (Server administration 28;
@@ -415,12 +506,8 @@ pub fn members_page<'a>(
         right: spacing.s4,
         ..Padding::ZERO
     })
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_secondary_lighter.into()),
-        text_color: Some(theme.colors().text_primary),
-        ..container::Style::default()
-    });
-    column![bar, divider()].into()
+    .style(skin::surface(Part::ChannelHeaderInner, bar_style));
+    framed(Part::ChannelHeader, bar)
 }
 
 /// `.heightToggleUnreadBadge { height: 0.875rem; font-size: 0.5625rem; font-weight: 700 }`.

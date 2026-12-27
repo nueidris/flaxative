@@ -16,7 +16,7 @@
 # Invites: `lounge` joins "Lounge" (`dailyuse/lounge_guild.json`, a community the user is not
 # in; the link test opens `fluxer://invite/lounge`), `forked` lands in #general of Forked.
 # `PATCH /users/@me/settings` takes `afk_timeout` (60–600) and `PATCH /users/@me` takes
-# `mention_flags` (0–2), validated as the server does, in every scenario.
+# `mention_flags` (0, 1, 2, 5 or 6), validated as the server does, in every scenario.
 
 extends = "voice"
 

@@ -42,7 +42,7 @@ account: its `PATCH /guilds/{g}/members/@me` is what a save in the web app would
 | `modes_round_trip_through_the_devserver` | 4 | Avatar: "Use custom image" opens the source picker, "Upload a file" the dialog, a PNG the round crop; the preview draws it; Save sends only `avatar` as a `data:` URI; the devserver serves the cropped PNG byte for byte under the member's hash, flags 0; Big has no community avatar. "Don't show": `{"avatar": null, "profile_flags": 1}`, no hash, flag 1 stored. "Use global profile": `profile_flags` `null`, flags 0. The banner the same way (the 17:6 crop, served byte for byte; "Don't show" gives flag 2 and a preview without a banner; back to the global one). After every save the form equals what the devserver answers. Never `PATCH /users/@me`. |
 | `unsaved_changes_block_the_selector_and_the_tabs` | 5 | With unsaved pronouns: the selector is disabled; choosing Big, choosing "Global profile", another tab, the close button and Escape (the screen's, as no overlay is open) each flash the bar (five flashes); still on Profile, on Forked, the draft untouched. Reset: the selector works again. Nothing sent. |
 | `no_nickname_permission` | 6 | In Big the form says the nickname cannot be changed; a typed nickname does not change the draft; pronouns do and save alone (`{"pronouns": …}`); "Community profile updated". |
-| `off_scenario_saves_only_what_the_server_takes` | 7 | On `community_profile_off`: no per-community profiles, both custom modes refused; "Use custom image" and "Change banner" open no source picker and no dialog; a typed bio and a colour do not change the draft; the nickname, the pronouns and "Don't show" for both pictures do. Save: no `bio` or `accent_color` in the body, `profile_flags` 3; afterwards the form equals what the devserver answers, so "saved" means saved (Review Focus 1). |
+| `off_scenario_saves_only_what_the_server_takes` | 7 | On `community_profile_off`: no per-community profiles, the avatar's custom mode allowed and the banner's refused; "Change banner" opens no source picker and no dialog; a typed bio and a colour do not change the draft; the nickname, the pronouns and "Don't show" for both pictures do. Save: no `bio` or `accent_color` in the body, `profile_flags` 3; afterwards the form equals what the devserver answers, so "saved" means saved (Review Focus 1). |
 | `the_guild_menu_leads_there` | 8 | The scenario has no member cosmetics: the guild menu's "Edit community profile" is `OpenCommunityProfile(Forked)`, which opens Settings → Profile on Forked with its form. With unsaved changes, Big's row opens the waiting draft and flashes the bar; the scope stays Forked. (The sheet's "Edit in Profile settings" on a server with member cosmetics is `crates/flaxative-ui/tests/cosmetics_picker.rs`'s.) |
 | `a_change_from_elsewhere` | 9 | The second client saves only a bio and pronouns while the form is clean (an unchanged member in its `GUILD_MEMBER_UPDATE`): the form follows both, still clean. It saves a nickname and a bio: the form follows both, still clean. Then the user types a nickname and the second client saves another nickname and bio: the typed nickname stays, the bio follows, the server's nickname is the new one, the bar stays; and once more with only a bio: it follows under the typed nickname. This client sent nothing. |
 | `the_log_holds_no_text` | 10 | A save with a marked nickname, pronouns and bio and two picked files whose names carry a mark: the body has `avatar`, `banner`, `bio`, `nick`, `pronouns`; both pictures stored. The form's `Debug` holds no text. The log and the recording are checked (below). |
@@ -87,10 +87,10 @@ change your nickname (C).
    the form, on "Global profile". Open it: "Global profile", then your communities with their
    icons (or initials on a dark disc), in the order of the server rail; typing filters them by
    name. *Instance check:* whether your instance grants `feature_per_guild_profiles` is not
-   known (spec §14). Choose A: if the notice "Customizing your avatar, banner, accent color, and
-   bio for individual communities is not enabled on this instance. …" shows between Pronouns
-   and Avatar, it does not, and only items 2, 3 (nickname and pronouns), 5, 6, 7, 8, 9, 10
-   apply until the instance's limit configuration turns it on (its admin panel). Note which you
+   known (spec §14). Choose A: if the notice "Customizing your banner, accent color, and bio
+   for individual communities is not enabled on this instance. …" shows between Pronouns and
+   Avatar, it does not, and only items 2, 3 (nickname and pronouns), 4 (the avatar), 5, 6, 7,
+   8, 9, 10 apply until the instance's limit configuration turns it on (its admin panel). Note which you
    saw. Also note whether "Use custom image" under Banner is greyed while the avatar's is not
    (no banner grant).
 2. **A community.** With A chosen: the title reads "Profile customization for A", the line under
@@ -116,10 +116,12 @@ change your nickname (C).
    nickname" is greyed with "You can't change your nickname here"; pronouns (and the rest, if
    granted) still save. Without such a community, skip it (the devserver test covers it).
 7. **Without per-community profiles.** Only if item 1 showed the notice: "Use custom image" is
-   greyed for both pictures, the accent colour and the bio are disabled and faded; the
-   nickname, pronouns, "Use global profile" and "Don't show" work and save, and the web client
-   shows exactly what was saved (nothing reverts on reload). If the instance grants the
-   feature, the devserver test covers this item.
+   greyed for the banner only, the accent colour and the bio are disabled and faded; the
+   nickname, pronouns, a still avatar, "Use global profile" and "Don't show" work and save, and
+   the web client shows exactly what was saved (nothing reverts on reload). An instance older
+   than fluxerapp/fluxer PR 4799 does not keep the avatar: the form goes back to the one before
+   and says "Your community avatar wasn't changed. …" under it. If the instance grants the
+   feature, the devserver and store tests cover this item.
 8. **The guild menu.** Right-click A in the rail (or open its header menu): "Edit community
    profile". On a server with member cosmetics (likely yours) it opens the name style sheet;
    its first row "Nickname, avatar, banner, bio, pronouns and accent color" with "Edit in
@@ -142,7 +144,8 @@ change your nickname (C).
   `ba98441b4`, and the devserver mirrors it. Whether the running instance is at that version
   for these routes was not checked.
 - **Whether the instance grants `feature_per_guild_profiles`**, banners and animated avatars is
-  not known; checklist item 1 tells. Without it only nicknames and pronouns can be set.
+  not known; checklist item 1 tells. Without it only nicknames, pronouns and a still avatar can
+  be set, the avatar only on a server with fluxerapp/fluxer PR 4799.
 - The server stripping a member's pictures when the account loses the feature, and a grant
   removed while a custom picture exists: the form reads what the server says (spec §14).
 - The order of the original's selector and what the original's preview shows for an empty

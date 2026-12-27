@@ -8,21 +8,26 @@
 //! - [`palette`]: [`Theme`], the iced theme (application base style and widget catalogs),
 //!   built at run time from a [`ThemeId`] and the saturation factor; the main window's
 //!   theme as the overlay reads it ([`main_window_theme`]).
+//! - [`skin`]: a CSS theme over one of them ([`Skin`]).
 //! - [`fonts`]: "Fluxer Sans" and "Fluxer Mono", embedded in the binary.
+//! - [`user_fonts`]: a CSS theme's fonts in their place.
 //! - [`icons`]: the web app's icons as embedded SVGs.
 //! - [`TEXT_WRAPPING`]: how text that wraps breaks its lines.
 
 pub mod fonts;
 pub mod icons;
 pub mod palette;
+pub mod skin;
 pub mod tokens;
+pub mod user_fonts;
 
 pub use fonts::{FONT_MONO, FONT_SANS};
 pub use icons::IconName;
 pub use palette::{
     Theme, ThemeId, main_window_theme, set_main_window_theme, set_view_scheme, set_view_theme,
-    view_color, view_scheme, view_theme,
+    view_color, view_corner, view_message_line, view_scheme, view_theme,
 };
+pub use skin::{Skin, SkinId};
 pub use tokens::{COAL, DARK, DARK_LEGACY, LIGHT, Saturation, Tokens};
 
 /// How text that wraps breaks its lines: between words, and inside a word (a URL, a hash)

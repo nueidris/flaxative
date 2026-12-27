@@ -40,10 +40,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use flaxative_core::chat::autocomplete::{AutocompleteModel, Trigger};
-use flaxative_core::chat::{AutocompleteAction, FileDialog, FileRef, FileSource, MentionKind};
+use flaxative_core::chat::{
+    AutocompleteAction, FileDialog, FileRef, FileSource, MentionKind, poll_block,
+};
 use flaxative_core::selectors::composer::{
     self as core_composer, BarrierAction, ComposerContext, EditingModel,
 };
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{Permissions, Snowflake};
 use iced::widget::text_editor::{self, Content, Cursor};
@@ -59,19 +62,20 @@ use status_rail::SlowmodeView;
 
 use crate::Element;
 use crate::screens::main::media;
-use crate::screens::main::modals::{attachment_edit, drop_overlay, upload_errors};
-use crate::theme::Theme;
+use crate::screens::main::modals::{attachment_edit, drop_overlay, poll_create, upload_errors};
 use crate::theme::fonts::{FONT_MONO, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::IconName;
+use crate::theme::{Theme, skin};
 use crate::widgets::composer::{
     self as text_area, EDITOR_ID, Key, KeyContext, cursor_offset, in_code_fence, position_of,
 };
+use crate::widgets::panel::panel;
 use crate::widgets::tooltip::tooltip_for;
 
 /// Space left and right of the box (`--chat-horizontal-padding-default`).
 pub const MARGIN_X: f32 = 16.0;
 /// Under the box (`--footer-box-inset`).
-pub const MARGIN_BOTTOM: f32 = 6.0;
+const MARGIN_BOTTOM: f32 = 6.0;
 /// `--footer-box-height`: 3.625 rem, as high as the user area.
 pub const BOX_HEIGHT: f32 = 58.0;
 /// `--footer-box-padding-y`: `(--footer-box-height − --textarea-button-height) / 2`.
@@ -497,6 +501,8 @@ pub struct State {
     tray: attachments::State,
     /// "Edit attachment", while open.
     edit_form: Option<attachment_edit::Form>,
+    /// "Create a poll", while open.
+    poll_form: Option<poll_create::Form>,
     /// Ctrl+V was pressed in this channel's composer; the shell reads the clipboard.
     paste: Option<Snowflake>,
     /// How many files the tray held at the last [`sync`](Self::sync).
@@ -526,6 +532,7 @@ impl State {
             self.last_plus = None;
             self.tray.reset();
             self.edit_form = None;
+            self.poll_form = None;
             self.paste = None;
             self.attachments = tray;
             self.focus = false;
@@ -569,6 +576,35 @@ impl State {
     #[must_use]
     pub fn edit_form(&self) -> Option<&attachment_edit::Form> {
         self.edit_form.as_ref()
+    }
+
+    /// The open "Create a poll" form, with the channel it posts to.
+    #[must_use]
+    pub fn poll_form(&self) -> Option<(Snowflake, &poll_create::Form)> {
+        self.channel.zip(self.poll_form.as_ref())
+    }
+
+    /// Applies an emoji selected from the global picker to this composer's poll form.
+    pub fn pick_poll_emoji(
+        &mut self,
+        channel_id: Snowflake,
+        answer: Option<usize>,
+        emoji: &flaxative_core::chat::EmojiRef,
+        app: &App,
+    ) {
+        if self.channel != Some(channel_id) {
+            return;
+        }
+        let Some(form) = &mut self.poll_form else {
+            return;
+        };
+        if let Some(answer) = answer {
+            form.pick_answer_emoji(answer, Some(emoji.clone()));
+        } else {
+            let max = flaxative_core::chat::polls::poll_limits(app, channel_id)
+                .max_poll_question as usize;
+            form.pick_question_emoji(emoji, max);
+        }
     }
 
     /// The tray's view state.
@@ -701,6 +737,8 @@ pub enum Message {
     Tray(attachments::Message),
     /// Something happened in the "Edit attachment" modal.
     EditModal(attachment_edit::Message),
+    /// Something happened in the "Create a poll" modal.
+    PollModal(poll_create::Message),
     /// The alert about refused files was closed.
     Refusal(upload_errors::Message),
     /// What the clipboard held when Ctrl+V asked for it.
@@ -814,7 +852,11 @@ pub fn update(
                         flaxative_core::chat::voice_note::VoiceNoteAction::OpenModal { channel },
                     )]
                 }
-                PlusItem::SendVoiceMessage => Vec::new(),
+                PlusItem::CreatePoll if view.can_send => {
+                    state.poll_form = Some(poll_create::Form::default());
+                    Vec::new()
+                }
+                PlusItem::SendVoiceMessage | PlusItem::CreatePoll => Vec::new(),
             }
         }
         Message::ToggleButton(button) => {
@@ -867,6 +909,9 @@ pub fn update(
         }
         Message::Tray(message) => attachments::update(&mut state.tray, message, app, channel),
         Message::EditModal(message) => attachment_edit::update(&mut state.edit_form, message),
+        Message::PollModal(message) => {
+            poll_create::update(&mut state.poll_form, message, app, channel)
+        }
         Message::Refusal(message) => upload_errors::update(message),
         Message::Pasted(Pasted::Files(files)) => {
             if files.is_empty() {
@@ -1089,6 +1134,39 @@ fn highlight(app: &App, channel: Snowflake, shown: &str, editing: bool) -> highl
     )
 }
 
+/// The space around the composer's box, the theme's where it sets one.
+#[must_use]
+pub fn margins() -> Padding {
+    let [_, right, bottom, left] = crate::theme::view_theme()
+        .skin()
+        .map_or([None; 4], |skin| skin.margin(Part::ComposerInput));
+    Padding {
+        top: 0.0,
+        right: right.unwrap_or(MARGIN_X).max(0.0),
+        bottom: bottom.unwrap_or(MARGIN_BOTTOM).max(0.0),
+        left: left.unwrap_or(MARGIN_X).max(0.0),
+    }
+}
+
+fn box_style(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(theme.colors().background_textarea.into()),
+        border: border::rounded(theme.tokens().radii.xl),
+        ..container::Style::default()
+    }
+}
+
+/// `content` in the composer's box, as the composer panel.
+fn boxed<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    panel(
+        Part::Composer,
+        |_: &Theme| container::Style::default(),
+        container(content)
+            .width(Fill)
+            .style(skin::surface(Part::ComposerInput, box_style)),
+    )
+}
+
 /// The composer of `channel` under the message list.
 pub fn view<'a>(app: &'a App, state: &'a State, view: &ComposerView) -> Element<'a, Message> {
     view_with(app, state, view, EDITOR_ID, None)
@@ -1216,16 +1294,9 @@ pub fn view_with<'a>(
         Some(tray) => stack_rows.push(tray.map(Message::Tray)),
         None => stack_rows.push(iced::widget::space()),
     };
-    let boxed = container(stack_rows.push(input))
-        .width(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_textarea.into()),
-            border: border::rounded(theme.tokens().radii.xl),
-            ..container::Style::default()
-        });
     // The focus ring while the keyboard is in use (Settings plan Task 19).
     let boxed = crate::widgets::focus_ring::focus_ring(
-        boxed,
+        boxed(stack_rows.push(input)),
         view.focus_ring,
         crate::theme::view_theme().tokens().radii.xl,
     );
@@ -1283,14 +1354,10 @@ pub fn view_with<'a>(
             view.slowmode.as_ref(),
             RAIL_INSET
         ),
+        iced::widget::space().height(status_rail::panel_gap(app, view.channel).unwrap_or_default()),
         boxed,
     ]
-    .padding(Padding {
-        top: 0.0,
-        right: MARGIN_X,
-        bottom: MARGIN_BOTTOM,
-        left: MARGIN_X,
-    })
+    .padding(margins())
     .width(Fill)
     .into()
 }
@@ -1438,7 +1505,10 @@ pub fn with_plus_menu<'a, M: Clone + 'a>(
     let Some(menu) = state.plus_menu else {
         return crate::widgets::covered::alone(base);
     };
-    let rows = plus_menu::items(view.can_send, view.can_attach, view.has_text, view.draft);
+    let mut rows = plus_menu::items(view.can_send, view.can_attach, view.has_text, view.draft);
+    if !view.draft && plus_menu::offers_poll(poll_block(app, view.channel), view.can_send) {
+        rows.push(PlusItem::CreatePoll);
+    }
     let menu = plus_menu::menu(
         &rows,
         (view.can_send, view.can_attach),

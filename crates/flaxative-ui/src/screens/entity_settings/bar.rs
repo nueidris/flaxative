@@ -31,6 +31,7 @@ use super::shell::{HEADER_HEIGHT, HEADER_PADDING_X, Message};
 use crate::Element;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::{Theme, palette};
+use crate::widgets::settings_shell::{self, Room};
 
 /// How long the header stays red after a blocked navigation
 /// (`useUnsavedChangesFlash.ts`: `setTimeout(() => setFlashBanner(false), 300)`).
@@ -164,6 +165,14 @@ pub fn view<'a, M: Clone + From<Message> + 'a>(
     model: BarModel,
     reduced_motion: bool,
 ) -> Element<'a, M> {
+    view_in(model, reduced_motion, None)
+}
+
+fn view_in<'a, M: Clone + From<Message> + 'a>(
+    model: BarModel,
+    reduced_motion: bool,
+    room: Option<&Room>,
+) -> Element<'a, M> {
     // The text inherits its colour from the flash: `--text-primary`, white while red.
     let words = Column::new()
         .push(
@@ -217,6 +226,7 @@ pub fn view<'a, M: Clone + From<Message> + 'a>(
         content: content.into(),
         flash: model.flash,
         reduced_motion,
+        room: room.cloned(),
     }
     .into()
 }
@@ -229,12 +239,44 @@ pub fn header<'a, M: Clone + From<Message> + 'a>(
     bar: Option<BarModel>,
     reduced_motion: bool,
 ) -> Element<'a, M> {
+    header_in(title, bar, reduced_motion, None)
+}
+
+/// [`header`] of the settings dialog whose sizes are in `room`: the colours that fill it are
+/// opaque and keep inside the dialog's round corner. With `None` it is [`header`].
+pub fn header_in<'a, M: Clone + From<Message> + 'a>(
+    title: Element<'a, M>,
+    bar: Option<BarModel>,
+    reduced_motion: bool,
+    room: Option<&Room>,
+) -> Element<'a, M> {
     Fade {
         title,
-        bar: bar.map(|bar| view(bar, reduced_motion)),
+        bar: bar.map(|bar| view_in(bar, reduced_motion, room)),
         reduced_motion,
+        room: room.cloned(),
     }
     .into()
+}
+
+/// `color` over the whole header at `bounds`, as the header of a dialog when it is in one.
+fn fill(
+    renderer: &mut iced::Renderer,
+    theme: &Theme,
+    room: Option<&Room>,
+    bounds: Rectangle,
+    color: Color,
+) {
+    let radius = room.map_or_else(border::Radius::default, |room| room.page_corner(theme));
+    renderer::Renderer::fill_quad(
+        renderer,
+        renderer::Quad {
+            bounds,
+            border: border::rounded(radius),
+            ..renderer::Quad::default()
+        },
+        color,
+    );
 }
 
 /// Which side of the header shows, and since when.
@@ -306,6 +348,7 @@ struct Fade<'a, M> {
     title: Element<'a, M>,
     bar: Option<Element<'a, M>>,
     reduced_motion: bool,
+    room: Option<Room>,
 }
 
 /// What [`Fade`] keeps: the swap, and the frame last drawn.
@@ -492,13 +535,16 @@ impl<M> Widget<M, Theme, iced::Renderer> for Fade<'_, M> {
         );
         if opacity < 1.0 {
             // A veil in the colour under the header, thinning as the side fades in.
-            renderer::Renderer::fill_quad(
+            let under = match &self.room {
+                Some(_) => settings_shell::on_page(theme, Color::TRANSPARENT),
+                None => palette::settings_content(theme),
+            };
+            fill(
                 renderer,
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    ..renderer::Quad::default()
-                },
-                palette::settings_content(theme).scale_alpha(1.0 - opacity),
+                theme,
+                self.room.as_ref(),
+                layout.bounds(),
+                under.scale_alpha(1.0 - opacity),
             );
         }
     }
@@ -576,6 +622,7 @@ struct Flash<'a, M> {
     content: Element<'a, M>,
     flash: u32,
     reduced_motion: bool,
+    room: Option<Room>,
 }
 
 /// What the widget keeps between frames: the flash, and how red the last frame was.
@@ -702,12 +749,15 @@ impl<M> Widget<M, Theme, iced::Renderer> for Flash<'_, M> {
         // both moved over 200 ms (`.headerTransition`).
         let background = mix(colors.background_primary, colors.status_danger, redness);
         let text_color = mix(colors.text_primary, Color::WHITE, redness);
-        renderer::Renderer::fill_quad(
+        let background = match &self.room {
+            Some(_) => settings_shell::on_page(theme, background),
+            None => background,
+        };
+        fill(
             renderer,
-            renderer::Quad {
-                bounds: layout.bounds(),
-                ..renderer::Quad::default()
-            },
+            theme,
+            self.room.as_ref(),
+            layout.bounds(),
             background,
         );
         self.content.as_widget().draw(

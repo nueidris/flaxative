@@ -331,6 +331,17 @@ pub enum AudioCommand {
         chime: Chime,
         gain: f32,
     },
+    /// Play one registered cue from a selected notification pack at `gain` times output volume.
+    PlayChimeInPackAt {
+        chime: Chime,
+        pack: NotificationSoundPack,
+        gain: f32,
+    },
+    /// Audition a complete notification pack in registry order at the supplied gain.
+    PreviewNotificationSoundPack {
+        pack: NotificationSoundPack,
+        gain: f32,
+    },
     /// Open `device` as the "line input" of a device share (Capture card spec §5.2): a
     /// second capture stream, 48 kHz stereo, that bypasses the microphone's processing and
     /// feeds the share's `screen_share_audio` track only. With `monitor` it also plays
@@ -490,6 +501,50 @@ pub enum Chime {
     /// A stream of someone else in this client's channel ended while they stayed in it
     /// (#1527): the original's `stream-stop` sound, with a switch of its own.
     UserStreamStop,
+}
+
+/// A complete notification sound pack. Original remains the default and keeps its current
+/// bundled assets; the other packs are selected by the existing chime registry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NotificationSoundPack {
+    #[default]
+    Original,
+    Crystal,
+    Cozy,
+    Retro,
+}
+
+impl NotificationSoundPack {
+    /// Every whole-pack selection, in settings order.
+    pub const ALL: [Self; 4] = [Self::Original, Self::Crystal, Self::Cozy, Self::Retro];
+
+    /// Name shown in the sound-pack selector.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Crystal => "Crystal",
+            Self::Cozy => "Cozy",
+            Self::Retro => "Retro",
+        }
+    }
+
+    /// The pack's persistent local-settings value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Crystal => "crystal",
+            Self::Cozy => "cozy",
+            Self::Retro => "retro",
+        }
+    }
+
+    /// The pack stored in settings; unknown strings remain ignored.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|pack| pack.as_str() == text)
+    }
 }
 
 /// Noise suppression of the microphone.

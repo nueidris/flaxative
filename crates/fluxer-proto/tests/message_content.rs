@@ -6,10 +6,12 @@
 use std::path::PathBuf;
 
 use fluxer_proto::models::{
-    Attachment, AttachmentFlags, Embed, EmbedType, Message, MessageCall, MessageFlags, Reaction,
-    ReactionEmoji,
+    Attachment, AttachmentFlags, Embed, EmbedType, Message, MessageCall, MessageFlags, PollResults,
+    Reaction, ReactionEmoji,
 };
-use fluxer_proto::{ChannelType, MessageType, Permissions, Snowflake, Timestamp};
+use fluxer_proto::{
+    ChannelType, MessageType, Permissions, PollResultsVisibility, Snowflake, Timestamp,
+};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -269,6 +271,40 @@ fn reaction_key_and_path_segment() {
 
     // A unicode emoji writes no id and no animated flag (`ApiReactionEmojiResponse`).
     assert_eq!(serde_json::to_value(party).unwrap(), json!({"name": "🎉"}));
+}
+
+#[test]
+fn poll_tells_hidden_counts_and_own_votes_apart() {
+    let message = parse_message(rest("message_poll.json"));
+    let poll = message.poll.as_deref().expect("poll");
+    assert_eq!(poll.results_visibility, PollResultsVisibility::Always);
+    let results = poll.results.as_ref().expect("results");
+    assert_eq!(results.own_votes(), Some(vec![1]));
+
+    let own = |results: Value| {
+        serde_json::from_value::<PollResults>(results)
+            .expect("results")
+            .own_votes()
+    };
+    // Hidden counts made for the viewer; an event's payload, which is for everyone; no votes.
+    assert_eq!(own(json!({"me_answer_ids": [2]})), Some(vec![2]));
+    assert_eq!(own(json!({"total_votes": 4})), None);
+    assert_eq!(own(json!({"answer_counts": [{"id": 1, "count": 2}]})), None);
+    assert_eq!(own(json!({"answer_counts": []})), Some(vec![]));
+
+    let result = parse_message(rest("message_poll_result.json"));
+    assert_eq!(result.r#type, MessageType::PollResult);
+
+    // An answer that does not parse costs the answer, a poll without its expiry the poll.
+    let mut odd = rest("message_poll.json");
+    odd["poll"]["answers"][0]["answer_id"] = json!("one");
+    odd["poll"]["results_visibility"] = json!(9);
+    let odd = parse_message(odd).poll.expect("poll");
+    assert_eq!(odd.answers.len(), 1);
+    assert_eq!(odd.results_visibility, PollResultsVisibility::Unknown(9));
+    let mut broken = rest("message_poll.json");
+    broken["poll"]["expiry"] = json!("soon");
+    assert_eq!(parse_message(broken).poll, None);
 }
 
 #[test]

@@ -14,6 +14,7 @@
 //! the message to the middle of its channel, loading the history around it when it is not
 //! loaded; the card itself is not a jump on the desktop (only the mobile layout taps it).
 
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{ChannelType, Message as ProtoMessage, Permissions, Snowflake};
 use iced::widget::{Column, button, column, container, row, scrollable, svg, text};
@@ -26,7 +27,9 @@ use crate::screens::main::search::results::{
 };
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::message_row;
 use crate::widgets::tooltip::tooltip_for;
 
@@ -327,7 +330,7 @@ pub fn view<'a>(model: &PinsModel, ctx: CardCtx<'_>, size: (f32, f32)) -> Elemen
         .width(Length::Fixed(width.max(MIN_WIDTH)))
         .height(Length::Fixed(height.max(MIN_HEIGHT)))
         .clip(true)
-        .style(|theme: &Theme| {
+        .style(surface(Part::Pins, |theme: &Theme| {
             let colors = theme.colors();
             container::Style {
                 background: Some(colors.background_tertiary.into()),
@@ -339,8 +342,8 @@ pub fn view<'a>(model: &PinsModel, ctx: CardCtx<'_>, size: (f32, f32)) -> Elemen
                 },
                 ..container::Style::default()
             }
-        })
-        .into()
+        }))
+        .on_glass(Part::Pins, 8.0)
 }
 
 /// The X that unpins (`renderUnpinButton`), with "Unpin message" as its label.

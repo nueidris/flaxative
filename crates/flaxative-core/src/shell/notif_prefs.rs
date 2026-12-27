@@ -9,14 +9,16 @@
 //!   as `PATCH /users/@me/settings {afk_timeout}` in seconds
 //!   ([`NotificationPrefsAction::SetAfkTimeout`]). The presence shows it at once and puts it
 //!   back when the write fails, as it does the status (`presence`).
-//! - The mention preference is the user's `mention_flags` (0 none, 1 prefer the mention, 2
-//!   prefer none), written as `PATCH /users/@me {mention_flags}`
+//! - The mention preference is the user's [`MentionReplyFlags`] (0 none, 1 prefer the mention, 2
+//!   prefer none, 5 and 6 the same with no warning), written whole as
+//!   `PATCH /users/@me {mention_flags}`
 //!   ([`NotificationPrefsAction::SetMentionPreference`]): shown at once, the answer is the
-//!   user as changed, and a failed write puts the server's value back.
+//!   user as changed, and a failed write puts the server's value back and says why in a toast.
 //! - The sounds ([`NotificationPrefs`]) are machine-local (the `[notifications.sounds]` table):
 //!   a master volume of 0–200 % (100 by default), "Disable all notification sounds" (which
-//!   keeps the per-sound switches) and a switch per sound. The original syncs them through
-//!   its synced preferences; the client keeps them on the machine (spec §5.4).
+//!   keeps the per-sound switches), a switch per sound and optional per-cue volume that
+//!   replaces the master. The original syncs them through its synced preferences; the
+//!   client keeps them on the machine (spec §5.4).
 //!
 //! The table is stored once, as Task 7's carrier
 //! [`LocalSettings::notification_sounds`](crate::persist::LocalSettings::notification_sounds),
@@ -28,14 +30,15 @@
 //! The sounds are the bundled ones the client plays today ([`NotificationSound::ALL`], one per
 //! [`Chime`]): every [`AudioCommand::PlayChime`] the store emits passes [`sound_volume`] once
 //! the reducers ran ([`follow`]), which drops it while its sound is off or the system does not
-//! let sounds play, and plays it at the master volume ([`AudioCommand::PlayChimeAt`]) when that
-//! is not 100 %. The original's message sounds are not played by the client yet, so they have
+//! let sounds play, and plays it at its own volume or the master ([`AudioCommand::PlayChimeAt`])
+//! when that is not 100 %. Whole-pack audition intentionally uses master gain for every cue.
+//! The original's message sounds are not played by the client yet, so they have
 //! no switch. "User starts streaming" and "User stops streaming" (#1527) are the client's own:
 //! the original plays no sound for others' streams; their names are new, after the original's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use fluxer_proto::models::UserPatch;
+use fluxer_proto::models::{MentionReplyFlags, UserPatch};
 
 use crate::app::App;
 use crate::client::ClientView;
@@ -43,10 +46,11 @@ use crate::effect::{ApiRequest, Effect, Effects};
 use crate::event::{ApiResult, CoreEvent, UserAction};
 use crate::ids::EffectId;
 use crate::machine::Machine;
+use crate::profile_edit::refusal_text;
 use crate::selectors::profile::PRODUCT_NAME;
 use crate::shell::ShellAction;
 use crate::shell::settings::StoredNotificationSounds;
-use crate::voice::{AudioCommand, Chime, StoredValue};
+use crate::voice::{AudioCommand, Chime, NotificationSoundPack, StoredValue};
 
 /// The master volume the sounds play at by default, in percent (`DEFAULT_MASTER_VOLUME`).
 pub const MASTER_VOLUME_DEFAULT: u8 = 100;
@@ -220,40 +224,116 @@ impl NotificationSound {
     }
 }
 
-/// The user's reply mention preference (`MentionReplyPreferences` of `UserConstants.ts`).
+/// One per-cue mix choice. Inherit follows the selected whole-pack default; Original explicitly
+/// selects the existing bundled cue even when another pack is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SoundPackOverride {
+    #[default]
+    Inherit,
+    Original,
+    Crystal,
+    Cozy,
+    Retro,
+}
+
+impl SoundPackOverride {
+    /// Every per-cue mix choice, in selector order.
+    pub const ALL: [Self; 5] = [
+        Self::Inherit,
+        Self::Original,
+        Self::Crystal,
+        Self::Cozy,
+        Self::Retro,
+    ];
+
+    /// Name shown in a cue's pack override selector.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inherit => "Inherit",
+            Self::Original => "Original",
+            Self::Crystal => "Crystal",
+            Self::Cozy => "Cozy",
+            Self::Retro => "Retro",
+        }
+    }
+
+    /// Persistent local-settings value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Original => "original",
+            Self::Crystal => "crystal",
+            Self::Cozy => "cozy",
+            Self::Retro => "retro",
+        }
+    }
+
+    /// Parse a per-cue choice from local settings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| choice.as_str() == text)
+    }
+
+    const fn pack(self, inherited: NotificationSoundPack) -> NotificationSoundPack {
+        match self {
+            Self::Inherit => inherited,
+            Self::Original => NotificationSoundPack::Original,
+            Self::Crystal => NotificationSoundPack::Crystal,
+            Self::Cozy => NotificationSoundPack::Cozy,
+            Self::Retro => NotificationSoundPack::Retro,
+        }
+    }
+}
+
+/// The user's reply mention preference: the values of [`MentionReplyFlags`] a request may carry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MentionPreference {
     #[default]
     NoPreference,
     PreferMention,
+    PreferMentionNoWarning,
     PreferNoMention,
+    PreferNoMentionNoWarning,
 }
 
 impl MentionPreference {
     /// Every choice, in the page's order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 5] = [
         Self::NoPreference,
         Self::PreferMention,
+        Self::PreferMentionNoWarning,
         Self::PreferNoMention,
+        Self::PreferNoMentionNoWarning,
     ];
 
-    /// The value of `mention_flags`.
+    /// The value a request's `mention_flags` takes.
     #[must_use]
-    pub const fn flags(self) -> u32 {
+    pub const fn flags(self) -> MentionReplyFlags {
         match self {
-            Self::NoPreference => 0,
-            Self::PreferMention => 1,
-            Self::PreferNoMention => 2,
+            Self::NoPreference => MentionReplyFlags::empty(),
+            Self::PreferMention => MentionReplyFlags::PREFER_MENTION,
+            Self::PreferMentionNoWarning => {
+                MentionReplyFlags::PREFER_MENTION.union(MentionReplyFlags::NO_WARNING)
+            }
+            Self::PreferNoMention => MentionReplyFlags::PREFER_NO_MENTION,
+            Self::PreferNoMentionNoWarning => {
+                MentionReplyFlags::PREFER_NO_MENTION.union(MentionReplyFlags::NO_WARNING)
+            }
         }
     }
 
-    /// The choice `mention_flags` holds; anything but 1 and 2 is no preference (`flagToValue`).
+    /// The choice `flags` amount to; bits the client does not know change nothing.
     #[must_use]
-    pub const fn from_flags(flags: u32) -> Self {
-        match flags {
-            1 => Self::PreferMention,
-            2 => Self::PreferNoMention,
-            _ => Self::NoPreference,
+    pub const fn from_flags(flags: MentionReplyFlags) -> Self {
+        let no_warning = flags.contains(MentionReplyFlags::NO_WARNING);
+        match (flags.default_mention(), no_warning) {
+            (None, _) => Self::NoPreference,
+            (Some(true), false) => Self::PreferMention,
+            (Some(true), true) => Self::PreferMentionNoWarning,
+            (Some(false), false) => Self::PreferNoMention,
+            (Some(false), true) => Self::PreferNoMentionNoWarning,
         }
     }
 
@@ -263,7 +343,9 @@ impl MentionPreference {
         match self {
             Self::NoPreference => "No preference",
             Self::PreferMention => "Prefer @mention",
+            Self::PreferMentionNoWarning => "Prefer @mention, no warning",
             Self::PreferNoMention => "Prefer no @mention",
+            Self::PreferNoMentionNoWarning => "Prefer no @mention, no warning",
         }
     }
 
@@ -277,8 +359,14 @@ impl MentionPreference {
             Self::PreferMention => {
                 "Default replies to @mention you, and warn the sender if they disable it"
             }
+            Self::PreferMentionNoWarning => {
+                "Default replies to @mention you, with no warning when the sender disables it"
+            }
             Self::PreferNoMention => {
                 "Default replies to omit the @mention, and warn the sender if they enable it"
+            }
+            Self::PreferNoMentionNoWarning => {
+                "Default replies to omit the @mention, with no warning when the sender enables it"
             }
         }
     }
@@ -294,8 +382,20 @@ pub enum NotificationPrefsAction {
     SetAllSoundsDisabled(bool),
     /// A sound's switch: `true` plays it.
     SetSoundEnabled(NotificationSound, bool),
-    /// A sound's "Preview sound": plays it once at the master volume.
+    /// A sound's "Preview sound": plays it once at its own volume, else the master volume.
     PreviewSound(NotificationSound),
+    /// A sound's own volume, in percent (brought into 0–200): it replaces the master volume.
+    SetSoundVolume(NotificationSound, u8),
+    /// Removes a sound's own volume: it follows the master volume again.
+    ResetSoundVolume(NotificationSound),
+    /// Select the inherited pack for every cue without an explicit override.
+    SetSoundPack(NotificationSoundPack),
+    /// Select one cue's pack, or make it inherit the selected whole-pack setting.
+    SetSoundPackOverride(NotificationSound, SoundPackOverride),
+    /// Audition the selected pack at master volume in registry order; individual previews use cue gains.
+    PreviewSoundPack(NotificationSoundPack),
+    /// Return the pack selection and all per-cue overrides to Original/Inherit.
+    ResetSoundPack,
     /// "Push notification inactive timeout", in seconds (brought into 60–600).
     SetAfkTimeout(u32),
     /// A radio of "Mention preference".
@@ -312,6 +412,12 @@ pub struct NotificationPrefs {
     pub all_disabled: bool,
     /// The sounds switched off.
     pub disabled: BTreeSet<NotificationSound>,
+    /// The whole-pack default for cues that inherit.
+    pub sound_pack: NotificationSoundPack,
+    /// Explicit per-cue choices; absent means Inherit.
+    pub sound_pack_overrides: BTreeMap<NotificationSound, SoundPackOverride>,
+    /// The sounds' own volumes, 0–200 %; absent means the master volume.
+    pub sound_volumes: BTreeMap<NotificationSound, u8>,
 }
 
 impl Default for NotificationPrefs {
@@ -320,6 +426,9 @@ impl Default for NotificationPrefs {
             master_volume: MASTER_VOLUME_DEFAULT,
             all_disabled: false,
             disabled: BTreeSet::new(),
+            sound_pack: NotificationSoundPack::Original,
+            sound_pack_overrides: BTreeMap::new(),
+            sound_volumes: BTreeMap::new(),
         }
     }
 }
@@ -328,6 +437,34 @@ impl Default for NotificationPrefs {
 const MASTER_VOLUME_KEY: &str = "master_volume";
 /// The name of "Disable all notification sounds" in the table.
 const ALL_DISABLED_KEY: &str = "disabled";
+const SOUND_PACK_KEY: &str = "sound_pack";
+const SOUND_PACK_OVERRIDE_PREFIX: &str = "sound_pack_override_";
+/// The prefix of a sound's own volume; no entry: the sound follows the master volume.
+const SOUND_VOLUME_PREFIX: &str = "sound_volume_";
+
+fn sound_volume_key(sound: NotificationSound) -> String {
+    format!("{SOUND_VOLUME_PREFIX}{}", sound.as_str())
+}
+
+/// Reset only volumes this version understands. Future values of the same name
+/// (or unknown names) are not erased by a reset or by applying the recovered view.
+fn remove_sound_volume(sounds: &mut StoredNotificationSounds, sound: NotificationSound) {
+    let key = sound_volume_key(sound);
+    if matches!(sounds.get(&key), Some(StoredValue::Int(_))) {
+        sounds.remove(&key);
+    }
+}
+
+/// The sound a name of [`sound_volume_key`] is for.
+fn sound_of_volume_key(name: &str) -> Option<NotificationSound> {
+    name.strip_prefix(SOUND_VOLUME_PREFIX)
+        .and_then(NotificationSound::parse)
+}
+
+/// A volume in percent as a gain (1.0 at 100 %).
+fn gain_of(percent: u8) -> f32 {
+    f32::from(percent.min(MASTER_VOLUME_MAX)) / 100.0
+}
 
 impl NotificationPrefsAction {
     /// Writes the change into the stored table: only the name it changes (`master_volume`,
@@ -341,7 +478,29 @@ impl NotificationPrefsAction {
             ),
             Self::SetAllSoundsDisabled(off) => sounds.set(ALL_DISABLED_KEY, StoredValue::Bool(off)),
             Self::SetSoundEnabled(sound, on) => sounds.set(sound.as_str(), StoredValue::Bool(on)),
-            Self::PreviewSound(_) | Self::SetAfkTimeout(_) | Self::SetMentionPreference(_) => {}
+            Self::SetSoundVolume(sound, percent) => sounds.set(
+                sound_volume_key(sound),
+                StoredValue::Int(i64::from(percent.min(MASTER_VOLUME_MAX))),
+            ),
+            Self::ResetSoundVolume(sound) => remove_sound_volume(sounds, sound),
+            Self::SetSoundPack(pack) => sounds.set(SOUND_PACK_KEY, StoredValue::Text(pack.as_str().to_owned())),
+            Self::SetSoundPackOverride(sound, choice) => sounds.set(
+                format!("{SOUND_PACK_OVERRIDE_PREFIX}{}", sound.as_str()),
+                StoredValue::Text(choice.as_str().to_owned()),
+            ),
+            Self::ResetSoundPack => {
+                sounds.set(SOUND_PACK_KEY, StoredValue::Text(NotificationSoundPack::Original.as_str().to_owned()));
+                for sound in NotificationSound::ALL {
+                    sounds.set(
+                        format!("{SOUND_PACK_OVERRIDE_PREFIX}{}", sound.as_str()),
+                        StoredValue::Text(SoundPackOverride::Inherit.as_str().to_owned()),
+                    );
+                }
+            }
+            Self::PreviewSound(_)
+            | Self::PreviewSoundPack(_)
+            | Self::SetAfkTimeout(_)
+            | Self::SetMentionPreference(_) => {}
         }
     }
 }
@@ -357,10 +516,16 @@ impl NotificationPrefs {
     }
 
     /// Writes every value this version knows into the stored table ([`Self::stored`]),
-    /// leaving the names it does not know as they are.
+    /// removing the volume of a sound that has none of its own and leaving the names it does
+    /// not know as they are.
     pub fn apply_to(&self, sounds: &mut StoredNotificationSounds) {
         for (name, value) in self.stored() {
             sounds.set(name, value);
+        }
+        for sound in NotificationSound::ALL {
+            if !self.sound_volumes.contains_key(&sound) {
+                remove_sound_volume(sounds, sound);
+            }
         }
     }
 
@@ -378,15 +543,36 @@ impl NotificationPrefs {
             NotificationPrefsAction::SetSoundEnabled(sound, false) => {
                 self.disabled.insert(sound);
             }
+            NotificationPrefsAction::SetSoundVolume(sound, percent) => {
+                self.sound_volumes.insert(sound, percent.min(MASTER_VOLUME_MAX));
+            }
+            NotificationPrefsAction::ResetSoundVolume(sound) => {
+                self.sound_volumes.remove(&sound);
+            }
+            NotificationPrefsAction::SetSoundPack(pack) => self.sound_pack = pack,
+            NotificationPrefsAction::SetSoundPackOverride(sound, SoundPackOverride::Inherit) => {
+                self.sound_pack_overrides.remove(&sound);
+            }
+            NotificationPrefsAction::SetSoundPackOverride(sound, choice) => {
+                self.sound_pack_overrides.insert(sound, choice);
+            }
+            NotificationPrefsAction::ResetSoundPack => {
+                self.sound_pack = NotificationSoundPack::Original;
+                self.sound_pack_overrides.clear();
+            }
             NotificationPrefsAction::PreviewSound(_)
+            | NotificationPrefsAction::PreviewSoundPack(_)
             | NotificationPrefsAction::SetAfkTimeout(_)
             | NotificationPrefsAction::SetMentionPreference(_) => {}
         }
     }
 
-    /// The master volume brought into 0–200 (a value set on the field directly).
+    /// The volumes brought into 0–200 (values set on the fields directly).
     pub fn normalize(&mut self) {
         self.master_volume = self.master_volume.min(MASTER_VOLUME_MAX);
+        for percent in self.sound_volumes.values_mut() {
+            *percent = (*percent).min(MASTER_VOLUME_MAX);
+        }
     }
 
     /// Whether the sound's switch is on (whatever "Disable all" says).
@@ -395,36 +581,77 @@ impl NotificationPrefs {
         !self.disabled.contains(&sound)
     }
 
+    /// One cue's explicit mix choice, or Inherit if it has none.
+    #[must_use]
+    pub fn pack_override(&self, sound: NotificationSound) -> SoundPackOverride {
+        self.sound_pack_overrides
+            .get(&sound)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The pack that cue playback and preview use.
+    #[must_use]
+    pub fn pack_for(&self, sound: NotificationSound) -> NotificationSoundPack {
+        self.pack_override(sound).pack(self.sound_pack)
+    }
+
     /// The master volume as a gain (1.0 at 100 %).
     #[must_use]
     pub fn master_gain(&self) -> f32 {
-        f32::from(self.master_volume.min(MASTER_VOLUME_MAX)) / 100.0
+        gain_of(self.master_volume)
+    }
+
+    /// The percent the sound plays at: its own volume, else the master volume.
+    #[must_use]
+    pub fn percent(&self, sound: NotificationSound) -> u8 {
+        self.sound_volumes
+            .get(&sound)
+            .copied()
+            .unwrap_or(self.master_volume)
+            .min(MASTER_VOLUME_MAX)
+    }
+
+    /// [`Self::percent`] as a gain, whatever the switches say.
+    #[must_use]
+    pub fn gain(&self, sound: NotificationSound) -> f32 {
+        gain_of(self.percent(sound))
     }
 
     /// The gain the sound plays at; `None` when it does not play (`isSoundEnabled`,
     /// `getEffectiveMultiplier`).
     #[must_use]
     pub fn volume(&self, sound: NotificationSound) -> Option<f32> {
-        (!self.all_disabled && self.enabled(sound)).then(|| self.master_gain())
+        (!self.all_disabled && self.enabled(sound)).then(|| self.gain(sound))
     }
 
     /// The settings as names and values for the `[notifications.sounds]` table (like
     /// [`ShellSettings::stored`](super::ShellSettings::stored)): `master_volume`, `disabled`
     /// ("Disable all notification sounds"), then one switch per sound by its original name
-    /// (`true`: it plays), in the order of [`NotificationSound::ALL`].
+    /// (`true`: it plays), in the order of [`NotificationSound::ALL`], the pack and its
+    /// overrides, and the volume of each sound that has its own.
     #[must_use]
-    pub fn stored(&self) -> Vec<(&'static str, StoredValue)> {
+    pub fn stored(&self) -> Vec<(String, StoredValue)> {
         let mut entries = vec![
-            (
-                MASTER_VOLUME_KEY,
-                StoredValue::Int(i64::from(self.master_volume)),
-            ),
-            (ALL_DISABLED_KEY, StoredValue::Bool(self.all_disabled)),
+            (MASTER_VOLUME_KEY.to_owned(), StoredValue::Int(i64::from(self.master_volume))),
+            (ALL_DISABLED_KEY.to_owned(), StoredValue::Bool(self.all_disabled)),
         ];
         entries.extend(
             NotificationSound::ALL
                 .into_iter()
-                .map(|sound| (sound.as_str(), StoredValue::Bool(self.enabled(sound)))),
+                .map(|sound| (sound.as_str().to_owned(), StoredValue::Bool(self.enabled(sound)))),
+        );
+        entries.push((SOUND_PACK_KEY.to_owned(), StoredValue::Text(self.sound_pack.as_str().to_owned())));
+        entries.extend(NotificationSound::ALL.into_iter().map(|sound| {
+            (
+                format!("{SOUND_PACK_OVERRIDE_PREFIX}{}", sound.as_str()),
+                StoredValue::Text(self.pack_override(sound).as_str().to_owned()),
+            )
+        }));
+        entries.extend(
+            self.sound_volumes
+                .iter()
+                .map(|(sound, percent)| (sound_volume_key(*sound), StoredValue::Int(i64::from((*percent).min(MASTER_VOLUME_MAX))))),
         );
         entries
     }
@@ -440,6 +667,27 @@ impl NotificationPrefs {
                     self.master_volume = u8::try_from(percent).unwrap_or(MASTER_VOLUME_DEFAULT);
                 }
                 (ALL_DISABLED_KEY, StoredValue::Bool(off)) => self.all_disabled = off,
+                (SOUND_PACK_KEY, StoredValue::Text(value)) => {
+                    if let Some(pack) = NotificationSoundPack::parse(&value) {
+                        self.sound_pack = pack;
+                    }
+                }
+                (name, StoredValue::Text(value)) if name.starts_with(SOUND_PACK_OVERRIDE_PREFIX) => {
+                    let sound_name = &name[SOUND_PACK_OVERRIDE_PREFIX.len()..];
+                    if let (Some(sound), Some(choice)) = (
+                        NotificationSound::parse(sound_name),
+                        SoundPackOverride::parse(&value),
+                    ) {
+                        self.apply(NotificationPrefsAction::SetSoundPackOverride(sound, choice));
+                    }
+                }
+                (name, StoredValue::Int(percent)) if name.starts_with(SOUND_VOLUME_PREFIX) => {
+                    if let Some(sound) = sound_of_volume_key(name) {
+                        let percent = percent.clamp(0, i64::from(MASTER_VOLUME_MAX));
+                        let percent = u8::try_from(percent).unwrap_or(MASTER_VOLUME_MAX);
+                        self.apply(NotificationPrefsAction::SetSoundVolume(sound, percent));
+                    }
+                }
                 (name, StoredValue::Bool(on)) => {
                     if let Some(sound) = NotificationSound::parse(name) {
                         self.apply(NotificationPrefsAction::SetSoundEnabled(sound, on));
@@ -449,6 +697,7 @@ impl NotificationPrefs {
                     if name == MASTER_VOLUME_KEY
                         || name == ALL_DISABLED_KEY
                         || NotificationSound::parse(name).is_some()
+                        || sound_of_volume_key(name).is_some()
                     {
                         tracing::warn!(
                             setting = name,
@@ -470,14 +719,19 @@ pub struct NotifPrefsState {
 }
 
 /// The mention preference writes: sent and shown at once, done when the user comes back,
-/// undone when the write fails.
-pub(crate) fn reduce(state: &mut NotifPrefsState, event: &CoreEvent, effects: &mut Effects<'_>) {
+/// undone when the write fails, which `toast` says. A failed write is not sent again.
+pub(crate) fn reduce(
+    state: &mut NotifPrefsState,
+    event: &CoreEvent,
+    toast: &mut Option<String>,
+    effects: &mut Effects<'_>,
+) {
     match event {
         CoreEvent::User(UserAction::Shell(ShellAction::NotificationPrefs(
             NotificationPrefsAction::SetMentionPreference(preference),
         ))) => {
             let patch = UserPatch {
-                mention_flags: Some(preference.flags()),
+                mention_flags: Some(preference.flags().bits()),
                 ..UserPatch::default()
             };
             let id = effects.api(ApiRequest::PatchMe(Box::new(patch)));
@@ -495,6 +749,7 @@ pub(crate) fn reduce(state: &mut NotifPrefsState, event: &CoreEvent, effects: &m
             state.mention_writes.retain(|(sent, _)| sent != id);
             if state.mention_writes.len() != before {
                 tracing::warn!(%error, "a mention preference write failed; reverting");
+                *toast = Some(refusal_text(error));
             }
         }
         _ => {}
@@ -540,7 +795,12 @@ pub(crate) fn follow(view: &ClientView<'_>, event: &CoreEvent, effects: &mut Vec
                 .any(|(_, app)| app.voice.soundboard.player.is_call_clip(tag))
         };
         effects.retain_mut(|effect| match effect {
-            Effect::Audio(AudioCommand::PlayChime(_) | AudioCommand::PlayChimeAt { .. }) => false,
+            Effect::Audio(
+                AudioCommand::PlayChime(_)
+                | AudioCommand::PlayChimeAt { .. }
+                | AudioCommand::PlayChimeInPackAt { .. }
+                | AudioCommand::PreviewNotificationSoundPack { .. },
+            ) => false,
             Effect::Audio(AudioCommand::PlayClip { gain, tag, .. }) if is_call_clip(*tag) => {
                 *gain = 0.0;
                 true
@@ -552,10 +812,14 @@ pub(crate) fn follow(view: &ClientView<'_>, event: &CoreEvent, effects: &mut Vec
         let Effect::Audio(AudioCommand::PlayChime(chime)) = *effect else {
             return true;
         };
-        match sound_volume(machine, NotificationSound::of_chime(chime)) {
+        let sound = NotificationSound::of_chime(chime);
+        match sound_volume(machine, sound) {
             None => false,
             Some(gain) => {
-                if (gain - 1.0).abs() > f32::EPSILON {
+                let pack = with_prefs(machine, |prefs| prefs.pack_for(sound));
+                if pack != NotificationSoundPack::Original {
+                    *effect = Effect::Audio(AudioCommand::PlayChimeInPackAt { chime, pack, gain });
+                } else if (gain - 1.0).abs() > f32::EPSILON {
                     *effect = Effect::Audio(AudioCommand::PlayChimeAt { chime, gain });
                 }
                 true
@@ -568,19 +832,38 @@ pub(crate) fn follow(view: &ClientView<'_>, event: &CoreEvent, effects: &mut Vec
         NotificationPrefsAction::PreviewSound(sound),
     ))) = event
     {
+        let (all_disabled, gain, pack) = with_prefs(machine, |prefs| {
+            (
+                prefs.all_disabled,
+                prefs.gain(*sound),
+                prefs.pack_for(*sound),
+            )
+        });
+        if !all_disabled && !silent {
+            let chime = sound.chime();
+            effects.push(Effect::Audio(if pack == NotificationSoundPack::Original {
+                AudioCommand::PlayChimeAt { chime, gain }
+            } else {
+                AudioCommand::PlayChimeInPackAt { chime, pack, gain }
+            }));
+        }
+    }
+    if let CoreEvent::User(UserAction::Shell(ShellAction::NotificationPrefs(
+        NotificationPrefsAction::PreviewSoundPack(pack),
+    ))) = event
+    {
         let (all_disabled, gain) =
             with_prefs(machine, |prefs| (prefs.all_disabled, prefs.master_gain()));
-        if !all_disabled && !silent {
-            effects.push(Effect::Audio(AudioCommand::PlayChimeAt {
-                chime: sound.chime(),
+        if !all_disabled && !silent && machine.shell.sound_allowed {
+            effects.push(Effect::Audio(AudioCommand::PreviewNotificationSoundPack {
+                pack: *pack,
                 gain,
             }));
         }
     }
 }
 
-/// The mention preference shown: the newest write on its way, else the user's
-/// `mention_flags`.
+/// The mention preference shown: the newest write on its way, else the user's.
 #[must_use]
 pub fn mention_preference(app: &App) -> MentionPreference {
     app.machine
@@ -592,8 +875,7 @@ pub fn mention_preference(app: &App) -> MentionPreference {
         .or_else(|| {
             app.session
                 .user()
-                .and_then(|user| user.mention_flags)
-                .map(MentionPreference::from_flags)
+                .map(|user| MentionPreference::from_flags(user.mention_reply()))
         })
         .unwrap_or_default()
 }
@@ -668,6 +950,13 @@ pub struct SoundRow {
     pub preview_label: &'static str,
     /// Shown before "Show more sound effects".
     pub common: bool,
+    /// The per-cue pack choice; Inherit uses the selected whole-pack value.
+    pub pack_override: SoundPackOverride,
+    /// 0–200 %: the sound's own volume, else the master volume.
+    pub volume: u8,
+    /// The reset button shows when the sound has its own volume and sounds are on.
+    pub can_reset_volume: bool,
+    pub reset_volume_label: &'static str,
 }
 
 /// The Sounds section (`NotificationsTabSounds.tsx`).
@@ -685,8 +974,20 @@ pub struct SoundsSection {
     /// The reset button shows when the volume is not the default and sounds are on.
     pub can_reset_master: bool,
     pub reset_label: &'static str,
+    /// The whole-pack choice used by cues that inherit.
+    pub sound_pack: NotificationSoundPack,
+    /// Label for the whole-pack chooser.
+    pub sound_pack_label: &'static str,
+    /// The pack audition button label.
+    pub sound_pack_preview_label: &'static str,
+    /// Whether the sound-pack audition button is disabled by the master mute.
+    pub sound_pack_preview_disabled: bool,
+    /// Reset label for the pack and its per-cue overrides.
+    pub sound_pack_reset_label: &'static str,
     pub disable_all: PrefSwitch,
     pub sounds: Vec<SoundRow>,
+    /// How many sounds have their own volume; `None` when none has.
+    pub volume_overrides_label: Option<String>,
     pub show_more_label: &'static str,
     pub show_fewer_label: &'static str,
 }
@@ -705,6 +1006,15 @@ fn minutes_label(minutes: u8) -> String {
         "1 minute".to_owned()
     } else {
         format!("{minutes} minutes")
+    }
+}
+
+/// "1 sound with its own volume", "{n} sounds with their own volume"; `None` for none.
+fn volume_overrides_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 sound with its own volume".to_owned()),
+        _ => Some(format!("{count} sounds with their own volume")),
     }
 }
 
@@ -791,6 +1101,11 @@ pub fn notifications_page(app: &App) -> NotificationsPageModel {
         master_disabled: all_disabled,
         can_reset_master: !all_disabled && prefs.master_volume != MASTER_VOLUME_DEFAULT,
         reset_label: "Reset to default volume",
+        sound_pack: prefs.sound_pack,
+        sound_pack_label: "Default sound pack",
+        sound_pack_preview_label: "Preview pack",
+        sound_pack_preview_disabled: all_disabled,
+        sound_pack_reset_label: "Reset pack and mix",
         disable_all: PrefSwitch {
             label: "Disable all notification sounds",
             description: Some("Your existing notification sound settings will be preserved."),
@@ -806,8 +1121,13 @@ pub fn notifications_page(app: &App) -> NotificationsPageModel {
                 disabled: all_disabled,
                 preview_label: "Preview sound",
                 common: sound.common(),
+                pack_override: prefs.pack_override(sound),
+                volume: prefs.percent(sound),
+                can_reset_volume: !all_disabled && prefs.sound_volumes.contains_key(&sound),
+                reset_volume_label: "Reset to master volume",
             })
             .collect(),
+        volume_overrides_label: volume_overrides_label(prefs.sound_volumes.len()),
         show_more_label: "Show more sound effects",
         show_fewer_label: "Show fewer sound effects",
     };

@@ -213,6 +213,56 @@ fn cleared(effects: &Out, owner: AccountKey) -> Option<usize> {
 }
 
 #[test]
+fn disabled_location_tabs_do_not_redirect_account_switches_or_mutate_saved_tabs() {
+    use flaxative_core::desktop_tabs::DesktopTabAction as Tab;
+    let mut client = two_worlds();
+    let a = key(1);
+    let b = key(2);
+    let quiet = Snowflake(1_554_245_927_860_961_281);
+    client.apply(ClientEvent::Client(ClientAction::BringToFront(a)));
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::User(UserAction::SelectChannel(CHANNEL)),
+    ));
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::SetEnabled(true),
+    )));
+    let current = client
+        .machine()
+        .settings
+        .as_ref()
+        .unwrap()
+        .desktop_tabs
+        .clone();
+    assert_eq!(current.tabs.len(), 1);
+    assert_eq!(current.tabs[0].channel, CHANNEL);
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::SetEnabled(false),
+    )));
+    let stored = client
+        .machine()
+        .settings
+        .as_ref()
+        .unwrap()
+        .desktop_tabs
+        .clone();
+    assert!(!stored.enabled);
+    assert_eq!(stored.tabs, current.tabs);
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::User(UserAction::SelectChannel(quiet)),
+    ));
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(quiet));
+    client.apply(ClientEvent::Client(ClientAction::BringToFront(b)));
+    client.apply(ClientEvent::Client(ClientAction::BringToFront(a)));
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(quiet));
+    assert_eq!(
+        client.machine().settings.as_ref().unwrap().desktop_tabs,
+        stored
+    );
+}
+
+#[test]
 fn add_second_account_appends_and_fronts() {
     let mut client = empty_client();
     let a = first_account(&mut client, &first(), LOGIN_CHARLES);

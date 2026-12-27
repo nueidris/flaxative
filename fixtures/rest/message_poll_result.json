@@ -1,0 +1,77 @@
+{
+  "id": "1569900000000000021",
+  "channel_id": "1533494601355112451",
+  "author": {
+    "id": "1533492756723935786",
+    "username": "charles",
+    "discriminator": "0001",
+    "global_name": "Charles",
+    "avatar": "a5a5a5a5f00df00df00df00da5a5a5a5",
+    "avatar_color": 4886754,
+    "flags": 0
+  },
+  "type": 46,
+  "flags": 0,
+  "content": "",
+  "timestamp": "2026-12-11T12:00:03.000Z",
+  "edited_timestamp": null,
+  "pinned": false,
+  "mention_everyone": false,
+  "tts": false,
+  "mentions": [
+    {
+      "id": "1533492756723935786",
+      "username": "charles",
+      "discriminator": "0001",
+      "global_name": "Charles",
+      "avatar": "a5a5a5a5f00df00df00df00da5a5a5a5",
+      "avatar_color": 4886754,
+      "flags": 0
+    }
+  ],
+  "mention_roles": [],
+  "embeds": [
+    {
+      "type": "poll_result",
+      "fields": [
+        {
+          "name": "poll_question_text",
+          "value": "Where should we eat?",
+          "inline": false
+        },
+        {
+          "name": "victor_answer_votes",
+          "value": "3",
+          "inline": false
+        },
+        {
+          "name": "total_votes",
+          "value": "4",
+          "inline": false
+        },
+        {
+          "name": "victor_answer_id",
+          "value": "1",
+          "inline": false
+        },
+        {
+          "name": "victor_answer_text",
+          "value": "Pizza",
+          "inline": false
+        },
+        {
+          "name": "victor_answer_emoji_name",
+          "value": "🍕",
+          "inline": false
+        }
+      ]
+    }
+  ],
+  "attachments": [],
+  "stickers": [],
+  "message_reference": {
+    "channel_id": "1533494601355112451",
+    "message_id": "1569900000000000020",
+    "type": 0
+  }
+}

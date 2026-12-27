@@ -245,6 +245,32 @@ fn ack_only_when_bottom_visible_and_focused() {
 }
 
 #[test]
+fn disabled_tabs_keep_acks_for_the_visible_left_channel_even_with_a_saved_split() {
+    use flaxative_core::{AccountKey, LocalSettings};
+    use std::sync::Arc;
+    let mut app = app();
+    // The disabled preference must make even a previous live narrow split inert.
+    let mut settings = LocalSettings::new(uuid::Uuid::nil(), String::new())
+        .split()
+        .0;
+    let tabs = &mut settings.desktop_tabs;
+    let left = tabs.open(AccountKey::FIRST, TEXT).unwrap();
+    let right = tabs.open(AccountKey::FIRST, QUIET).unwrap();
+    assert!(tabs.open_split(left, right));
+    tabs.split_is_narrow = true;
+    tabs.split_narrow_right = true;
+    assert!(!tabs.enabled);
+    Arc::make_mut(&mut app.machine).settings = Some(settings);
+    open_text(&mut app);
+    app.apply(user(UserAction::WindowFocus(true)));
+    assert_eq!(
+        acks(&app.apply(at_bottom(TEXT, true))),
+        vec![(TEXT, Snowflake(LAST))]
+    );
+    assert!(!unread(&app, TEXT));
+}
+
+#[test]
 fn no_ack_for_unselected_channel() {
     let mut app = app();
     open_text(&mut app);

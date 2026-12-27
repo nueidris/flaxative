@@ -9,9 +9,10 @@
 
 use fluxer_proto::{Message as ProtoMessage, MessageType, Snowflake, UserPartial};
 
-use crate::App;
+use super::polls::{PollResultModel, plain_text};
 use crate::selectors::members::display_name;
 use crate::voice::{VoiceConnection, VoiceTarget};
+use crate::{App, GuildRecord};
 
 /// The welcomes of `SystemMessageUtils.getGuildJoinMessage`, in its order; one is picked by
 /// the message id's timestamp modulo their number.
@@ -116,6 +117,8 @@ pub enum SystemIcon {
     ThreadCreated,
     /// `ArrowRightIcon` in green: the channel follows an announcement channel.
     FollowAdd,
+    /// `ChartBarHorizontalIcon`: a poll closed.
+    Poll,
 }
 
 /// What a link of a system message does.
@@ -207,6 +210,16 @@ fn plain(text: &str) -> Part {
     Part::Text(text.to_owned())
 }
 
+/// The way to the message `message` is about.
+#[must_use]
+pub fn referenced(message: &ProtoMessage) -> Option<Link> {
+    let reference = message.message_reference.as_ref()?;
+    Some(Link::JumpToMessage {
+        channel_id: reference.channel_id,
+        message_id: reference.message_id?,
+    })
+}
+
 /// The system message `message` is, or `None` for a message the row draws as a user's.
 #[must_use]
 pub fn model(app: &App, message: &ProtoMessage, guild: Option<Snowflake>) -> Option<SystemModel> {
@@ -220,13 +233,7 @@ pub fn model(app: &App, message: &ProtoMessage, guild: Option<Snowflake>) -> Opt
             (SystemIcon::Join, vec![plain(before), author, plain(after)])
         }
         MessageType::ChannelPinnedMessage => {
-            let pinned = message.message_reference.as_ref().and_then(|reference| {
-                Some(Link::JumpToMessage {
-                    channel_id: reference.channel_id,
-                    message_id: reference.message_id?,
-                })
-            });
-            let a_message = match pinned {
+            let a_message = match referenced(message) {
                 Some(link) => Part::Link {
                     label: "a message".to_owned(),
                     link,
@@ -336,6 +343,23 @@ pub fn model(app: &App, message: &ProtoMessage, guild: Option<Snowflake>) -> Opt
                 ],
             )
         }
+        // `PollResultMessage.tsx`.
+        MessageType::PollResult => {
+            let question = PollResultModel::of(message)
+                .map(|result| plain_text(&result.question).to_owned())
+                .unwrap_or_default();
+            let question = match referenced(message) {
+                Some(link) => Part::Link {
+                    label: question,
+                    link,
+                },
+                None => Part::Name(question),
+            };
+            (
+                SystemIcon::Poll,
+                vec![author, plain("'s poll "), question, plain(" has closed.")],
+            )
+        }
         _ => return None,
     };
     let parts = parts
@@ -400,9 +424,13 @@ pub fn is_thread_starter(message: &ProtoMessage) -> bool {
 #[must_use]
 pub fn author_color(app: &App, guild: Option<Snowflake>, user: Snowflake) -> Option<u32> {
     let record = app.guilds.by_id.get(&guild?)?;
-    let member = record.members.get(&user)?;
-    member
-        .roles
+    role_color(record, &record.members.get(&user)?.roles)
+}
+
+/// The colour (`0xRRGGBB`) of the highest of `roles` in `record` that has a colour.
+#[must_use]
+pub fn role_color(record: &GuildRecord, roles: &[Snowflake]) -> Option<u32> {
+    roles
         .iter()
         .filter_map(|role| record.roles.get(role))
         .filter(|role| role.color != 0)

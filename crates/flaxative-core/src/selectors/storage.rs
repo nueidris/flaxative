@@ -7,19 +7,19 @@ use crate::app::App;
 use crate::shell::StorageProblem;
 
 /// After a failed upgrade, or a released profile whose settings could not be read.
-pub const UPGRADE_FAILED_NOTICE: &str = "Your settings could not be read or updated, so \
+pub const UPGRADE_FAILED_NOTICE: &str = crate::product_text!("Your settings could not be read or updated, so \
 nothing you change now will be saved, and if you sign in again you will have to sign in at \
-the next start too. Flaxative will try again the next time it starts.";
+the next start too. ", " will try again the next time it starts.");
 
 /// After a settings file that could not be read.
-pub const UNREADABLE_NOTICE: &str = "Your settings file could not be read, so changes to \
+pub const UNREADABLE_NOTICE: &str = crate::product_text!("Your settings file could not be read, so changes to \
 settings and to your list of accounts won't be saved this time, and an account you add \
-won't be kept. Flaxative will try again the next time it starts.";
+won't be kept. ", " will try again the next time it starts.");
 
 /// After one account's file that could not be read.
-pub const ACCOUNT_FILE_NOTICE: &str = "One account's saved data could not be read, so its \
-drafts and preferences won't be saved this time. Everything else is saved. Flaxative will \
-try again the next time it starts.";
+pub const ACCOUNT_FILE_NOTICE: &str = crate::product_text!("One account's saved data could not be read, so its \
+drafts and preferences won't be saved this time. Everything else is saved. ", " will \
+try again the next time it starts.");
 
 /// The banner's text while storage is read-only this session; `None` otherwise.
 #[must_use]

@@ -53,6 +53,7 @@ use std::fmt;
 
 use fluxer_proto::Theme;
 use fluxer_proto::models::UserSettingsPatch;
+use fluxer_proto::prefs::KeybindEdit;
 
 use crate::admin::Admin;
 use crate::admin::sudo::AccountOutcome;
@@ -156,6 +157,18 @@ pub enum SettingsAction {
     /// Change members of the synced preferences' accessibility and privacy blocks: shown at
     /// once, sent through the queue as one `synced_preferences` member built at send time.
     WritePrefs(Vec<PrefsChange>),
+    /// Add/remove a visible channel shortcut through the account's synced-preferences queue.
+    EditFavoriteChannel(fluxer_proto::prefs::FavoriteChannelEdit),
+    /// Edit a stable Favorite category in the latest synced state.
+    EditFavoriteCategory(fluxer_proto::prefs::FavoriteCategoryEdit),
+    /// Set one existing category's collapse state.
+    SetFavoriteCategoryCollapsed(fluxer_proto::prefs::FavoriteCategoryCollapse),
+    /// Move an accessible existing Favorite channel to a category.
+    MoveFavoriteChannel(fluxer_proto::prefs::FavoriteChannelCategoryEdit),
+    /// Reorder a Favorite channel relative to a stable sibling channel ID.
+    ReorderFavoriteChannel(fluxer_proto::prefs::FavoriteChannelReorderEdit),
+    /// Hide muted channels in the dedicated Favorites workspace.
+    SetFavoriteHideMutedChannels(bool),
     /// Change a machine-local setting (spec §5.4): written to `settings.toml` at once.
     Local(LocalChange),
     /// A change of the Themes and Appearance pages that a rule turns into the writes above
@@ -174,6 +187,82 @@ pub enum SettingsAction {
     Streamer(streamer::StreamerAction),
     /// "Copy voice diagnostics" in the user-area popout, in developer mode (#1226).
     CopyVoiceDiagnostics,
+    /// Change one record of the account's synced shortcuts, through the queue. Nothing is sent
+    /// when the record is not there or already is as asked. The local shortcuts do not change.
+    EditSyncedKeybind(Box<KeybindEdit>),
+}
+
+/// The visible guild channel this Favorites edit names. Menus, rendering and queued
+/// actions use the same membership and channel-type permission gate.
+#[must_use]
+pub fn favorite_channel_allowed(
+    app: &crate::App,
+    edit: &fluxer_proto::prefs::FavoriteChannelEdit,
+) -> bool {
+    favorite_channel(app, &edit.channel_id, &edit.guild_id).is_some()
+}
+
+/// Resolve only currently accessible, supported guild channels. No fetch or speculative shortcut.
+#[must_use]
+pub fn favorite_channel<'a>(
+    app: &'a crate::App,
+    channel_id: &str,
+    guild_id: &str,
+) -> Option<&'a fluxer_proto::Channel> {
+    use fluxer_proto::ChannelType;
+    let channel = app.channels.by_id.get(&channel_id.parse().ok()?)?;
+    let me = app.session.user()?.id;
+    let record = app.guilds.by_id.get(&channel.guild_id?)?;
+    if record.unavailable || (record.guild.owner_id != me && !record.members.contains_key(&me)) {
+        return None;
+    }
+    (channel.id.to_string() == channel_id
+        && channel.guild_id?.to_string() == guild_id
+        && matches!(
+            channel.r#type,
+            ChannelType::GuildText
+                | ChannelType::GuildAnnouncement
+                | ChannelType::GuildVoice
+                | ChannelType::GuildLink
+                | ChannelType::GuildForum
+                | ChannelType::GuildMedia
+        )
+        && crate::selectors::sidebar::can_view(app, channel))
+    .then_some(channel)
+}
+
+/// Whether a rendered desired membership change still differs from current state.
+#[must_use]
+pub fn favorite_channel_change(app: &crate::App, edit: &fluxer_proto::prefs::FavoriteChannelEdit) -> bool {
+    favorite_channel_allowed(app, edit) && app.user_settings.queue.prefs().is_some_and(|current| {
+        current.favorites.channels.iter().any(|entry| {
+            entry.channel_id == edit.channel_id && entry.guild_id == edit.guild_id
+        }) != edit.favorite
+    })
+}
+
+/// Toggle the current account's membership of an accessible channel, through the same
+/// ordered write used by the channel menu. None when settings or access are unavailable.
+#[must_use]
+pub fn favorite_channel_toggle(
+    app: &crate::App,
+    channel_id: fluxer_proto::Snowflake,
+) -> Option<fluxer_proto::prefs::FavoriteChannelEdit> {
+    let channel = app.channels.by_id.get(&channel_id)?;
+    let channel_id = channel_id.to_string();
+    let guild_id = channel.guild_id?.to_string();
+    favorite_channel(app, &channel_id, &guild_id)?;
+    let current = app.user_settings.queue.prefs()?;
+    let favorite = !current
+        .favorites
+        .channels
+        .iter()
+        .any(|entry| entry.channel_id == channel_id && entry.guild_id == guild_id);
+    Some(fluxer_proto::prefs::FavoriteChannelEdit {
+        channel_id,
+        guild_id,
+        favorite,
+    })
 }
 
 /// The write of the "Developer mode" switch (`AdvancedClientDeveloperControls.tsx:16`):

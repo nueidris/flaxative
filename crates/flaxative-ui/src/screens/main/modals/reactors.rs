@@ -11,22 +11,24 @@
 
 use flaxative_core::chat::EmojiRef;
 use flaxative_core::chat::reactions::same_emoji;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, Avatar, UserAction};
 use fluxer_proto::{Permissions, ReactionEmoji, Snowflake, UserPartial};
 use iced::widget::text::LineHeight;
 use iced::widget::{
     Column, button, column, container, mouse_area, opaque, row, scrollable, space, stack, svg, text,
 };
-use iced::{Center, Color, Fill, Length, Padding, Pixels, border};
+use iced::{Center, Fill, Length, Padding, Pixels, border};
 
 use crate::Element;
 use crate::screens::main::media;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
-use crate::theme::palette;
+use crate::theme::skin::surface;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::message_content::reactions;
-use crate::widgets::{avatar, emoji, message_row, tooltip};
+use crate::widgets::{avatar, emoji, message_row, modal, tooltip};
 
 /// `.modalRoot { width: 36.25rem }`.
 pub const WIDTH: f32 = 580.0;
@@ -41,8 +43,6 @@ pub const LOAD_MORE_AT: f32 = 0.8;
 
 /// `.modalRoot { border-radius: 1rem }`.
 const RADIUS: f32 = 16.0;
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-const BACKDROP: Color = palette::BACKDROP;
 /// `.sidebar { width: 6rem }`.
 const SIDEBAR: f32 = 96.0;
 /// `.filtersListVertical { gap: 0.25rem; padding: 0.35rem 0.35rem 0.45rem 0.35rem }`.
@@ -106,6 +106,23 @@ pub struct ReactorRow {
     pub removable: bool,
 }
 
+impl ReactorRow {
+    pub(super) fn of(
+        app: &App,
+        guild: Option<Snowflake>,
+        user: &UserPartial,
+        removable: bool,
+    ) -> Self {
+        Self {
+            user_id: user.id,
+            name: message_row::author_name(app, guild, user),
+            tag: tag(user),
+            avatar: message_row::author_avatar(app, guild, user),
+            removable,
+        }
+    }
+}
+
 /// What the modal shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReactorsModel {
@@ -157,13 +174,7 @@ pub fn model(app: &App) -> Option<ReactorsModel> {
     let rows = reactors
         .users
         .iter()
-        .map(|user| ReactorRow {
-            user_id: user.id,
-            name: message_row::author_name(app, guild, user),
-            tag: tag(user),
-            avatar: message_row::author_avatar(app, guild, user),
-            removable: moderator || Some(user.id) == me,
-        })
+        .map(|user| ReactorRow::of(app, guild, user, moderator || Some(user.id) == me))
         .collect();
     Some(ReactorsModel {
         channel_id: reactors.channel_id,
@@ -230,20 +241,13 @@ pub fn over<'a, M: Clone + 'a>(
     wrap: impl Fn(Message) -> M + Clone + 'a,
 ) -> Element<'a, M> {
     let close = wrap(Message::Close);
-    let modal = view(model, app, state).map(wrap);
+    let card = view(model, app, state).map(wrap);
     let layer = stack![
         opaque(
-            mouse_area(
-                container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                    container::Style {
-                        background: Some(BACKDROP.into()),
-                        ..container::Style::default()
-                    }
-                })
-            )
-            .on_press(close.clone())
+            mouse_area(container(space().width(Fill).height(Fill)).style(modal::backdrop_style))
+                .on_press(close.clone())
         ),
-        container(opaque(modal)).center(Fill),
+        container(opaque(card)).center(Fill),
     ];
     stack![
         base,
@@ -271,21 +275,48 @@ pub fn view<'a>(
         .width(Fill);
     let sidebar = container(scrollable(tabs).height(Fill))
         .width(SIDEBAR)
-        .height(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_secondary.into()),
-            // A child is not clipped to its parent's rounded corners: round its own.
-            border: border::rounded(border::left(RADIUS)),
-            ..container::Style::default()
-        });
+        .height(Fill);
 
+    let panel = people_panel(
+        &model.rows,
+        model.loading.then_some(LOADING),
+        state,
+        Message::Scrolled,
+        Some(Message::Remove),
+    );
+    let content = container(panel)
+        .padding(LIST_PADDING)
+        .width(Fill)
+        .height(Fill);
+    container(row![sidebar, content])
+        .width(WIDTH)
+        .height(HEIGHT)
+        .clip(true)
+        .style(surface(Part::Modal, |theme: &Theme| container::Style {
+            background: Some(theme.colors().background_secondary.into()),
+            border: border::rounded(RADIUS),
+            ..container::Style::default()
+        }))
+        .on_glass(Part::Modal, RADIUS)
+}
+
+/// `.reactionListPanel`: the scrolled list of `rows`, or `note` while there are none.
+/// `on_scroll` hears the share of its height it is at; `on_remove` is the X of the removable
+/// rows.
+pub(super) fn people_panel<'a, M: Clone + 'a>(
+    rows: &[ReactorRow],
+    note: Option<&'static str>,
+    state: &'a media::State,
+    on_scroll: fn(f32) -> M,
+    on_remove: Option<fn(Snowflake) -> M>,
+) -> Element<'a, M> {
     let mut list = Column::new().width(Fill);
-    for (index, reactor) in model.rows.iter().enumerate() {
-        list = list.push(reactor_row(reactor, index == 0, state));
+    for (index, reactor) in rows.iter().enumerate() {
+        list = list.push(reactor_row(reactor, index == 0, state, on_remove));
     }
-    if model.loading && model.rows.is_empty() {
+    if let Some(note) = note.filter(|_| rows.is_empty()) {
         list = list.push(
-            container(text(LOADING).size(13.6).style(|theme: &Theme| text::Style {
+            container(text(note).size(13.6).style(|theme: &Theme| text::Style {
                 color: Some(theme.colors().text_primary_muted),
             }))
             .center_x(Fill)
@@ -294,8 +325,8 @@ pub fn view<'a>(
     }
     let list = scrollable(list)
         .height(Fill)
-        .on_scroll(|viewport| Message::Scrolled(viewport.relative_offset().y));
-    let panel = container(list)
+        .on_scroll(move |viewport| on_scroll(viewport.relative_offset().y));
+    container(list)
         .width(Fill)
         .height(Fill)
         .padding(Padding {
@@ -312,24 +343,6 @@ pub fn view<'a>(
                     .color(colors.border_color),
                 ..container::Style::default()
             }
-        });
-    let content = container(panel)
-        .padding(LIST_PADDING)
-        .width(Fill)
-        .height(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_secondary.into()),
-            border: border::rounded(border::right(RADIUS)),
-            ..container::Style::default()
-        });
-    container(row![sidebar, content])
-        .width(WIDTH)
-        .height(HEIGHT)
-        .clip(true)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_primary.into()),
-            border: border::rounded(RADIUS),
-            ..container::Style::default()
         })
         .into()
 }
@@ -407,11 +420,12 @@ fn emoji_view<'a>(emoji: &EmojiRef, draw: reactions::Draw<'_>) -> Element<'a, Me
 }
 
 /// `.reactorItem`: avatar, name, tag, and the X when it may be removed.
-fn reactor_row<'a>(
+fn reactor_row<'a, M: Clone + 'a>(
     reactor: &ReactorRow,
     first: bool,
     state: &'a media::State,
-) -> Element<'a, Message> {
+    on_remove: Option<fn(Snowflake) -> M>,
+) -> Element<'a, M> {
     let picture = match &reactor.avatar {
         Avatar::Default(index) => avatar::Source::Default(*index),
         remote => state.avatar(remote, media::Animate::No),
@@ -445,7 +459,7 @@ fn reactor_row<'a>(
     ]
     .spacing(ROW_GAP)
     .align_y(Center);
-    if reactor.removable {
+    if let Some(on_remove) = on_remove.filter(|_| reactor.removable) {
         let remove = button(
             svg(icons::svg(IconName::X))
                 .width(REMOVE_ICON)
@@ -459,7 +473,7 @@ fn reactor_row<'a>(
         )
         .padding(0)
         .style(|_: &Theme, _| button::Style::default())
-        .on_press(Message::Remove(reactor.user_id));
+        .on_press(on_remove(reactor.user_id));
         line = line.push(
             container(tooltip::tooltip_for(
                 remove,

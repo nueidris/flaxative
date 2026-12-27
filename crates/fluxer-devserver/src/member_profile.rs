@@ -18,15 +18,19 @@
 //!   unclaimed one `UNCLAIMED_ACCOUNTS_CAN_ONLY_SET_EMAIL_VIA_TOKEN` on `profile`; discovery's
 //!   `features.interaction_tier = "enforced"` allows both) and an account that is not limited
 //!   (`403 ACCOUNT_LIMITED`);
-//! - `feature_per_guild_profiles` (`:721-741`, default 0): off, `avatar`, `banner`, `bio` and
-//!   `accent_color` are dropped silently; `nick`, `pronouns` and `profile_flags` are always
-//!   taken;
+//! - a new avatar (fluxer PR 4799, `fb582ec5`): whatever the interaction tier, an unverified
+//!   account is `403 PROFILE_EMAIL_VERIFICATION_REQUIRED`; an animated one without
+//!   `feature_animated_avatar` is `ANIMATED_AVATARS_REQUIRE_PREMIUM` on `avatar`; `null` is
+//!   always taken;
+//! - `feature_per_guild_profiles` (`:721-741`, default 0): off, `banner`, `bio` and
+//!   `accent_color` are dropped silently (`avatar` too with `drops_avatar`, an instance older
+//!   than that PR); `nick`, `pronouns` and `profile_flags` are always taken;
 //! - in the server's order (`:742-846`): `profile_flags` stored; the avatar and the banner each
 //!   count against 25 per thirty minutes per community whenever they are sent (`null` too),
 //!   then `prepareAssetUpload` (`api/infrastructure/EntityAssetService.ts:372-378`): over the
 //!   account's `avatar_max_size` is `IMAGE_SIZE_EXCEEDS_LIMIT`, bytes the `image` crate cannot
-//!   read (SVG aside) `INVALID_IMAGE_FORMAT`; **no** grant is checked (neither
-//!   `feature_animated_avatar` nor `feature_animated_banner`); a changed bio, accent colour or
+//!   read (SVG aside) `INVALID_IMAGE_FORMAT`; the banner's grant (`feature_animated_banner`)
+//!   is not checked; a changed bio, accent colour or
 //!   pronouns counts against 25 per thirty minutes per community; past a limit the refusal is
 //!   a validation error on that member (`AVATAR_CHANGED_TOO_MANY_TIMES` and its siblings);
 //! - the answer is the member with its full user (`GuildModel.ts:131-139`: `profile_flags`
@@ -95,13 +99,20 @@ const TIMEOUT_MS: i64 = 24 * 60 * 60 * 1000;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CommunityProfileConfig {
-    /// `feature_per_guild_profiles`: avatars, banners, bios and accent colours per community.
+    /// `feature_per_guild_profiles`: banners, bios and accent colours per community.
     #[serde(default)]
     pub(crate) per_guild_profiles: bool,
+    /// An instance older than fluxer PR 4799: without `per_guild_profiles` the avatar is
+    /// dropped silently too.
+    #[serde(default)]
+    pub(crate) drops_avatar: bool,
     /// The account's `account_tier` (`verified`, `unverified` or `unclaimed`); `None` keeps
     /// `READY`'s (none: verified).
     #[serde(default)]
     pub(crate) account_tier: Option<String>,
+    /// Discovery's `features.interaction_tier` is `enforced`.
+    #[serde(default)]
+    pub(crate) interaction_tier_enforced: bool,
     /// The account's messaging is paused (`account_limited`).
     #[serde(default)]
     pub(crate) account_limited: bool,
@@ -189,8 +200,12 @@ impl CommunityProfileConfig {
 }
 
 /// Says in the limit document's `default` rule whether the instance has per-community
-/// profiles, so that what the client resolves agrees with what this server takes.
+/// profiles, and in `features` whether the interaction tier is enforced, so that what the
+/// client resolves agrees with what this server takes.
 pub(crate) fn announce_limits(well_known: &mut Value, config: &CommunityProfileConfig) {
+    if config.interaction_tier_enforced {
+        well_known["features"]["interaction_tier"] = json!("enforced");
+    }
     if let Some(overrides) = crate::profile_edit::default_overrides(well_known) {
         overrides[FEATURE_PER_GUILD_PROFILES] = json!(u8::from(config.per_guild_profiles));
     }
@@ -340,6 +355,14 @@ struct Change {
     counted: Vec<Counter>,
 }
 
+fn email_verification_required() -> Refused {
+    Refused::new(
+        403,
+        "PROFILE_EMAIL_VERIFICATION_REQUIRED",
+        "Email verification is required for this action.",
+    )
+}
+
 /// A member's `communication_disabled_until` still ahead.
 fn timed_out(member: &Value) -> bool {
     member["communication_disabled_until"]
@@ -367,11 +390,7 @@ impl World {
         let enforced = self.well_known["features"]["interaction_tier"] == "enforced";
         match config.account_tier.as_deref() {
             Some(fluxer_proto::ACCOUNT_TIER_UNVERIFIED) if !enforced => {
-                return Err(Refused::new(
-                    403,
-                    "PROFILE_EMAIL_VERIFICATION_REQUIRED",
-                    "Email verification is required for this action.",
-                ));
+                return Err(email_verification_required());
             }
             Some(fluxer_proto::ACCOUNT_TIER_UNCLAIMED) if !enforced => {
                 return Err(Refused::form(
@@ -427,8 +446,25 @@ impl World {
         if members.any() {
             self.check_account()?;
         }
-        if !self.community_profile.per_guild_profiles {
+        let per_guild = self.community_profile.per_guild_profiles;
+        if self.community_profile.drops_avatar && !per_guild {
             members.avatar = None;
+        }
+        if let Some(Some(upload)) = &members.avatar {
+            if self.community_profile.account_tier.as_deref()
+                == Some(fluxer_proto::ACCOUNT_TIER_UNVERIFIED)
+            {
+                return Err(email_verification_required());
+            }
+            if upload.animated && !self.profile_config.animated_avatar {
+                return Err(Refused::form_message(
+                    "avatar",
+                    "ANIMATED_AVATARS_REQUIRE_PREMIUM",
+                    "Animated avatars require Premium.",
+                ));
+            }
+        }
+        if !per_guild {
             members.banner = None;
             members.bio = None;
             members.accent_color = None;

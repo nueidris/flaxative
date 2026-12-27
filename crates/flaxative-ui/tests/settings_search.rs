@@ -10,6 +10,7 @@ use flaxative_core::settings_tabs::TABS;
 use flaxative_core::{App, SettingsTab, UserAction};
 use flaxative_ui::keybinds::{Chord, Command, Context, Key, resolve};
 use flaxative_ui::screens::settings::{self, Message, Outcome, nav, search};
+use flaxative_ui::widgets::settings_shell::{PAGE_ID, SIDEBAR_ID};
 
 mod common;
 mod headless;
@@ -87,6 +88,7 @@ fn not_a_row(text: &str) -> bool {
         "Add shortcut",
         "No shortcut set",
         "Global shortcut",
+        "Search keybinds…",
         // Settings → Accounts: an account's buttons and states.
         "Switch to",
         "Move up",
@@ -98,10 +100,12 @@ fn not_a_row(text: &str) -> bool {
         "Expired",
         "Can't reach the instance",
         // Sentences in place of rows, or about them.
-        "Not available in Flaxative yet.",
+        "Not available in Aurora yet.",
         // The "Badges" section while its list loads (#1095).
         "Loading…",
         "Other settings",
+        // The Interface preview is a synthetic channel, not a setting.
+        settings::appearance::TYPING_PREVIEW_CHANNEL,
         "No blocked users",
         "You haven't blocked anyone yet.",
         "Profile banners are not enabled on this instance.",
@@ -118,7 +122,7 @@ fn not_a_row(text: &str) -> bool {
          button and the overlay.",
         "Games you play or add appear here.",
         "People using the web app don't see game activity yet.",
-        "Custom themes are not available in Flaxative yet.",
+        "Custom themes are not available in Aurora yet.",
         "This is a development build. It does not update itself.",
         "Add passkeys in the web app.",
         // The mic test's note while the activity threshold follows the room.
@@ -155,11 +159,11 @@ fn page_texts(harness: &mut Harness, app: &App, tab: SettingsTab) -> Vec<String>
     let mut app = app.clone();
     common::user(&mut app, UserAction::OpenSettings(Some(tab)));
     let mut frame = harness.frame(settings::view(&app));
+    let page = harness.containers(&mut frame, PAGE_ID)[0];
     harness
         .placed(&mut frame)
         .into_iter()
-        .filter(|(_, bounds)| bounds.x >= nav::WIDTH)
-        .skip(1)
+        .filter(|(_, bounds)| bounds.x >= page.x && bounds.y >= page.y + 60.0)
         .map(|(text, _)| text)
         .collect()
 }
@@ -204,6 +208,16 @@ fn the_index_has_a_row_of_every_listed_tab_and_nothing_of_the_others() {
             items.iter().filter(|item| item.tab == tab).count() > 1,
             "{tab:?} has rows"
         );
+    }
+}
+
+#[test]
+fn channel_typing_modes_are_searchable_in_appearance() {
+    let items = search::index(&app());
+    for (_, label, _) in settings::appearance::TYPING_OPTIONS {
+        assert!(items.iter().any(|item| item.tab == SettingsTab::Appearance
+            && item.label == label
+            && item.section.as_deref() == Some(settings::appearance::TYPING_INDICATORS)));
     }
 }
 
@@ -321,9 +335,10 @@ fn the_navigation_lists_only_the_tabs_found_and_the_page_their_rows() {
     let mut harness = Harness::new();
     let mut frame = harness.frame(settings::view_with(&app, &state));
     let placed = harness.placed(&mut frame);
+    let page_left = harness.containers(&mut frame, PAGE_ID)[0].x;
     let nav_texts: Vec<&str> = placed
         .iter()
-        .filter(|(_, bounds)| bounds.x < nav::WIDTH)
+        .filter(|(_, bounds)| bounds.x < page_left)
         .map(|(text, _)| text.as_str())
         .collect();
     assert!(nav_texts.contains(&"Chat"));
@@ -331,7 +346,7 @@ fn the_navigation_lists_only_the_tabs_found_and_the_page_their_rows() {
     assert!(!nav_texts.contains(&"Language"));
     let page: Vec<&str> = placed
         .iter()
-        .filter(|(_, bounds)| bounds.x >= nav::WIDTH)
+        .filter(|(_, bounds)| bounds.x >= page_left)
         .map(|(text, _)| text.as_str())
         .collect();
     assert_eq!(page[0], search::SEARCH_RESULTS);
@@ -390,9 +405,10 @@ fn opening_a_result_opens_its_tab_and_finds_the_row_to_scroll_to() {
     let mut harness = Harness::new();
     let mut frame = harness.frame(settings::view_with(&app, &state));
     let placed = harness.placed(&mut frame);
+    let page_left = harness.containers(&mut frame, PAGE_ID)[0].x;
     let label = placed
         .iter()
-        .find(|(text, bounds)| text == "Show emoji reactions on messages" && bounds.x >= nav::WIDTH)
+        .find(|(text, bounds)| text == "Show emoji reactions on messages" && bounds.x >= page_left)
         .map(|(_, bounds)| *bounds)
         .expect("the row is drawn");
     let located = harness
@@ -591,7 +607,7 @@ fn the_recorded_rows_are_in_the_index() {
 /// Enter in the field opens the best row found; with nothing found it does nothing.
 #[test]
 fn enter_in_the_field_opens_the_best_result() {
-    use iced::{Event, Point, keyboard, keyboard::key, mouse};
+    use iced::{Event, keyboard, keyboard::key, mouse};
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(key::Named::Enter),
         modified_key: keyboard::Key::Named(key::Named::Enter),
@@ -607,8 +623,6 @@ fn enter_in_the_field_opens_the_best_result() {
         UserAction::OpenSettings(Some(SettingsTab::Appearance)),
     );
     let mut harness = Harness::new();
-    // The field is the navigation's header, above the first group.
-    let field = Point::new(nav::WIDTH / 2.0, 37.0);
     for (query, expected) in [
         (
             "people play",
@@ -628,6 +642,7 @@ fn enter_in_the_field_opens_the_best_result() {
         );
         assert_eq!(state.search.best(), expected);
         let mut frame = harness.frame(settings::view_with(&app, &state));
+        let field = search_field(&mut harness, &mut frame);
         let mut published = harness.click(&mut frame, field, mouse::Button::Left);
         published.extend(harness.event(&mut frame, field, &enter));
         let opened: Vec<search::Target> = published
@@ -641,14 +656,22 @@ fn enter_in_the_field_opens_the_best_result() {
     }
 }
 
+/// The one-account sidebar's search input starts 16 px below its actual top.
+fn search_field(harness: &mut Harness, frame: &mut headless::Frame<'_, Message>) -> iced::Point {
+    let sidebar = harness.containers(frame, SIDEBAR_ID)[0];
+    iced::Point::new(sidebar.center().x, sidebar.y + 31.0)
+}
+
 /// The page's text boxes, with whether each has the focus: `(bounds, focused)`.
 fn page_fields(
     harness: &mut Harness,
     frame: &mut headless::Frame<'_, Message>,
 ) -> Vec<(iced::Rectangle, bool)> {
     use iced::advanced::widget::operation::{Focusable, Operation, Outcome as Done};
-    #[derive(Default)]
-    struct Fields(Vec<(iced::Rectangle, bool)>);
+    struct Fields {
+        page_left: f32,
+        fields: Vec<(iced::Rectangle, bool)>,
+    }
     impl Operation<Vec<(iced::Rectangle, bool)>> for Fields {
         fn traverse(
             &mut self,
@@ -658,19 +681,30 @@ fn page_fields(
         }
         fn focusable(
             &mut self,
-            _id: Option<&iced::widget::Id>,
+            id: Option<&iced::widget::Id>,
             bounds: iced::Rectangle,
             state: &mut dyn Focusable,
         ) {
-            if bounds.x >= nav::WIDTH {
-                self.0.push((bounds, state.is_focused()));
+            if bounds.x >= self.page_left
+                && !id.is_some_and(flaxative_ui::widgets::key_press::is_key_press)
+            {
+                self.fields.push((bounds, state.is_focused()));
             }
         }
         fn finish(&self) -> Done<Vec<(iced::Rectangle, bool)>> {
-            Done::Some(self.0.clone())
+            Done::Some(self.fields.clone())
         }
     }
-    harness.run(frame, Fields::default()).unwrap_or_default()
+    let page_left = harness.containers(frame, PAGE_ID)[0].x;
+    harness
+        .run(
+            frame,
+            Fields {
+                page_left,
+                fields: Vec::new(),
+            },
+        )
+        .unwrap_or_default()
 }
 
 /// The mark over a row opened from the results comes and goes without the page's widgets
@@ -1029,8 +1063,8 @@ fn arrow_keys_choose_a_result() {
         text: None,
         repeat: false,
     });
-    let field = Point::new(nav::WIDTH / 2.0, 37.0);
     let mut frame = harness.frame(settings::view_with(&app, &state));
+    let field = search_field(&mut harness, &mut frame);
     let mut published = harness.click(&mut frame, field, mouse::Button::Left);
     published.extend(harness.event(&mut frame, field, &enter));
     let opened: Vec<search::Target> = published

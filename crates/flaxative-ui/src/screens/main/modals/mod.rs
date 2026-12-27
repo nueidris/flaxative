@@ -2,6 +2,8 @@
 //! card in the middle of the window over a dimmed backdrop that closes it, as is Escape.
 //!
 //! - [`reactors`]: who reacted with each emoji of a message (`MessageReactionsModal.tsx`).
+//! - [`poll_create`]: "Create a poll" of the composer's plus menu (`CreatePollModal.tsx`).
+//! - [`poll_voters`]: who voted for each answer of a poll (`PollVotersModal.tsx`).
 //! - [`attachment_edit`]: a file of the upload tray's name, alt text and spoiler
 //!   (`AttachmentEditModal.tsx`).
 //! - [`upload_errors`]: why files were not added (`FileSizeTooLargeModal.tsx`,
@@ -75,6 +77,8 @@ pub mod invite_accept;
 pub mod leave;
 pub mod nickname;
 pub mod notification_settings;
+pub mod poll_create;
+pub mod poll_voters;
 pub mod reactors;
 pub mod record_debug;
 pub mod report;

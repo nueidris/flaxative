@@ -97,6 +97,29 @@ are data (a host or a username), not strings.
 
 ## Follow-ups
 
+Desktop location tabs (#6) are implemented with machine-wide `desktop_tabs` state in
+`[desktop_tabs]` of `settings.toml`. Entries name an account and channel while drafts,
+permissions and unread state stay on the account's existing `App`. The native strip routes
+switches through the existing channel-selection reducer. `Ctrl+T` opens the existing quick
+switcher as the target picker; `Ctrl+W` closes the active tab; strip controls open, select,
+close, reorder and group tabs, with the shipped nine-tab cap enforced. Runtime verification
+is pending. See `crates/flaxative-core/src/desktop_tabs.rs`,
+`crates/flaxative-core/src/client/accounts.rs`, `crates/flaxative-platform/src/settings.rs`,
+`crates/flaxative-ui/src/app.rs` and `crates/flaxative-ui/src/keybinds.rs`.
+
+Split view (#7) uses two existing same-account channel tabs. The right pane has its own
+message-list state and reuses the existing conversation/composer view; the left pane remains
+the account's normal view state. Swap, focus, exit, resize ratio, split membership and the
+focused side are represented by the desktop tab model. Both visible panes auto-ack at the
+present; a pane hidden by narrow layout does not. The focused channel is used for mark-read,
+oldest-unread, upload and voice-message shortcuts. At narrow widths, the focused pane alone is
+drawn from the live split width.
+Cross-account pairs are rejected so account-owned drafts, permissions and unread state cannot
+be mixed. Runtime and visual verification are pending. See
+`crates/flaxative-core/src/desktop_tabs.rs`, `crates/flaxative-core/src/client/accounts.rs`,
+`crates/flaxative-platform/src/settings.rs`, `crates/flaxative-ui/src/app.rs` and
+`crates/flaxative-ui/src/screens/main/mod.rs`.
+
 Open issues of this sub-project (milestone "Multiple instances and accounts"), each named in
 `docs/acceptance/multi-instance.md` with what it means for Charles's check:
 

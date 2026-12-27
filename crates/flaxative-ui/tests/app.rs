@@ -14,12 +14,22 @@ const RELEASE: &str = "2026.1116.343";
 const DEV: &str = "dev 5817ae6c0d1e";
 
 #[test]
-fn window_title_is_flaxative() {
-    assert_eq!(TITLE, "Flaxative");
+fn window_title_is_aurora() {
+    assert_eq!(TITLE, "Aurora");
 }
 
 /// With nothing open (or logged out) the title is the product and the build (#760): the
 /// release version of a release build, `dev` and the commit of a development build.
+#[test]
+fn window_settings_include_the_selected_app_icon() {
+    let icon = flaxative_ui::app::window_settings(None).icon.expect("packaged Veil icon");
+    let (rgba, size) = icon.into_raw();
+    assert_eq!(size.width, 256);
+    assert_eq!(size.height, 256);
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    assert!(rgba.chunks_exact(4).any(|pixel| pixel == [0xf5, 0xa9, 0xb8, 255]));
+}
+
 #[test]
 fn window_title_without_a_channel_is_the_product_and_version() {
     let logged_out = App::new(CoreConfig::new(
@@ -27,16 +37,16 @@ fn window_title_without_a_channel_is_the_product_and_version() {
     ));
     assert_eq!(
         window_title(&logged_out, RELEASE),
-        "Flaxative 2026.1116.343"
+        "Aurora 2026.1116.343"
     );
-    assert_eq!(window_title(&logged_out, DEV), "Flaxative dev 5817ae6c0d1e");
-    assert_eq!(window_title(&logged_out, ""), "Flaxative");
+    assert_eq!(window_title(&logged_out, DEV), "Aurora dev 5817ae6c0d1e");
+    assert_eq!(window_title(&logged_out, ""), "Aurora");
 
     let mut app = textchat_app(None);
     user(&mut app, UserAction::SelectGuild(None));
     app.ui.selected_channel = None;
-    assert_eq!(window_title(&app, RELEASE), "Flaxative 2026.1116.343");
-    assert_eq!(window_title(&app, DEV), "Flaxative dev 5817ae6c0d1e");
+    assert_eq!(window_title(&app, RELEASE), "Aurora 2026.1116.343");
+    assert_eq!(window_title(&app, DEV), "Aurora dev 5817ae6c0d1e");
 }
 
 /// With a channel open, it comes first, as in the original's document title, and the
@@ -48,29 +58,29 @@ fn window_title_with_a_channel_puts_the_channel_first() {
     user(&mut app, UserAction::SelectChannel(GENERAL));
     assert_eq!(
         window_title(&app, RELEASE),
-        "#general | Forked \u{2014} Flaxative 2026.1116.343"
+        "#general | Forked \u{2014} Aurora 2026.1116.343"
     );
     assert_eq!(
         window_title(&app, DEV),
-        "#general | Forked \u{2014} Flaxative dev 5817ae6c0d1e"
+        "#general | Forked \u{2014} Aurora dev 5817ae6c0d1e"
     );
     // A voice channel has no `#` (`GuildChannelView.tsx`).
     user(&mut app, UserAction::SelectChannel(HANGOUT));
     assert_eq!(
         window_title(&app, RELEASE),
-        "Hangout | Forked \u{2014} Flaxative 2026.1116.343"
+        "Hangout | Forked \u{2014} Aurora 2026.1116.343"
     );
     // A DM is `@` and the other user's display name; a group DM its name (`DMChannelView.tsx`).
     user(&mut app, UserAction::SelectGuild(None));
     user(&mut app, UserAction::SelectChannel(DM_ADA));
     assert_eq!(
         window_title(&app, RELEASE),
-        "@Ada L. \u{2014} Flaxative 2026.1116.343"
+        "@Ada L. \u{2014} Aurora 2026.1116.343"
     );
     user(&mut app, UserAction::SelectChannel(GROUP_DM));
     assert_eq!(
         window_title(&app, DEV),
-        "Weekend plans \u{2014} Flaxative dev 5817ae6c0d1e"
+        "Weekend plans \u{2014} Aurora dev 5817ae6c0d1e"
     );
 }
 

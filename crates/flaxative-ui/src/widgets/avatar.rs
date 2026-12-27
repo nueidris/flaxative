@@ -1,4 +1,4 @@
-//! Round avatar with an optional presence dot.
+//! Round avatar with an optional presence indicator.
 //!
 //! The caller turns a user into a `flaxative_core::AvatarSource` (`flaxative_core::avatar_url`),
 //! asks for it to be loaded with [`request`] and draws it with [`view`] and [`resolve`]:
@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 use std::time::Duration;
 
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::{Avatar, AvatarSource, MediaImage};
 use fluxer_proto::UserStatus;
 use iced::widget::image::Handle;
@@ -24,8 +25,11 @@ use iced::widget::{Space, Stack, container};
 use iced::{Color, Element, Length, Padding, Point, Rectangle, Task, border};
 use image::imageops::FilterType;
 
+use super::round_image;
+use super::speaking_ring::ringed;
 use crate::images::{self, Images};
-use crate::theme::Theme;
+use crate::theme::skin::Ring;
+use crate::theme::{Theme, view_theme};
 
 /// The web app's default avatars, `fluxer_app/src/media/images/avatars/{0..5}.png` (PNG
 /// bytes). Public for the runtime, which gives them to desktop notifications (Daily use 28).
@@ -45,8 +49,10 @@ const DEFAULT_AVATAR_EDGE: u32 = 160;
 /// What [`view`] draws.
 #[derive(Clone, Debug)]
 pub enum Source {
-    /// A loaded image.
+    /// A loaded still image.
     Image(Handle),
+    /// The current frame of an animation. Keep its own texture handle on the hot path.
+    AnimatedImage(Handle),
     /// A bundled default avatar; the index wraps around the six available.
     Default(u8),
     /// A plain disc in `--background-secondary-alt`, shown while the image loads and, as in
@@ -80,9 +86,17 @@ pub fn resolve(images: &Images, source: &AvatarSource) -> Source {
 #[must_use]
 pub fn source(images: &Images, avatar: &Avatar, animate: bool, elapsed: Duration) -> Source {
     match avatar {
-        Avatar::Remote(image) => {
-            picture(images, image, animate, elapsed).map_or(Source::Placeholder, Source::Image)
-        }
+        Avatar::Remote(image) => animated_picture(images, image, animate)
+            .map(|picture| {
+                let frame = picture.frame_at(elapsed).clone();
+                if picture.is_animated() {
+                    Source::AnimatedImage(frame)
+                } else {
+                    Source::Image(frame)
+                }
+            })
+            .or_else(|| images.get(&image.still).cloned().map(Source::Image))
+            .unwrap_or(Source::Placeholder),
         Avatar::Default(index) => Source::Default(*index),
     }
 }
@@ -96,13 +110,21 @@ pub fn picture(
     animate: bool,
     elapsed: Duration,
 ) -> Option<Handle> {
-    let animated = image
+    animated_picture(images, image, animate)
+        .map(|picture| picture.frame_at(elapsed).clone())
+        .or_else(|| images.get(&image.still).cloned())
+}
+
+fn animated_picture<'a>(
+    images: &'a Images,
+    image: &MediaImage,
+    animate: bool,
+) -> Option<&'a images::Picture> {
+    image
         .animated
         .as_ref()
         .filter(|_| animate)
         .and_then(|url| images.picture(url))
-        .map(|picture| picture.frame_at(elapsed).clone());
-    animated.or_else(|| images.get(&image.still).cloned())
 }
 
 /// The URLs to request for `image`: the still one always, the animated one while it is to
@@ -377,7 +399,7 @@ pub fn typing_color(status: Option<&UserStatus>) -> Color {
     status.map_or_else(|| status_color(&UserStatus::Offline), status_color)
 }
 
-/// The dot colour of a status (`--status-*`); invisible and unknown statuses look offline,
+/// The indicator colour of a status (`--status-*`); invisible and unknown statuses look offline,
 /// as in the web app's `StatusIndicator`.
 #[must_use]
 pub fn status_color(status: &UserStatus) -> Color {
@@ -391,6 +413,71 @@ pub fn status_color(status: &UserStatus) -> Color {
             colors.status_offline
         }
     }
+}
+
+/// The shared Fluxer status glyph shape used in avatars and the status picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusMarkShape {
+    Dot,
+    Crescent,
+    Bar,
+    Ring,
+}
+
+/// Maps protocol status variants to the glyph shape used by Fluxer's `StatusIndicator`.
+#[must_use]
+pub fn status_mark_shape(status: &UserStatus) -> StatusMarkShape {
+    match status {
+        UserStatus::Online => StatusMarkShape::Dot,
+        UserStatus::Idle => StatusMarkShape::Crescent,
+        UserStatus::Dnd => StatusMarkShape::Bar,
+        UserStatus::Offline | UserStatus::Invisible | UserStatus::Unknown(_) => {
+            StatusMarkShape::Ring
+        }
+    }
+}
+
+/// The one cutout, if any, relative to its status glyph. Shared by both the Iced widget and
+/// the group-DM renderer; all status shapes use the same dimensions and surface color.
+pub(crate) fn status_mark_cutout(status: &UserStatus, size: f32) -> Option<(Rectangle, f32)> {
+    let (width, height, x, y) = match status_mark_shape(status) {
+        StatusMarkShape::Dot => return None,
+        StatusMarkShape::Crescent => (size * 0.75, size * 0.75, 0.0, 0.0),
+        StatusMarkShape::Bar => (size * 0.625, size * 0.25, size * 0.1875, size * 0.375),
+        StatusMarkShape::Ring => (size * 0.5, size * 0.5, size * 0.25, size * 0.25),
+    };
+    Some((Rectangle { x, y, width, height }, height / 2.0))
+}
+
+/// Draws a shared status glyph, with `cut` matching the surface behind it.
+pub fn status_mark<'a, M: 'a>(status: &UserStatus, size: f32, cut: Color) -> Element<'a, M, Theme> {
+    let size = if size.is_finite() { size.max(0.0) } else { 0.0 };
+    let shape = |width: f32, height: f32, radius: f32, color: Color| {
+        container(Space::new().width(width).height(height)).style(move |_: &Theme| {
+            container::Style {
+                background: Some(color.into()),
+                border: border::rounded(radius),
+                ..container::Style::default()
+            }
+        })
+    };
+    let mut mark = Stack::new()
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .push(shape(size, size, size / 2.0, status_color(status)));
+    if let Some((bounds, radius)) = status_mark_cutout(status, size) {
+        mark = mark.push(
+            container(shape(bounds.width, bounds.height, radius, cut))
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .padding(Padding { top: bounds.y, left: bounds.x, ..Padding::ZERO }),
+        );
+    }
+    container(mark)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .clip(true)
+        .into()
 }
 
 /// A round avatar of `size` logical pixels, with a presence dot when `presence` is given and
@@ -433,10 +520,11 @@ pub fn view_typing<'a, Message: 'a>(
         return view_on(source, size, presence, backdrop);
     }
     let color = typing_color(presence.as_ref());
+    let look = Look::of(&view_theme(), Part::Avatar, size, presence.as_ref());
     Stack::new()
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .push(view_faded(source, size, None, backdrop, 1.0))
+        .push(look.face(source, size, 1.0))
         .push(Element::new(TypingBadge {
             size,
             color,
@@ -453,17 +541,24 @@ pub fn view_faded<'a, Message: 'a>(
     backdrop: Color,
     opacity: f32,
 ) -> Element<'a, Message, Theme> {
+    view_part(Part::Avatar, source, size, presence, backdrop, opacity)
+}
+
+/// [`view_faded`] for an avatar that themes know as `part`.
+pub fn view_part<'a, Message: 'a>(
+    part: Part,
+    source: Source,
+    size: f32,
+    presence: Option<UserStatus>,
+    backdrop: Color,
+    opacity: f32,
+) -> Element<'a, Message, Theme> {
     let size = if size.is_finite() { size.max(0.0) } else { 0.0 };
-    let face: Element<'a, Message, Theme> = match source {
-        Source::Image(handle) => face_image(handle, size, opacity),
-        Source::Default(index) => face_image(default_avatar(index), size, opacity),
-        Source::Placeholder => disc(
-            size,
-            crate::theme::view_color(|colors| colors.background_secondary_alt).scale_alpha(opacity),
-        ),
-    };
     // `supportsStatus` in the web app's `AvatarStatusLayout.ts`.
-    let Some(status) = presence.filter(|_| size > 16.0) else {
+    let presence = presence.filter(|_| size > 16.0);
+    let look = Look::of(&view_theme(), part, size, presence.as_ref());
+    let face = look.face(source, size, opacity);
+    let Some(status) = presence.filter(|_| look.dot) else {
         return face;
     };
 
@@ -487,31 +582,114 @@ pub fn view_faded<'a, Message: 'a>(
             disc(geometry.radius * 2.0, backdrop),
             geometry.radius * 2.0,
         ))
-        .push(place(
-            disc(geometry.size, status_color(&status)),
-            geometry.size,
-        ))
+        .push(place(status_mark(&status, geometry.size, backdrop), geometry.size))
         .into()
 }
 
-/// The picture, round on both renderers (the software one ignores a border radius, #1065).
-fn face_image<'a, Message: 'a>(
-    handle: Handle,
+/// The picture of something other than a user (a community, a group), always round.
+pub fn icon<'a, Message: 'a>(source: Source, size: f32) -> Element<'a, Message, Theme> {
+    picture_with(source, size, size / 2.0, 1.0)
+}
+
+/// The corner radius of an avatar of `size`: half of it unless the theme says otherwise.
+#[must_use]
+pub fn corner(theme: &Theme, size: f32) -> f32 {
+    corner_of(theme, Part::Avatar, size)
+}
+
+/// [`corner`] for an avatar that themes know as `part`.
+#[must_use]
+pub fn corner_of(theme: &Theme, part: Part, size: f32) -> f32 {
+    theme
+        .skin()
+        .and_then(|skin| skin.corner(part, States::NONE, size))
+        .unwrap_or(size / 2.0)
+}
+
+/// How an avatar is drawn: as the web app does, or as the theme changes it.
+struct Look {
+    corner: f32,
+    ring: Option<Ring>,
+    /// Whether the presence dot shows. A theme that gives a status a line of its own shows the
+    /// status with that line instead.
+    dot: bool,
+}
+
+impl Look {
+    fn of(theme: &Theme, part: Part, size: f32, presence: Option<&UserStatus>) -> Self {
+        let Some(skin) = theme.skin() else {
+            return Self {
+                corner: size / 2.0,
+                ring: None,
+                dot: true,
+            };
+        };
+        let states = presence.map_or(States::NONE, |status| match status {
+            UserStatus::Online => States::ONLINE,
+            UserStatus::Idle => States::IDLE,
+            UserStatus::Dnd => States::DND,
+            UserStatus::Offline | UserStatus::Invisible | UserStatus::Unknown(_) => States::OFFLINE,
+        });
+        let ring = skin.ring(part, states);
+        Self {
+            corner: skin.corner(part, states, size).unwrap_or(size / 2.0),
+            ring,
+            dot: ring.is_none() || ring == skin.ring(part, States::NONE),
+        }
+    }
+
+    fn face<'a, Message: 'a>(
+        &self,
+        source: Source,
+        size: f32,
+        opacity: f32,
+    ) -> Element<'a, Message, Theme> {
+        let picture = picture_with(source, size, self.corner, opacity);
+        match self.ring {
+            Some(_) => ringed(picture, self.corner, self.ring),
+            None => picture,
+        }
+    }
+}
+
+/// The picture of `source` with corners of radius `corner`.
+fn picture_with<'a, Message: 'a>(
+    source: Source,
     size: f32,
+    corner: f32,
     opacity: f32,
 ) -> Element<'a, Message, Theme> {
-    super::round_image::view(handle, size, opacity)
+    let handle = match source {
+        Source::Image(handle) => handle,
+        Source::AnimatedImage(handle) => {
+            return round_image::view_raw(handle, size, corner, opacity);
+        }
+        Source::Default(index) => default_avatar(index),
+        Source::Placeholder => {
+            let color = crate::theme::view_color(|colors| colors.background_secondary_alt);
+            return tile(size, corner, color.scale_alpha(opacity));
+        }
+    };
+    round_image::view(handle, size, corner, opacity)
 }
 
 /// A filled circle.
 fn disc<'a, Message: 'a>(diameter: f32, color: Color) -> Element<'a, Message, Theme> {
+    tile(diameter, diameter / 2.0, color)
+}
+
+/// A filled square with corners of radius `corner`.
+fn tile<'a, Message: 'a>(size: f32, corner: f32, color: Color) -> Element<'a, Message, Theme> {
     container(Space::new())
-        .width(Length::Fixed(diameter))
-        .height(Length::Fixed(diameter))
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(color.into()),
-            border: border::rounded(diameter / 2.0),
-            ..container::Style::default()
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_theme: &Theme| {
+            crate::theme::skin::keep_corners();
+            container::Style {
+                background: Some(color.into()),
+                border: border::rounded(corner),
+                ..container::Style::default()
+            }
         })
         .into()
 }
@@ -599,6 +777,58 @@ mod tests {
             status_color(&UserStatus::Unknown("streaming".to_owned())),
             colors.status_offline
         );
+    }
+
+    #[test]
+    fn status_marks_share_fluxer_shapes_for_every_protocol_status() {
+        assert_eq!(status_mark_shape(&UserStatus::Online), StatusMarkShape::Dot);
+        assert_eq!(status_mark_shape(&UserStatus::Idle), StatusMarkShape::Crescent);
+        assert_eq!(status_mark_shape(&UserStatus::Dnd), StatusMarkShape::Bar);
+        assert_eq!(status_mark_cutout(&UserStatus::Online, 16.0), None);
+        assert_eq!(status_mark_cutout(&UserStatus::Idle, 16.0), Some((Rectangle { x: 0.0, y: 0.0, width: 12.0, height: 12.0 }, 6.0)));
+        assert_eq!(status_mark_cutout(&UserStatus::Dnd, 16.0), Some((Rectangle { x: 3.0, y: 6.0, width: 10.0, height: 4.0 }, 2.0)));
+        assert_eq!(status_mark_cutout(&UserStatus::Invisible, 16.0), Some((Rectangle { x: 4.0, y: 4.0, width: 8.0, height: 8.0 }, 4.0)));
+        for status in [UserStatus::Offline, UserStatus::Invisible] {
+            assert_eq!(status_mark_shape(&status), StatusMarkShape::Ring);
+        }
+        assert_eq!(
+            status_mark_shape(&UserStatus::Unknown("mobile".to_owned())),
+            StatusMarkShape::Ring
+        );
+        for status in [
+            UserStatus::Online,
+            UserStatus::Idle,
+            UserStatus::Dnd,
+            UserStatus::Offline,
+            UserStatus::Invisible,
+            UserStatus::Unknown("streaming".to_owned()),
+        ] {
+            let _: Element<'_, (), Theme> = status_mark(&status, 14.0, Color::BLACK);
+        }
+    }
+
+    #[test]
+    fn a_theme_shapes_an_avatar_and_rings_it_instead_of_the_dot() {
+        let sheet = flaxative_core::theme_css::Theme::parse(
+            "[class*='BaseAvatar.module__container_'] { border-radius: 25%; \
+               &[data-flx-status='idle'] { outline: 2px solid lime } }",
+        )
+        .expect("a style sheet");
+        let window = iced::Size::new(1280.0, 720.0);
+        let skin = crate::theme::Skin::new(&sheet, Theme::DARK, window, false).expect("a theme");
+        let theme = skin.theme();
+        let look = |status: Option<UserStatus>| {
+            let look = Look::of(&theme, Part::Avatar, 40.0, status.as_ref());
+            assert!((look.corner - 10.0).abs() < 1e-4);
+            (look.ring.map(|ring| (ring.width, ring.gap)), look.dot)
+        };
+        assert_eq!(look(None), (None, true));
+        assert_eq!(look(Some(UserStatus::Online)), (None, true));
+        assert_eq!(look(Some(UserStatus::Idle)), (Some((2.0, 0.0)), false));
+
+        let native = Look::of(&Theme::DARK, Part::Avatar, 40.0, Some(&UserStatus::Idle));
+        assert!((native.corner - 20.0).abs() < 1e-4);
+        assert!(native.ring.is_none() && native.dot);
     }
 
     #[test]

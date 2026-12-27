@@ -1,30 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-<circle cx="256" cy="256" r="256" fill="#4641d9"/>
-<g transform="translate(256 256) scale(0.8) translate(-256 -256)">
-<g transform="translate(32 26) scale(0.86)" stroke="#1d1a6b" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
-  <!-- roll body + hanging sheet, one silhouette -->
-  <path fill="#ffffff" d="
-    M 112 172
-    C 150 150 250 112 352 70
-    C 380 60 400 72 418 100
-    C 440 135 450 160 438 214
-    C 428 262 446 330 470 420
-    C 476 444 462 456 440 462
-    C 400 474 330 470 288 492
-    C 262 506 240 512 228 498
-    C 214 446 206 400 188 352
-    C 176 330 160 340 150 352
-    Z"/>
-  <!-- left end of the roll -->
-  <ellipse cx="124" cy="262" rx="50" ry="96" fill="#ffffff"/>
-  <ellipse cx="128" cy="276" rx="18" ry="36" fill="#1d1a6b" stroke-width="10"/>
-  <!-- where the sheet leaves the roll: a soft fold line -->
-  <path fill="none" d="M 168 196 C 230 170 300 140 360 112" stroke="#d9d7fb" stroke-width="10"/>
-</g>
-<!-- the original Fluxer mark (two waves) printed on the sheet, tilted with it -->
-<g transform="translate(32 26) scale(0.86) rotate(-14 330 320)" fill="none" stroke="#4641d9" stroke-width="30" stroke-linecap="round">
-  <path d="M 250 290 C 270 255 300 255 322 280 C 344 305 372 305 392 270"/>
-  <path d="M 250 370 C 270 335 300 335 322 360 C 344 385 372 385 392 350"/>
-</g>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100">
+<linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="28" y1="6" x2="72" y2="94"><stop stop-color="#132F4B"/><stop offset="1" stop-color="#07152B"/></linearGradient>
+<path fill="url(#g0)" d="M 50 3 C 88 3 97 12 97 50 C 97 88 88 97 50 97 C 12 97 3 88 3 50 C 3 12 12 3 50 3 Z"/>
+<linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="28" y1="6" x2="72" y2="94"><stop stop-color="#13304B"/><stop offset="1" stop-color="#5BCEFA"/></linearGradient>
+<path fill="url(#g1)" d="M 9 65 L 23 19 L 23 42 L 37 10 L 37 40 L 48 16 L 48 43 L 57 26 L 57 53 L 68 37 L 68 53 L 76 26 L 76 46 L 90 23 L 90 31 C 65 107 48 22 9 76 Z"/>
+<linearGradient id="g2" gradientUnits="userSpaceOnUse" x1="28" y1="6" x2="72" y2="94"><stop stop-color="#5BCEFA"/><stop offset="1" stop-color="#5BCEFA"/></linearGradient>
+<path fill="url(#g2)" d="M 9 76 C 36 0 57 99 90 31 C 68 112 43 27 9 76 Z"/>
+<linearGradient id="g3" gradientUnits="userSpaceOnUse" x1="28" y1="6" x2="72" y2="94"><stop stop-color="#F5A9B8"/><stop offset="1" stop-color="#F5A9B8"/></linearGradient>
+<path fill="url(#g3)" d="M 9 76 C 37 18 59 110 90 31 C 71 122 42 41 9 76 Z"/>
+<linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="28" y1="6" x2="72" y2="94"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>
+<path fill="url(#g4)" d="M 9 76 C 41 33 62 119 90 31 C 71 135 38 49 9 76 Z"/>
 </svg>

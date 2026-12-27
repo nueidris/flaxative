@@ -302,7 +302,7 @@ fn overlay(
 }
 
 /// A message the server has, by channel and id.
-fn record<'a>(
+pub(super) fn record<'a>(
     ctx: &ChatCtx<'a>,
     channel_id: Snowflake,
     message_id: Snowflake,
@@ -354,7 +354,7 @@ fn max_reactions(ctx: &ChatCtx<'_>, channel_id: Snowflake) -> u32 {
 }
 
 /// The original's backoff: `max(2^n s, retry_after)` for the n-th retry, n from 0.
-fn backoff(attempt: u8, error: &CoreError) -> Option<Duration> {
+pub(super) fn backoff(attempt: u8, error: &CoreError) -> Option<Duration> {
     let retry_after = match error {
         CoreError::RateLimited { retry_after } => *retry_after,
         CoreError::Http { status: 429, .. } => Duration::ZERO,
@@ -1082,13 +1082,13 @@ fn reactor_name(app: &App, user: &UserPartial, guild: Option<Snowflake>) -> Stri
     .to_owned()
 }
 
-/// The quick reactions of the hover bar (3) and the context menu (4): the most used emoji
-/// by frecency, then [`DEFAULT_QUICK_REACTIONS`] (`Emoji.ts:391-416`). A custom emoji is
-/// offered only when the client knows it (one of the user's guilds has it).
+/// The quick reactions of the hover bar (3) and the context menu (4): favorite emoji in
+/// preference order, then usable emoji by frecency, then [`DEFAULT_QUICK_REACTIONS`]
+/// (`Emoji.ts:391-416`). Custom emoji are filtered through the target channel's availability.
 ///
 /// The store has no clock, so frecency is scored as of the latest recorded use.
 #[must_use]
-pub fn quick_reactions(app: &App, n: usize) -> Vec<EmojiRef> {
+pub fn quick_reactions(app: &App, channel_id: Option<Snowflake>, n: usize) -> Vec<EmojiRef> {
     let expressions = &app.chat.expressions;
     let dataset = flaxative_emoji::dataset();
     let unicode = |name: &str| {
@@ -1122,24 +1122,31 @@ pub fn quick_reactions(app: &App, n: usize) -> Vec<EmojiRef> {
         .map(|(_, last)| *last)
         .max()
         .unwrap_or(0);
+    let resolve = |key: &str| {
+        if let Some(name) = key.strip_prefix("unicode:") {
+            unicode(name)
+        } else {
+            let rest = key.strip_prefix("custom:")?;
+            let (guild, id) = rest.split_once(':')?;
+            custom(Snowflake(guild.parse().ok()?), Snowflake(id.parse().ok()?))
+        }
+    };
+    let favorites = expressions.favorite_emojis.iter().filter_map(|key| resolve(key));
     let used = expressions
         .frecency
         .top(expressions.frecency.len(), now)
         .into_iter()
-        .filter_map(|key| {
-            if let Some(name) = key.strip_prefix("unicode:") {
-                unicode(name)
-            } else {
-                let rest = key.strip_prefix("custom:")?;
-                let (guild, id) = rest.split_once(':')?;
-                custom(Snowflake(guild.parse().ok()?), Snowflake(id.parse().ok()?))
-            }
-        });
+        .filter_map(|key| resolve(&key));
     let defaults = DEFAULT_QUICK_REACTIONS.into_iter().filter_map(unicode);
     let mut quick: Vec<EmojiRef> = Vec::with_capacity(n);
-    for emoji in used.chain(defaults) {
+    for emoji in favorites.chain(used).chain(defaults) {
         if quick.len() >= n {
             break;
+        }
+        if super::expressions::usable(app, &emoji, channel_id)
+            != super::expressions::Usability::Yes
+        {
+            continue;
         }
         if !quick.contains(&emoji) {
             quick.push(emoji);

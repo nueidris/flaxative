@@ -23,6 +23,11 @@ use crate::ids::EffectId;
 
 /// The toast of a community save (`MyProfileTab.tsx:93-96`).
 pub const COMMUNITY_PROFILE_UPDATED: &str = "Community profile updated";
+/// Flaxative's own: the save succeeded but the server left the avatar as it was
+/// ([`draft::avatar_dropped`]). Under the avatar, and the toast in place of
+/// [`COMMUNITY_PROFILE_UPDATED`].
+pub const COMMUNITY_AVATAR_NOT_CHANGED: &str = "Your community avatar wasn't changed. This \
+     instance may not support community avatars for your account.";
 
 /// Which profile Settings → Profile edits (spec §5.1): the global one, or the user's profile
 /// in one community.

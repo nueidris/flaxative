@@ -32,6 +32,7 @@
 use flaxative_core::report::{
     self, BlockOffer, ReportBody, ReportItemView, ReportModalModel, ReportOptionView,
 };
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, ReportAction, UserAction};
 use iced::widget::text::{LineHeight, Span};
 use iced::widget::{
@@ -44,6 +45,7 @@ use crate::Element;
 use crate::theme::fonts::{FONT_SANS, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::{Theme, palette};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::{button as buttons, modal};
 
 /// `.root.small { width: 27.5rem }`.
@@ -207,7 +209,10 @@ pub fn view<'a>(
     if let Some(footer) = footer(model) {
         card = card.push(footer);
     }
-    container(card).width(WIDTH).style(modal::card_style).into()
+    container(card)
+        .width(WIDTH)
+        .style(modal::card_style)
+        .on_glass(Part::Modal, modal::RADIUS)
 }
 
 fn body<'a>(

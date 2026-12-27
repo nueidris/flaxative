@@ -53,6 +53,7 @@ env:
 jobs:
   promote:
     name: Promote to stable
+    if: ${{ false }}
     runs-on: fluxer-linux
     container:
       image: ubuntu:22.04

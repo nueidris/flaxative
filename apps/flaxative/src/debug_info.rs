@@ -884,7 +884,7 @@ mod tests {
         assert!(
             debug.render().lines().any(|line| line
                 == "overlay: none: The overlay is turned off by the --no-overlay option."
-                || line == "overlay: none: The overlay is turned off for this run of Flaxative."),
+                || line == "overlay: none: The overlay is turned off for this run of Aurora."),
             "{}",
             debug.render()
         );

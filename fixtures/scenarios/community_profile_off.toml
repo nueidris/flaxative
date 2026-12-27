@@ -1,7 +1,7 @@
 # The community profile scenario (`community_profile.toml`) on an instance without per-community
-# profiles (`feature_per_guild_profiles` 0, the server's default): the avatar, the banner, the bio
-# and the accent colour of a member patch are dropped without an error; the nickname, the
-# pronouns and `profile_flags` are taken.
+# profiles (`feature_per_guild_profiles` 0, the server's default): the banner, the bio and the
+# accent colour of a member patch are dropped without an error; the avatar, the nickname, the
+# pronouns and `profile_flags` are taken. `community_profile_old.toml` drops the avatar too.
 
 extends = "community_profile"
 

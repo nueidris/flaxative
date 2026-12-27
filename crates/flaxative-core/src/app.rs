@@ -471,13 +471,16 @@ impl App {
             self.chat.media.close_all(&mut effects);
         }
         let reading = self.user_sees(&machine);
-        if logged_in && self.user_sees(old) != reading {
+        let left_pane_hidden = self.split_hides_left_pane(&machine);
+        let split_visibility_changed = self.split_hides_left_pane(old) != left_pane_hidden;
+        if logged_in && (self.user_sees(old) != reading || split_visibility_changed) {
             self.read_state.follow_view(
                 &mut self.chat.nav,
                 (&self.ui, reading),
                 &self.chat.media,
                 &self.messages,
                 &self.channels,
+                !left_pane_hidden,
                 &mut effects,
             );
         }
@@ -502,6 +505,30 @@ impl App {
         event: CoreEvent,
         next_id: &mut u64,
     ) -> (Vec<Effect>, Vec<CoreEvent>) {
+        // A retired cache request must not reach member/user hydration, admin, or profile
+        // editing. Current successes use the same reducer path as a direct profile answer.
+        let event = match event {
+            CoreEvent::Api(ApiResult::CachedProfile {
+                id,
+                user_id,
+                guild_id,
+                profile,
+            }) => {
+                let key = crate::profiles::ProfileKey {
+                    user_id,
+                    guild_id,
+                };
+                if self.session.user().is_none() || !self.profiles.accepts_fetch(id, key) {
+                    return (Vec::new(), Vec::new());
+                }
+                CoreEvent::Api(ApiResult::Profile {
+                    user_id,
+                    guild_id,
+                    profile,
+                })
+            }
+            other => other,
+        };
         let before = self.toast_slots().map(|(toast, _)| toast.take());
         let read_aloud = crate::read_aloud::follow::before(self);
         let trigger = crate::read_aloud::follow::trigger(&event);
@@ -581,6 +608,27 @@ impl App {
         if profile_edit::guard(&mut self.profile_edit, &event, &self.ui) {
             return (Vec::new(), Vec::new());
         }
+        if let CoreEvent::User(UserAction::Settings(
+            crate::settings::SettingsAction::EditFavoriteChannel(edit),
+        )) = &event
+            && !crate::settings::favorite_channel_allowed(self, edit)
+        {
+            return (Vec::new(), Vec::new());
+        }
+        if let CoreEvent::User(UserAction::Settings(
+            crate::settings::SettingsAction::MoveFavoriteChannel(edit),
+        )) = &event
+            && crate::settings::favorite_channel(self, &edit.channel_id, &edit.guild_id).is_none()
+        {
+            return (Vec::new(), Vec::new());
+        }
+        if let CoreEvent::User(UserAction::Settings(
+            crate::settings::SettingsAction::ReorderFavoriteChannel(edit),
+        )) = &event
+            && crate::settings::favorite_channel(self, &edit.channel_id, &edit.guild_id).is_none()
+        {
+            return (Vec::new(), Vec::new());
+        }
         let in_call = self.in_call_or_streaming();
         // The overlay's hide lasts until the next call (Overlay spec §5.1).
         let call_before = overlay::current_call(&self.voice.connection);
@@ -623,7 +671,7 @@ impl App {
                 if self
                     .session
                     .user()
-                    .is_some_and(|user| user.id != message.author.id)
+                    .is_some_and(|user| !crate::read_state::is_own(message, user.id))
                     && self.read_state.last_read(message.channel_id) < Some(message.id)
                     && crate::notif_settings::mentions_me(self, message) =>
             {
@@ -775,6 +823,15 @@ impl App {
         {
             self.guilds.hydrate_member(*guild_id, member);
         }
+        if logged_in
+            && let CoreEvent::Api(ApiResult::SelfAssignableRoleSectionsUpdated {
+                guild_id,
+                sections,
+            }) = &event
+            && let Some(record) = self.guilds.by_id.get_mut(guild_id)
+        {
+            record.guild.self_assignable_role_sections.clone_from(sections);
+        }
         // The voice settings, the devices and the push-to-talk key belong to the machine:
         // they are followed logged in or not, and before the connection reads them.
         self.voice.reduce_settings(
@@ -799,6 +856,16 @@ impl App {
                 machine_voice,
                 &mut effects,
             );
+        }
+        // After a live READY, a cached one, or a policy that arrives once the cache is shown.
+        if matches!(
+            &event,
+            CoreEvent::Gateway(GatewayEvent::Ready(_))
+                | CoreEvent::Api(ApiResult::Discover(_))
+                | CoreEvent::Persisted(PersistResult::Loaded { .. })
+        ) {
+            self.channels
+                .sync_personal_notes(self.session.personal_notes_enabled);
         }
 
         // Messages, typing and read markers belong to an account: they are reduced only
@@ -1122,6 +1189,7 @@ impl App {
             // After the messages, the read markers and the profiles: text chat reads them.
             let ctx = ChatCtx {
                 legacy_send,
+                now: self.notif_settings.now(),
                 me,
                 session: &self.session,
                 guilds: &self.guilds,
@@ -1151,6 +1219,7 @@ impl App {
                     .voice
                     .capture_config(&self.machine.voice, &self.channels),
                 voice_note_busy: self.machine.voice.voice_note_busy && !self.chat.voice_note.busy(),
+                monotonic_now: self.notif_settings.monotonic(),
             };
             chat::reduce(&mut self.chat, &event, &ctx, &mut effects);
             let owns_call = self.owns_call();
@@ -1432,12 +1501,14 @@ impl App {
         // After the selection and the window focus: the channel being read is acked (#60).
         if self.session.user().is_some() {
             let reading = self.user_sees(&self.machine);
+            let left_pane_visible = !self.split_hides_left_pane(&self.machine);
             self.read_state.follow_view(
                 &mut self.chat.nav,
                 (&self.ui, reading),
                 &self.chat.media,
                 &self.messages,
                 &self.channels,
+                left_pane_visible,
                 &mut effects,
             );
         }
@@ -1494,6 +1565,7 @@ impl App {
         shell::reduce(
             &mut Arc::make_mut(&mut self.machine).shell,
             &event,
+            &mut self.admin.toast,
             &mut effects,
         );
         // The tray's rows and availability (Desktop shell plan, Task 8).
@@ -1789,6 +1861,27 @@ impl App {
     fn user_sees(&self, machine: &Machine) -> bool {
         let shown = machine.adding.or(machine.front);
         machine.ui.window_focused && shown.is_none_or(|shown| shown == self.key)
+    }
+
+    /// Whether a narrow split currently hides this account's selected left location.
+    fn split_hides_left_pane(&self, machine: &Machine) -> bool {
+        let Some(settings) = machine.settings.as_ref() else {
+            return false;
+        };
+        let tabs = &settings.desktop_tabs;
+        let Some(split) = tabs.split else {
+            return false;
+        };
+        tabs.enabled
+            && tabs.split_narrow_right
+            && tabs.active == Some(split.left)
+            && tabs
+                .tabs
+                .iter()
+                .find(|tab| tab.id == split.left)
+                .is_some_and(|tab| {
+                    tab.account == self.key && self.ui.selected_channel == Some(tab.channel)
+                })
     }
 
     /// The rejoin after a restart of the app's own (#784, #1261, [`crate::rejoin`]).

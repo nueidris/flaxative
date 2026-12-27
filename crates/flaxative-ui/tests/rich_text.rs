@@ -444,3 +444,26 @@ fn bio_lists_are_list_blocks() {
     assert_eq!(list_marker(true, 1, 1, 27), "ab.");
     assert_eq!(list_marker(true, 1, 2, 13), "xiv.");
 }
+
+#[test]
+fn a_css_theme_gives_every_list_its_marker() {
+    use flaxative_ui::theme::{Skin, Theme, set_view_theme};
+    use flaxative_ui::widgets::rich_text::list_marker;
+
+    let markers = |css: &str| {
+        let sheet = flaxative_core::theme_css::Theme::parse(css).unwrap();
+        let size = iced::Size::new(1280.0, 720.0);
+        let skin = Skin::new(&sheet, Theme::DARK, size, false).unwrap();
+        set_view_theme(skin.theme());
+        let markers = [0, 1, 2].map(|depth| list_marker(false, 1, depth, 0));
+        let number = list_marker(true, 1, 0, 0);
+        set_view_theme(Theme::DARK);
+        assert_eq!(number, "1.");
+        markers
+    };
+    let native = ["\u{2022}", "\u{25e6}", "\u{25aa}"];
+    assert_eq!(markers(""), native);
+    assert_eq!(markers("li { list-style: none }"), [""; 3]);
+    assert_eq!(markers("li { list-style: circle }"), ["\u{25e6}"; 3]);
+    assert_eq!(markers("li { list-style: '>' }"), native);
+}

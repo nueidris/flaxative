@@ -58,9 +58,13 @@ pub mod guild_features {
     /// Members may not open DMs with each other from this community.
     pub const MEMBER_DMS_DISABLED: &str = "MEMBER_DMS_DISABLED";
     pub const PLANNED_JOIN_WAVES: &str = "PLANNED_JOIN_WAVES";
+    /// Managers can configure self-assignable role sections.
+    pub const SELF_ASSIGNABLE_ROLES: &str = "SELF_ASSIGNABLE_ROLES";
+    /// Members can select roles from configured self-assignable sections.
+    pub const SELF_ASSIGNABLE_ROLES_ENABLED: &str = "SELF_ASSIGNABLE_ROLES_ENABLED";
 
     /// Every name the server knows, in its order.
-    pub const ALL: [&str; 37] = [
+    pub const ALL: [&str; 39] = [
         ANIMATED_ICON,
         ANIMATED_BANNER,
         AUDIO_BITRATE_128_KBPS,
@@ -98,6 +102,8 @@ pub mod guild_features {
         VISITS_ENABLED,
         MEMBER_DMS_DISABLED,
         PLANNED_JOIN_WAVES,
+        SELF_ASSIGNABLE_ROLES,
+        SELF_ASSIGNABLE_ROLES_ENABLED,
     ];
 
     /// The features a community's managers may switch on and off
@@ -344,4 +350,32 @@ pub struct RoleUpdateRequest {
 pub struct RolePosition {
     pub id: Snowflake,
     pub position: i32,
+}
+
+/// One role choice in a replacement self-assignable role section configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfAssignableRoleUpdate {
+    pub id: Snowflake,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// One section in `PUT /guilds/{guild_id}/self-assignable-roles`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfAssignableRoleSectionUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Snowflake>,
+    #[serde(default)]
+    pub content: String,
+    pub roles: Vec<SelfAssignableRoleUpdate>,
+    /// `null` means there is no per-section limit.
+    pub max_roles: Option<u32>,
+    #[serde(default)]
+    pub required_role_ids: Vec<Snowflake>,
+}
+
+/// Replaces all configured self-assignable role sections in display order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfAssignableRoleSectionsUpdateRequest {
+    pub sections: Vec<SelfAssignableRoleSectionUpdate>,
 }

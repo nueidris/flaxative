@@ -8,7 +8,7 @@
 //! | `Clipboard(Image)` | the image downloaded (`fetch_media`) from its URL, else from each fallback in order (the proxy as PNG, the proxy, the original: `MediaMenuData.tsx:415-505`), converted to PNG, then `ClipboardImages::write_image` (`flaxative_platform::ArboardClipboard`); when none can be copied, the original's URL is copied as text, as the original does |
 //! | `Window(Raise)` | the [`WindowControl`]: in the application, the window's own (iced's) un-minimise and focus, through [`window_commands`] |
 //! | `OpenFileDialog(Attach \| GroupIcon)` | `Dialogs::pick_files` (`flaxative_platform::RfdDialogs`); the files picked come back as `CoreEvent::Files`, as [`FileRef`]s with ids from [`Desktop::file_id`] |
-//! | `OpenFileDialog(SaveAttachment)` | `Dialogs::save_file`, then the attachment downloaded and written there; when no dialog can be shown, written into the Downloads folder given ([`Desktop::with_downloads_dir`]) under a name no file there has yet. The outcome comes back as `CoreEvent::MediaSave` (a toast); a cancelled dialog sends nothing (#1211) |
+//! | `OpenFileDialog(SaveAttachment)` | `Dialogs::save_file`, then the attachment streamed (`download_media`, any size) into a temporary file beside it and moved there once whole; when no dialog can be shown, written into the Downloads folder given ([`Desktop::with_downloads_dir`]) under a name no file there has yet. The outcome comes back as `CoreEvent::MediaSave` (a toast); a cancelled dialog sends nothing (#1211) |
 //! | `OpenUrl` | the [`LinkOpener`] given (in the application [`SystemLinkOpener`]), else nothing |
 //! | `Settings(CollectDiagnostics)` | the [`DiagnosticsSource`] given ([`Desktop::with_diagnostics`]; in the application `--debug-info`'s report, `debug_info::ReportSource`) on a thread of its own; its text comes back as `ApiResult::DiagnosticsCollected`, `None` without a source ("Copy voice diagnostics", #1226) |
 //!
@@ -32,6 +32,8 @@ use flaxative_core::{CoreEvent, WindowCommand};
 use flaxative_ui::files::{ClipboardImages, Dialogs, LocalFiles, PickedFile, PngBytes, SaveTarget};
 use fluxer_api::{ApiClient, ApiError};
 use futures_util::future::BoxFuture;
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
 use crate::audio_rt::Sink;
@@ -511,20 +513,17 @@ pub async fn save_attachment(
             None
         }
         SaveTarget::Chosen(path) => {
-            let Some(bytes) = download(client, url).await else {
-                return failed(name);
-            };
             // The name the user gave in the dialog, which the toast shows.
             let written = path
                 .file_name()
-                .map_or_else(|| name.clone(), |file| file.to_string_lossy().into_owned());
-            match tokio::fs::write(&path, &bytes).await {
-                Ok(()) => {
-                    tracing::info!(bytes = bytes.len(), "attachment saved");
+                .map_or(name, |file| file.to_string_lossy().into_owned());
+            match save_as(client, url, path).await {
+                Ok(bytes) => {
+                    tracing::info!(bytes, "attachment saved");
                     Some(MediaSaved::Saved { name: written })
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "the attachment could not be saved");
+                    error.log();
                     failed(written)
                 }
             }
@@ -535,21 +534,13 @@ pub async fn save_attachment(
                 tracing::warn!("no Downloads folder; the attachment is not saved");
                 return failed(name);
             };
-            let Some(bytes) = download(client, url).await else {
-                return failed(name);
-            };
-            let file = name.clone();
-            let written = tokio::task::spawn_blocking(move || write_new_file(&dir, &file, &bytes))
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))
-                .and_then(|written| written);
-            match written {
+            match save_new(client, url, dir, name.clone()).await {
                 Ok(written) => {
                     tracing::info!("attachment saved into the Downloads folder");
                     Some(MediaSaved::SavedToDownloads { name: written })
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "the attachment could not be saved");
+                    error.log();
                     failed(name)
                 }
             }
@@ -557,16 +548,101 @@ pub async fn save_attachment(
     }
 }
 
-/// The attachment at `url`, or `None` (logged without the URL) when it cannot be fetched.
-async fn download(client: &ApiClient, url: &str) -> Option<bytes::Bytes> {
-    match client.fetch_media(url).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
-            let error = loggable(error);
-            tracing::warn!(%error, "the attachment could not be downloaded");
-            None
+/// Why an attachment was not saved.
+enum SaveError {
+    Download(ApiError),
+    Write(std::io::Error),
+}
+
+impl From<ApiError> for SaveError {
+    fn from(error: ApiError) -> Self {
+        Self::Download(error)
+    }
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl SaveError {
+    fn log(self) {
+        match self {
+            Self::Download(error) => {
+                let error = loggable(error);
+                tracing::warn!(%error, "the attachment could not be downloaded");
+            }
+            // Only the kind: the text of a `tempfile` error names the path.
+            Self::Write(error) => {
+                tracing::warn!(error = %error.kind(), "the attachment could not be saved");
+            }
         }
     }
+}
+
+/// Downloads `url` to `path`, replacing a file that is there only once the download is whole.
+/// Returns its size.
+async fn save_as(client: &ApiClient, url: &str, path: PathBuf) -> Result<u64, SaveError> {
+    // Moving a file over a symbolic link would replace the link instead of the file it names.
+    let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+    let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let (partial, bytes) = download_into(client, url, dir).await?;
+    blocking(move || partial.persist(&path).map_err(|error| error.error)).await?;
+    Ok(bytes)
+}
+
+/// Downloads `url` into `dir` under a name no file there has yet ([`keep_as_new`]), which it
+/// returns.
+async fn save_new(
+    client: &ApiClient,
+    url: &str,
+    dir: PathBuf,
+    name: String,
+) -> Result<String, SaveError> {
+    tokio::fs::create_dir_all(&dir).await?;
+    let (partial, _) = download_into(client, url, dir.clone()).await?;
+    Ok(blocking(move || keep_as_new(partial, &dir, &name)).await?)
+}
+
+/// Streams `url` into a new temporary file in `dir` (the folder it stays in, so that moving it
+/// into place is one rename) and returns it with its size. The file is deleted when the
+/// returned path, or this future, is dropped.
+async fn download_into(
+    client: &ApiClient,
+    url: &str,
+    dir: PathBuf,
+) -> Result<(TempPath, u64), SaveError> {
+    let mut download = client.download_media(url).await?;
+    let (file, partial) = blocking(move || partial_file(&dir)).await?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut bytes = 0;
+    while let Some(chunk) = download.chunk().await? {
+        file.write_all(&chunk).await?;
+        bytes += chunk.len() as u64;
+    }
+    // `sync_all` alone does not report a failure of the last write.
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok((partial, bytes))
+}
+
+fn partial_file(dir: &Path) -> std::io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".flaxative-").suffix(".part");
+    // The permissions of any new file (the umask applies), not a temporary file's 0600.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
+}
+
+/// Runs file work off the runtime's threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// `filename` (server data) as the name of a file in a folder: its last path component,
@@ -594,16 +670,13 @@ pub fn plain_file_name(filename: &str) -> String {
     }
 }
 
-/// How many other names [`write_new_file`] tries (`name (1).png` …).
+/// How many other names [`keep_as_new`] tries (`name (1).png` …).
 const MAX_RENAMES: u32 = 999;
 
-/// Writes `bytes` into `dir` as `name`, else `name (1)`, `name (2)` … before its extension,
-/// never over a file that is there (each file is created new, so a file that appears
-/// meanwhile is not overwritten either). Returns the name written.
-pub fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
-    use std::io::Write as _;
-
-    std::fs::create_dir_all(dir)?;
+/// Moves `partial` to `name` in `dir`, else `name (1)`, `name (2)` … before its extension,
+/// never over a file that is there (nor over one that appears meanwhile). Returns the name
+/// taken.
+fn keep_as_new(mut partial: TempPath, dir: &Path, name: &str) -> std::io::Result<String> {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
@@ -614,22 +687,13 @@ pub fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<S
         } else {
             format!("{stem} ({attempt}){extension}")
         };
-        let path = dir.join(&candidate);
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
+        match partial.persist_noclobber(dir.join(&candidate)) {
+            Ok(()) => return Ok(candidate),
+            Err(taken) if taken.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                partial = taken.path;
+            }
+            Err(failed) => return Err(failed.error),
         }
-        return Ok(candidate);
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -1294,33 +1358,122 @@ mod tests {
     #[test]
     fn new_files_never_overwrite() {
         let dir = tempfile::tempdir().expect("temp dir");
-        assert_eq!(
-            write_new_file(dir.path(), "a.tar.gz", b"1").expect("1"),
-            "a.tar.gz"
-        );
-        assert_eq!(
-            write_new_file(dir.path(), "a.tar.gz", b"2").expect("2"),
-            "a.tar (1).gz"
-        );
-        assert_eq!(
-            write_new_file(dir.path(), "README", b"3").expect("3"),
-            "README"
-        );
-        assert_eq!(
-            write_new_file(dir.path(), "README", b"4").expect("4"),
-            "README (1)"
-        );
-        assert_eq!(
-            write_new_file(dir.path(), ".hidden", b"5").expect("5"),
-            ".hidden"
-        );
-        assert_eq!(
-            write_new_file(dir.path(), ".hidden", b"6").expect("6"),
-            ".hidden (1)"
-        );
+        for (name, body, written) in [
+            ("a.tar.gz", b"1", "a.tar.gz"),
+            ("a.tar.gz", b"2", "a.tar (1).gz"),
+            ("README", b"3", "README"),
+            ("README", b"4", "README (1)"),
+            (".hidden", b"5", ".hidden"),
+            (".hidden", b"6", ".hidden (1)"),
+        ] {
+            let partial = partial_file(dir.path()).expect("partial").into_temp_path();
+            std::fs::write(&partial, body).expect("write");
+            assert_eq!(
+                keep_as_new(partial, dir.path(), name).expect("kept"),
+                written
+            );
+            assert_eq!(std::fs::read(dir.path().join(written)).expect(name), body);
+        }
         assert_eq!(
             std::fs::read(dir.path().join("a.tar.gz")).expect("kept"),
             b"1"
         );
+        assert_eq!(names(dir.path()).len(), 6, "no partial file is left");
+    }
+
+    /// The names of the files in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    /// A server that announces more than it sends, then hangs up, or stays silent (`stall`).
+    async fn unfinished_server(stall: bool) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0_u8; 4096]).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\npart")
+                    .await;
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        format!("http://{address}/attachments/1/2/cat.png?hm=signature")
+    }
+
+    #[tokio::test]
+    async fn an_attachment_over_the_in_memory_cap_is_saved_whole() {
+        let body: &'static [u8] = vec![7_u8; fluxer_api::MAX_MEDIA_BYTES + 1].leak();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = media_server(200, body).await;
+        let path = dir.path().join("big.zip");
+        let (events, _) = saving(SaveTarget::Chosen(path.clone()), None, &url, "big.zip").await;
+        assert!(
+            matches!(saved(&events), Some(MediaSaved::Saved { .. })),
+            "{events:?}"
+        );
+        assert!(std::fs::read(&path).expect("written") == body);
+        assert_eq!(names(dir.path()), ["big.zip"]);
+    }
+
+    #[tokio::test]
+    async fn a_whole_download_replaces_the_chosen_file_and_a_broken_one_keeps_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cat.png");
+        std::fs::write(&path, b"mine").expect("an older file");
+
+        let broken = unfinished_server(false).await;
+        let (events, _) = saving(SaveTarget::Chosen(path.clone()), None, &broken, "cat.png").await;
+        assert!(
+            matches!(saved(&events), Some(MediaSaved::Failed { .. })),
+            "{events:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("kept"), b"mine");
+        assert_eq!(names(dir.path()), ["cat.png"], "no partial file is left");
+
+        let whole = media_server(200, PICTURE).await;
+        let (events, _) = saving(SaveTarget::Chosen(path.clone()), None, &whole, "cat.png").await;
+        assert!(
+            matches!(saved(&events), Some(MediaSaved::Saved { .. })),
+            "{events:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("replaced"), PICTURE);
+        assert_eq!(names(dir.path()), ["cat.png"]);
+    }
+
+    /// What quitting the application does to a download under way.
+    #[tokio::test]
+    async fn a_cancelled_download_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = unfinished_server(true).await;
+        let path = dir.path().join("cat.png");
+        let client = client();
+        let save = tokio::spawn(async move { save_as(&client, &url, path).await.is_ok() });
+        let wait_for = async |count: usize| {
+            for _ in 0..1000 {
+                if names(dir.path()).len() == count {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("expected {count} files, found {:?}", names(dir.path()));
+        };
+        wait_for(1).await;
+        assert!(names(dir.path())[0].ends_with(".part"));
+        save.abort();
+        assert!(save.await.expect_err("aborted").is_cancelled());
+        wait_for(0).await;
     }
 }

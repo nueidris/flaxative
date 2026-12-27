@@ -6,8 +6,8 @@
 //!
 //! - desktop notifications are on ([`LocalSettings::notifications_enabled`]; on until the
 //!   settings are loaded, like the default);
-//! - it is a message someone else wrote (not a system message, not the user's own), in a
-//!   channel the client knows;
+//! - it is a message someone else wrote (not a system message, not the user's own) or the
+//!   result of a poll, in a channel the client knows;
 //! - its author is not blocked, the user's chosen status is not do-not-disturb, and the
 //!   message is not flagged `SUPPRESS_NOTIFICATIONS` (`1 << 12`);
 //! - in a thread: the thread is not muted (by the user's membership, or its parent at any
@@ -39,6 +39,7 @@ use fluxer_proto::{Channel, GatewayEvent, Message, MessageType, Snowflake, UserS
 
 use crate::app::App;
 use crate::channels::Channels;
+use crate::chat::poll_summary;
 use crate::chat::threads::is_thread;
 use crate::client::{AccountKey, ClientView};
 use crate::effect::{Effect, Effects, Notification, WindowCommand};
@@ -47,6 +48,7 @@ use crate::media_urls::{
     AvatarSource, NOTIFICATION_ICON_SIZE, default_avatar_index, notification_avatar,
 };
 use crate::notif_settings;
+use crate::read_state::is_own;
 use crate::selectors::members::{UNKNOWN_USER_NAME, display_name};
 use crate::session::{Auth, Session};
 use crate::ui::UiState;
@@ -90,8 +92,11 @@ pub(crate) fn notification_for(
     {
         return None;
     }
-    if message.author.id == me.id
-        || !matches!(message.r#type, MessageType::Default | MessageType::Reply)
+    if is_own(message, me.id)
+        || !matches!(
+            message.r#type,
+            MessageType::Default | MessageType::Reply | MessageType::PollResult
+        )
     {
         return None;
     }
@@ -236,12 +241,13 @@ fn title(app: &App, message: &Message, channel: &Channel) -> String {
 
 /// The message as one plain string of at most [`BODY_MAX_CHARS`] characters: the content
 /// with mentions and custom emoji written as names (Markdown is kept, as the Electron
-/// client does), or the first attachment's name when there is no text.
+/// client does), or the poll or the first attachment's name when there is no text.
 pub(crate) fn body(app: &App, message: &Message, guild: Option<Snowflake>) -> String {
     let text = plaintext(app, message, guild);
     let text = text.trim();
     if text.is_empty() {
-        return truncate(&attachment_preview(message));
+        let preview = poll_summary(message).unwrap_or_else(|| attachment_preview(message));
+        return truncate(&preview);
     }
     truncate(text)
 }

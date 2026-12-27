@@ -8,22 +8,23 @@ use flaxative_core::social::{
     EmptyState, FriendButton, FriendButtonKind, FriendRowModel, FriendSection, FriendSubtext,
     FriendsPageModel, FriendsTabModel,
 };
+use flaxative_core::theme_css::Part;
 use fluxer_proto::UserStatus;
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    Column, button, column, container, row, rule, scrollable, space, stack, svg, text,
-};
+use iced::widget::{Column, button, column, container, row, scrollable, space, stack, svg, text};
 use iced::{Center, Color, Fill, Padding, Pixels, border};
 
 use super::{Message, State};
 use crate::Element;
+use crate::screens::main::header::{bar_style, framed};
 use crate::screens::main::media::{self, Animate};
 use crate::screens::main::status_popout::{self, RowLine};
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette::mix;
-use crate::theme::{DARK, Theme, palette};
+use crate::theme::{DARK, Theme, palette, skin, view_theme};
 use crate::widgets::inline_flow::measure_text;
+use crate::widgets::panel::panel;
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::{avatar, badge, popout};
 
@@ -116,14 +117,19 @@ pub fn view<'a>(
         .push(container(body).height(Fill))
         .spacing(CONTENT_GAP)
         .height(Fill);
-    container(column![header(page), content])
+    let content = panel(
+        Part::FriendsContent,
+        |_: &Theme| container::Style::default(),
+        container(content).width(Fill).height(Fill),
+    );
+    let gap = view_theme()
+        .skin()
+        .and_then(|skin| skin.gaps(Part::FriendsColumn).1)
+        .unwrap_or(0.0);
+    container(column![header(page), content].spacing(gap))
         .width(Fill)
         .height(Fill)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_secondary_lighter.into()),
-            text_color: Some(theme.colors().text_primary),
-            ..container::Style::default()
-        })
+        .style(skin::surface(Part::Friends, bar_style))
         .into()
 }
 
@@ -170,21 +176,8 @@ fn header<'a>(page: &FriendsPageModel) -> Element<'a, Message> {
         right: DARK.spacing.s4,
         ..Padding::ZERO
     })
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_secondary_lighter.into()),
-        text_color: Some(theme.colors().text_primary),
-        ..container::Style::default()
-    });
-    column![
-        bar,
-        rule::horizontal(1).style(|theme: &Theme| rule::Style {
-            color: theme.colors().user_area_divider_color,
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        })
-    ]
-    .into()
+    .style(skin::surface(Part::ChannelHeaderInner, bar_style));
+    framed(Part::ChannelHeader, bar)
 }
 
 /// A tab (`.tabButton`): selected in `--background-modifier-selected`, "Add friend" in the

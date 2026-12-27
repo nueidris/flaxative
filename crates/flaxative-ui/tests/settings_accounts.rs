@@ -19,6 +19,7 @@ use flaxative_ui::files::{FileError, SoundFileReader};
 use flaxative_ui::screens::main::status_popout;
 use flaxative_ui::screens::settings::{self, Outcome, Panel, accounts};
 use flaxative_ui::shell::WindowSystem;
+use flaxative_ui::widgets::settings_shell::SIDEBAR_ID;
 use flaxative_ui::{Services, UiMessage};
 use flaxative_video::FrameBus;
 use fluxer_proto::{GatewayEvent, LoginResponse, WellKnown};
@@ -275,10 +276,11 @@ fn accounts_tab_listed_after_my_account() {
     let local = flaxative_ui::Local::default();
     let mut frame = harness.frame(flaxative_ui::view_client(&snapshot, &local));
     let placed = harness.placed(&mut frame);
+    let sidebar = harness.containers(&mut frame, SIDEBAR_ID)[0];
     let at = |label: &str| {
         placed
             .iter()
-            .find(|(text, bounds)| text == label && bounds.x < settings::nav::WIDTH)
+            .find(|(text, bounds)| text == label && sidebar.contains(bounds.center()))
             .map(|(_, bounds)| *bounds)
             .unwrap_or_else(|| panic!("{label:?} in the navigation: {placed:?}"))
     };
@@ -659,13 +661,16 @@ fn header_names_the_account_only_with_several() {
         settings::model_in(app, Some(&snapshot)).header.as_deref(),
         Some("localhost:4568")
     );
-    let several = {
+    let (several, sidebar) = {
         let mut frame = harness.frame(flaxative_ui::view_client(&snapshot, &local));
-        harness.placed(&mut frame)
+        (
+            harness.placed(&mut frame),
+            harness.containers(&mut frame, SIDEBAR_ID)[0],
+        )
     };
     let header = several
         .iter()
-        .find(|(text, bounds)| text == "localhost:4568" && bounds.x < settings::nav::WIDTH)
+        .find(|(text, bounds)| text == "localhost:4568" && sidebar.contains(bounds.center()))
         .map(|(_, bounds)| *bounds)
         .unwrap_or_else(|| panic!("the header names the account: {several:?}"));
     // Over the navigation's first group, which moves down by the line.

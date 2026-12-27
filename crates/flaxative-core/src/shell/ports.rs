@@ -49,6 +49,8 @@ pub enum ShellAction {
     /// Settings → Notifications: the inactive timeout, the mention preference and the sounds
     /// (Task 14).
     NotificationPrefs(NotificationPrefsAction),
+    /// The window puts the user's CSS theme on (`true`) or takes it off.
+    CustomTheme(bool),
 }
 
 impl fmt::Debug for ShellAction {
@@ -66,6 +68,7 @@ impl fmt::Debug for ShellAction {
             Self::NotificationPrefs(action) => {
                 f.debug_tuple("NotificationPrefs").field(action).finish()
             }
+            Self::CustomTheme(worn) => f.debug_tuple("CustomTheme").field(worn).finish(),
         }
     }
 }
@@ -110,6 +113,8 @@ pub enum TrayAction {
     /// "Hide Flaxative": hide the window, whether in front or not (#1545; the row was
     /// [`TrayAction::ToggleWindow`] before, which raises a window behind others now).
     HideWindow,
+    /// "Turn off custom theme": shown while the window wears the user's CSS theme.
+    TurnOffTheme,
 }
 
 impl TrayAction {
@@ -117,7 +122,7 @@ impl TrayAction {
     /// (`D/DesktopTray.ts:458-463`).
     /// The list is append-only (the platform tray's ids are places in it): rows added later
     /// come last.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::ToggleWindow,
         Self::ShowWindow,
         Self::OpenSettings,
@@ -137,6 +142,7 @@ impl TrayAction {
         Self::StreamGame,
         Self::AddAccount,
         Self::HideWindow,
+        Self::TurnOffTheme,
     ];
 }
 

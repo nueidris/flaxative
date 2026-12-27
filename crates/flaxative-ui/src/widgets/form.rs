@@ -756,7 +756,7 @@ fn choice_picture<'x>(picture: ChoicePicture, alpha: f32) -> Element<'x, SelectE
             .width(CHOICE_PICTURE)
             .height(CHOICE_PICTURE)
             .content_fit(iced::ContentFit::Cover)
-            .border_radius(CHOICE_PICTURE / 2.0)
+            .border_radius(crate::theme::view_corner(CHOICE_PICTURE / 2.0))
             .opacity(alpha)
             .into(),
         ChoicePicture::Acronym(letters) => {

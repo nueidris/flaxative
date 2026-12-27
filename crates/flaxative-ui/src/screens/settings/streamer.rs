@@ -53,9 +53,9 @@ pub const ENABLE_DESCRIPTION: &str = "Mask private details before sharing your s
 pub const AUTO_ENABLE: &str = "Turn on automatically when OBS or XSplit is detected";
 /// New (the original's row has no description): what turning it on lets Flaxative read
 /// (spec §11, §15 D6).
-pub const AUTO_ENABLE_DESCRIPTION: &str = "While this is on, Flaxative reads the names of the \
+pub const AUTO_ENABLE_DESCRIPTION: &str = flaxative_core::product_text!("While this is on, ", " reads the names of the \
      programs running on this computer every 15 seconds to look for OBS or XSplit. It is off \
-     until you turn it on.";
+     until you turn it on.");
 /// `IF_STREAMER_MODE_IS_ENABLED_DESCRIPTOR` (`StreamerModeTab.tsx:23-26`): the legend over
 /// the four masks.
 pub const WHEN_ON: &str = "When streaming privacy is on";
@@ -164,7 +164,7 @@ pub fn gated(app: &App, tab: SettingsTab) -> bool {
 #[must_use]
 pub const fn unavailable_sentence(reason: Reason) -> &'static str {
     match reason {
-        Reason::Forbidden => "Detection is turned off for this run of Flaxative.",
+        Reason::Forbidden => flaxative_core::product_text!("Detection is turned off for this run of ", "."),
         Reason::Off => "Detection is turned off by the --no-games option.",
         Reason::Sandboxed | Reason::NoProc => reason.sentence(),
         Reason::Unsupported => "Detection is not available on this system.",

@@ -220,7 +220,7 @@ pub(crate) fn plan(app: &App, event: &CoreEvent) -> Option<Step> {
         }
         NavAction::JumpOldestUnread => {
             let channel = channel?;
-            let message_id = oldest_unread(app, channel)?;
+            let message_id = oldest_unread_message(app, channel)?;
             Some(events(UserAction::JumpToMessage {
                 channel_id: channel,
                 message_id,
@@ -479,7 +479,9 @@ fn unread_list(app: &App) -> Vec<Snowflake> {
 
 /// The first loaded message after the read marker of an unread channel
 /// (`ReadStates.getOldestUnreadMessageId`); `None` when it is read or none is loaded.
-fn oldest_unread(app: &App, channel: Snowflake) -> Option<Snowflake> {
+/// First loaded sent message newer than the read marker for an unread `channel`.
+#[must_use]
+pub fn oldest_unread_message(app: &App, channel: Snowflake) -> Option<Snowflake> {
     if !has_unread_messages(app, channel) {
         return None;
     }

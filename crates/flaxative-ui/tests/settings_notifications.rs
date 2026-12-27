@@ -4,8 +4,10 @@
 //! with the fixtures.
 
 use flaxative_core::shell::notif_prefs::{MentionPreference, NotificationSound};
-use flaxative_core::shell::{NotificationPrefsAction, ShellAction, ShellSettingChange};
-use flaxative_core::voice::{AudioCommand, Chime};
+use flaxative_core::shell::{
+    NotificationPrefsAction, ShellAction, ShellSettingChange, SoundPackOverride,
+};
+use flaxative_core::voice::{AudioCommand, Chime, NotificationSoundPack};
 use flaxative_core::{
     ApiRequest, ApiResult, App, CoreConfig, CoreEvent, Effect, LocalSettings, PersistOp,
     PersistResult, SettingsTab, UserAction,
@@ -175,7 +177,13 @@ fn sections_and_rows() {
     let names: Vec<_> = mention.options.iter().map(|option| option.name).collect();
     assert_eq!(
         names,
-        ["No preference", "Prefer @mention", "Prefer no @mention"]
+        [
+            "No preference",
+            "Prefer @mention",
+            "Prefer @mention, no warning",
+            "Prefer no @mention",
+            "Prefer no @mention, no warning"
+        ]
     );
     assert_eq!(
         mention
@@ -502,4 +510,205 @@ fn stream_sound_rows() {
     };
     assert_eq!(on(NotificationSound::UserStreamStart), Some(false));
     assert_eq!(on(NotificationSound::UserStreamStop), Some(true));
+}
+
+#[test]
+fn sound_pack_controls_keep_original_default_and_route_choices() {
+    let mut app = notifications_tab();
+    assert_eq!(sounds(&app).sound_pack, NotificationSoundPack::Original);
+    assert_same!(
+        action(&app, note(notifications::Message::SoundPack(NotificationSoundPack::Crystal))),
+        Some(prefs(NotificationPrefsAction::SetSoundPack(NotificationSoundPack::Crystal)))
+    );
+    act(&mut app, note(notifications::Message::SoundPack(NotificationSoundPack::Crystal)));
+    assert_eq!(sounds(&app).sound_pack, NotificationSoundPack::Crystal);
+
+    assert_same!(
+        action(
+            &app,
+            note(notifications::Message::SoundPackOverride(
+                NotificationSound::Mute,
+                SoundPackOverride::Original,
+            )),
+        ),
+        Some(prefs(NotificationPrefsAction::SetSoundPackOverride(
+            NotificationSound::Mute,
+            SoundPackOverride::Original,
+        )))
+    );
+    assert_same!(
+        action(&app, note(notifications::Message::PreviewSoundPack)),
+        Some(prefs(NotificationPrefsAction::PreviewSoundPack(
+            NotificationSoundPack::Crystal,
+        )))
+    );
+    assert_same!(
+        action(&app, note(notifications::Message::ResetSoundPack)),
+        Some(prefs(NotificationPrefsAction::ResetSoundPack))
+    );
+}
+
+#[test]
+fn custom_notification_sound_controls_route_picker_read_save_and_remove() {
+    let app = notifications_tab();
+    let mut state = State::default();
+    let sound = NotificationSound::IncomingCall;
+    assert!(matches!(
+        settings::update_with(
+            &mut state,
+            note(notifications::Message::UploadCustomSound(sound)),
+            &app,
+        ),
+        Outcome::PickCustomNotificationSound(cue) if cue == sound
+    ));
+    let file = flaxative_ui::files::PickedFile {
+        path: std::path::PathBuf::from("/synthetic/ring.wav"),
+        name: "ring.wav".to_owned(),
+        size: 4,
+        content_type: "audio/wav".to_owned(),
+    };
+    assert!(matches!(
+        settings::update_with(
+            &mut state,
+            Message::CustomNotificationSoundPicked {
+                sound,
+                file: Some(file),
+            },
+            &app,
+        ),
+        Outcome::ReadCustomNotificationSound { sound: cue, .. } if cue == sound
+    ));
+    assert!(matches!(
+        settings::update_with(
+            &mut state,
+            Message::CustomNotificationSoundRead {
+                sound,
+                file_name: "ring.wav".to_owned(),
+                content_type: "audio/wav".to_owned(),
+                result: Ok(vec![1, 2, 3, 4].into()),
+            },
+            &app,
+        ),
+        Outcome::SaveCustomNotificationSound { sound: cue, file_name, bytes, .. }
+            if cue == sound && file_name == "ring.wav" && bytes.as_slice() == [1, 2, 3, 4]
+    ));
+    assert!(!state.custom_notification_sounds.contains_key(&sound));
+    assert!(state.custom_notification_sounds_pending.contains(&sound));
+    settings::update_with(
+        &mut state,
+        Message::CustomNotificationSoundSaveFinished {
+            sound,
+            file_name: Some("/private/user/ring.wav".into()),
+            result: Ok(()),
+        },
+        &app,
+    );
+    assert_eq!(state.custom_notification_sounds.get(&sound).map(String::as_str), Some("ring.wav"));
+    assert!(!state.custom_notification_sounds_pending.contains(&sound));
+    settings::update_with(
+        &mut state,
+        note(notifications::Message::ResetSoundPack),
+        &app,
+    );
+    assert_eq!(state.custom_notification_sounds.get(&sound).map(String::as_str), Some("ring.wav"));
+
+    // Failed replacement leaves the confirmed filename and remove action intact.
+    settings::update_with(
+        &mut state,
+        note(notifications::Message::UploadCustomSound(sound)),
+        &app,
+    );
+    settings::update_with(
+        &mut state,
+        Message::CustomNotificationSoundSaveFinished {
+            sound,
+            file_name: Some("replacement.wav".into()),
+            result: Err(flaxative_ui::files::FileError::Unsupported),
+        },
+        &app,
+    );
+    assert_eq!(state.custom_notification_sounds.get(&sound).map(String::as_str), Some("ring.wav"));
+    assert!(state.custom_notification_sound_error.is_some());
+    assert!(matches!(
+        settings::update_with(
+            &mut state,
+            note(notifications::Message::DeleteCustomSound(sound)),
+            &app,
+        ),
+        Outcome::DeleteCustomNotificationSound(cue) if cue == sound
+    ));
+    settings::update_with(
+        &mut state,
+        Message::CustomNotificationSoundSaveFinished {
+            sound,
+            file_name: None,
+            result: Ok(()),
+        },
+        &app,
+    );
+    assert!(!state.custom_notification_sounds.contains_key(&sound));
+}
+
+#[test]
+fn sound_volume_slider_and_reset() {
+    use headless::Harness;
+    use iced::{Size, mouse};
+
+    let mute = NotificationSound::Mute;
+    let set = |percent| note(notifications::Message::SoundVolume(mute, percent));
+    let reset = || note(notifications::Message::ResetSoundVolume(mute));
+    let mut app = notifications_tab();
+    assert_same!(action(&app, reset()), None, "nothing to reset");
+    assert_same!(
+        action(&app, set(37)),
+        Some(prefs(NotificationPrefsAction::SetSoundVolume(mute, 37)))
+    );
+    assert!(saves_settings(&act(&mut app, set(37))));
+    let model = sounds(&app);
+    assert_eq!(model.sounds[0].volume, 37);
+    assert!(model.sounds[0].can_reset_volume);
+    assert_eq!((model.sounds[1].volume, model.sounds[1].can_reset_volume), (100, false));
+
+    // Drawn: the count, and on the sound's row the slider, its value and the reset button.
+    let model = notifications::model(&app, NotificationsSection::Sounds).expect("loaded");
+    let mut harness = Harness::sized(Size::new(900.0, 1600.0));
+    let mut frame = harness.frame(notifications::view(&model, false));
+    let placed = harness.placed(&mut frame);
+    assert!(
+        placed.iter().any(|(text, _)| text == "1 sound with its own volume"),
+        "{placed:?}"
+    );
+    assert!(placed.iter().any(|(text, _)| text == "37%"));
+    let tracks = harness.containers(&mut frame, notifications::SOUND_VOLUME_TRACK_ID);
+    assert!(!tracks.is_empty(), "actual per-cue tracks");
+    let first = tracks[0];
+    assert!(first.width > 0.0 && first.height > 0.0);
+    let published = harness.click(
+        &mut frame,
+        first.center(),
+        mouse::Button::Left,
+    );
+    assert!(published.iter().any(|message| matches!(
+        message, Message::Notifications(notifications::Message::SoundVolume(sound, percent))
+            if *sound == mute && *percent > 37
+    )), "{published:?}");
+    let resets = harness.containers(&mut frame, notifications::SOUND_VOLUME_RESET_ID);
+    assert_eq!(resets.len(), 1, "only overridden cue has a reset");
+    let published = harness.click(&mut frame, resets[0].center(), mouse::Button::Left);
+    assert!(published.iter().any(|message| matches!(
+        message, Message::Notifications(notifications::Message::ResetSoundVolume(sound)) if *sound == mute
+    )), "{published:?}");
+
+    // Nothing is sent while every sound is off; the volume is kept.
+    act(&mut app, note(notifications::Message::AllSoundsDisabled(true)));
+    assert_same!(action(&app, set(80)), None);
+    assert_same!(action(&app, reset()), None);
+    act(&mut app, note(notifications::Message::AllSoundsDisabled(false)));
+    assert_same!(
+        action(&app, reset()),
+        Some(prefs(NotificationPrefsAction::ResetSoundVolume(mute)))
+    );
+    act(&mut app, reset());
+    assert_eq!(sounds(&app).sounds[0].volume, 100);
+    assert_eq!(sounds(&app).volume_overrides_label, None);
 }

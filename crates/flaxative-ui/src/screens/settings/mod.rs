@@ -65,6 +65,8 @@ pub mod recovery_kit_modal;
 // Settings plan Task 12.
 pub mod language;
 pub mod themes;
+// The user's own CSS theme, in place of the original's theme studio (D8).
+pub mod custom_theme;
 
 // Settings plan Task 16: Account → Security, Devices, Authorized apps and their modals.
 pub mod authorized_apps;
@@ -117,6 +119,7 @@ pub use crate::widgets::form::Choice;
 pub(crate) use crate::widgets::form::{
     body_text, dropdown, labelled as labelled_value, section, switch_row as switch,
 };
+use crate::widgets::{key_press, modal, settings_shell};
 
 /// `.desktopHeader { height: 3.75rem }`.
 const HEADER_HEIGHT: f32 = 60.0;
@@ -125,8 +128,6 @@ const TITLE_SIZE: f32 = 16.0;
 /// The close button and its glyph.
 const CLOSE_BUTTON: f32 = 32.0;
 const CLOSE_GLYPH: f32 = 20.0;
-/// `.desktopScrollInner { max-width: clamp(46.25rem, 85%, 60rem) }`: the lower bound.
-const CONTENT_MAX_WIDTH: f32 = 740.0;
 /// `--settings-edge-gutter` at the default window width.
 pub(crate) const CONTENT_GUTTER: f32 = 32.0;
 /// `.sectionDescription { font-size: 0.875rem; line-height: 1.35 }`, also the size of a
@@ -139,6 +140,10 @@ pub(crate) const BODY_LINE_HEIGHT: f32 = form::BODY_LINE_HEIGHT;
 pub enum Message {
     /// A tab of the navigation was clicked.
     SelectTab(SettingsTab),
+    /// Fold or unfold the selected tab's section links.
+    ToggleSections(SettingsTab),
+    /// Jump to a section of the tab currently on screen.
+    JumpToSection(SettingsTab, &'static str),
     /// The close button was clicked (or Escape pressed).
     Close,
     /// "Log out" of the account panel.
@@ -157,6 +162,8 @@ pub enum Message {
     Entrance(voice_video::entrance::Message),
     /// Advanced → Experimental → "End-to-end encrypted voice".
     ExperimentalE2eeToggled(bool),
+    /// Advanced → Experimental → native location-tab strip.
+    LocationTabsToggled(bool),
     /// A control of Voice & video's video section.
     ScreenShare(voice_video::screenshare::Message),
     /// A control of Advanced → Media, or its encoder controls dialog.
@@ -180,9 +187,29 @@ pub enum Message {
     StatusApiControlToggled(bool),
     /// A control of Keybinds → "Custom shortcuts", or its recorder (Desktop shell 36).
     Keybinds(keybinds::Message),
+    /// Keybinds → "Search keybinds…" was typed in.
+    KeybindSearch(keybinds::Query),
     /// A control of Notifications (Desktop shell 39), but the desktop notifications switch
     /// ([`Message::NotificationsToggled`]).
     Notifications(notifications::Message),
+    /// The system picker answered for a local custom notification sound.
+    CustomNotificationSoundPicked {
+        sound: flaxative_core::shell::notif_prefs::NotificationSound,
+        file: Option<crate::files::PickedFile>,
+    },
+    /// The bounded local custom sound file read returned.
+    CustomNotificationSoundRead {
+        sound: flaxative_core::shell::notif_prefs::NotificationSound,
+        file_name: String,
+        content_type: String,
+        result: Result<flaxative_core::voice::SoundBytes, crate::files::FileError>,
+    },
+    /// A local custom sound save or delete finished.
+    CustomNotificationSoundSaveFinished {
+        sound: flaxative_core::shell::notif_prefs::NotificationSound,
+        file_name: Option<String>,
+        result: Result<(), crate::files::FileError>,
+    },
     /// A control of Keybinds → "System-wide shortcuts" (Desktop shell 37).
     SystemShortcuts(system_shortcuts::Message),
     /// A control of Voice & video → Overlay (Overlay plan Task 11).
@@ -207,6 +234,9 @@ pub enum Message {
     Account(account::AccountMessage),
     /// A control of Settings → Themes (Settings plan, Task 12).
     Themes(themes::Message),
+    /// A control of Themes → "Custom theme", or an answer for it: the shell's
+    /// ([`crate::user_theme::UserTheme`]).
+    CustomTheme(custom_theme::Message),
     /// A control of Settings → Appearance (Settings plan, Task 12).
     Appearance(appearance::Message),
     /// A control of Settings → Language (Settings plan, Task 12).
@@ -260,6 +290,16 @@ pub struct State {
     pub shift: bool,
     /// Notifications → Sounds lists every sound ("Show more sound effects").
     pub notification_sounds_expanded: bool,
+    /// Confirmed device-local custom sounds, keyed by cue. Only display names are kept here.
+    pub custom_notification_sounds: std::collections::BTreeMap<
+        flaxative_core::shell::notif_prefs::NotificationSound,
+        String,
+    >,
+    /// Cues with an in-flight picker, read, save, or delete operation.
+    pub custom_notification_sounds_pending:
+        std::collections::BTreeSet<flaxative_core::shell::notif_prefs::NotificationSound>,
+    /// A generic local operation error; never contains a path or file contents.
+    pub custom_notification_sound_error: Option<String>,
     /// Voice & video's camera: the list asked for since the page opened, the camera test
     /// (Camera plan, Task 15). Kept across tabs: leaving the page ends the test.
     pub camera: voice_video::camera::TestState,
@@ -291,8 +331,14 @@ pub struct State {
     /// The settings search: the query, what it found, the row it opens (#1252). A tab click
     /// or closing the settings empties it, as the original's `handleTabSelect`.
     pub search: search::State,
+    /// The selected tab's collapsible navigation tree.
+    pub tree: nav::SectionTree,
     /// Settings → Accounts: the account whose "Remove account" asks for a confirm.
     pub removing_account: Option<flaxative_core::AccountKey>,
+    /// Keybinds → "Search keybinds…", kept while the tab is open.
+    pub keybind_query: keybinds::Query,
+    /// Themes → "Custom theme"; `None` where themes cannot be kept.
+    pub custom_theme: Option<custom_theme::Model>,
 }
 
 impl State {
@@ -312,6 +358,7 @@ impl State {
             .is_some_and(crate::screens::main::soundboard::trimmer::State::is_playing)
             .then_some(UserAction::StopPreview);
         self.entrance = voice_video::entrance::EntranceViewState::default();
+        self.custom_notification_sounds_pending.clear();
         self.profile = profile::State::default();
         self.username = username_modal::State::default();
         self.add_game = crate::screens::main::modals::add_game::Form::default();
@@ -321,6 +368,7 @@ impl State {
         self.blocked = blocked_users::State::default();
         self.chat_group = None;
         self.chat_confirm = None;
+        self.tree = nav::SectionTree::default();
         stop.into_iter().collect()
     }
 }
@@ -347,6 +395,7 @@ pub fn apply_local(state: &mut State, message: &Message) {
             advanced_chat::Message::Answer(..) | advanced_chat::Message::Dismiss,
         ) => state.chat_confirm = None,
         Message::CopyClientInfo => state.client_info_copied = true,
+        Message::KeybindSearch(query) => state.keybind_query = query.clone(),
         Message::Accounts(message) => accounts::apply_local(&mut state.removing_account, message),
         Message::Notifications(notifications::Message::ToggleMoreSounds) => {
             state.notification_sounds_expanded = !state.notification_sounds_expanded;
@@ -370,6 +419,7 @@ pub fn apply_local(state: &mut State, message: &Message) {
                 profile: std::mem::take(&mut state.profile),
                 username: state.username,
                 search: std::mem::take(&mut state.search),
+                custom_theme: std::mem::take(&mut state.custom_theme),
                 ..State::default()
             };
         }
@@ -393,10 +443,14 @@ pub fn sync(state: &mut State, app: &App) -> Vec<UserAction> {
     data_request::sync(&mut state.privacy, app);
     // What the search found follows the store; closing the settings empties it (#1252).
     search::sync(&mut state.search, app);
+    state.tree.sync(app.ui.settings);
     // The confirm of "Remove account" lasts while the Accounts tab is open: closing the
     // settings, or another tab, gives it up (review of #1455, finding 3).
     if app.ui.settings != Some(flaxative_core::SettingsTab::Accounts) {
         state.removing_account = None;
+    }
+    if app.ui.settings != Some(SettingsTab::Keybinds) {
+        state.keybind_query = keybinds::Query::default();
     }
     state
         .entrance
@@ -426,6 +480,22 @@ pub enum Outcome {
     PickSoundFile(voice_video::entrance::PickRequest),
     /// Read the picked sound file, and answer with `FileRequest::answer`.
     ReadSoundFile(voice_video::entrance::FileRequest),
+    /// Open the bounded audio picker for one notification cue.
+    PickCustomNotificationSound(flaxative_core::shell::notif_prefs::NotificationSound),
+    /// Read the selected custom sound, bounded to the official 2 MiB limit.
+    ReadCustomNotificationSound {
+        sound: flaxative_core::shell::notif_prefs::NotificationSound,
+        file: crate::files::PickedFile,
+    },
+    /// Decode and persist a device-local custom sound.
+    SaveCustomNotificationSound {
+        sound: flaxative_core::shell::notif_prefs::NotificationSound,
+        file_name: String,
+        content_type: String,
+        bytes: flaxative_core::voice::SoundBytes,
+    },
+    /// Remove one cue's device-local custom sound.
+    DeleteCustomNotificationSound(flaxative_core::shell::notif_prefs::NotificationSound),
     /// Outline the sound for the entrance trimmer, and answer with `OutlineRequest::answer`
     /// in `entrance::Message::Trimmer`.
     OutlineSound(crate::screens::main::soundboard::trimmer::OutlineRequest),
@@ -459,6 +529,8 @@ pub enum Outcome {
     DownloadProfileGif(profile::GifDownload),
     /// Scroll the page to this row and mark it: `search::reveal` (#1252).
     Reveal(search::Target),
+    /// Scroll the settings pane to an explicit section anchor.
+    JumpToSection(&'static str),
     /// Send this message to the screen after this long (the search's mark ends, #1252).
     Later(std::time::Duration, Message),
     /// Tell the client this, about the accounts themselves (Settings → Accounts,
@@ -478,6 +550,25 @@ impl fmt::Debug for Outcome {
             Self::CopySecret(_) => f.write_str("CopySecret([redacted])"),
             Self::PickSoundFile(request) => f.debug_tuple("PickSoundFile").field(request).finish(),
             Self::ReadSoundFile(request) => f.debug_tuple("ReadSoundFile").field(request).finish(),
+            Self::PickCustomNotificationSound(sound) => f
+                .debug_tuple("PickCustomNotificationSound")
+                .field(sound)
+                .finish(),
+            Self::ReadCustomNotificationSound { sound, file } => f
+                .debug_struct("ReadCustomNotificationSound")
+                .field("sound", sound)
+                .field("size", &file.size)
+                .field("content_type", &file.content_type)
+                .finish_non_exhaustive(),
+            Self::SaveCustomNotificationSound { sound, bytes, .. } => f
+                .debug_struct("SaveCustomNotificationSound")
+                .field("sound", sound)
+                .field("size", &bytes.len())
+                .finish_non_exhaustive(),
+            Self::DeleteCustomNotificationSound(sound) => f
+                .debug_tuple("DeleteCustomNotificationSound")
+                .field(sound)
+                .finish(),
             Self::OutlineSound(_) => f.write_str("OutlineSound(..)"),
             Self::TrimSound(request) => f
                 .debug_struct("TrimSound")
@@ -505,6 +596,7 @@ impl fmt::Debug for Outcome {
                 write!(f, "KeepCroppedAvatar(<{} bytes>)", png.len())
             }
             Self::Reveal(target) => f.debug_tuple("Reveal").field(target).finish(),
+            Self::JumpToSection(id) => f.debug_tuple("JumpToSection").field(id).finish(),
             Self::Later(after, message) => {
                 f.debug_tuple("Later").field(after).field(message).finish()
             }
@@ -526,6 +618,80 @@ pub fn update_with(state: &mut State, message: Message, app: &App) -> Outcome {
         search::leave(&mut state.search);
     }
     let message = match message {
+        Message::Notifications(notifications::Message::UploadCustomSound(sound)) => {
+            if state.custom_notification_sounds_pending.contains(&sound) {
+                return Outcome::None;
+            }
+            state.custom_notification_sounds_pending.insert(sound);
+            state.custom_notification_sound_error = None;
+            return Outcome::PickCustomNotificationSound(sound);
+        }
+        Message::Notifications(notifications::Message::DeleteCustomSound(sound)) => {
+            if state.custom_notification_sounds_pending.contains(&sound)
+                || !state.custom_notification_sounds.contains_key(&sound)
+            {
+                return Outcome::None;
+            }
+            state.custom_notification_sounds_pending.insert(sound);
+            state.custom_notification_sound_error = None;
+            return Outcome::DeleteCustomNotificationSound(sound);
+        }
+        Message::CustomNotificationSoundSaveFinished { sound, file_name, result } => {
+            state.custom_notification_sounds_pending.remove(&sound);
+            match result {
+                Ok(()) => {
+                    if let Some(file_name) = file_name {
+                        state.custom_notification_sounds
+                            .insert(sound, safe_custom_sound_file_name(&file_name));
+                    } else {
+                        state.custom_notification_sounds.remove(&sound);
+                    }
+                    state.custom_notification_sound_error = None;
+                }
+                Err(_) => {
+                    state.custom_notification_sound_error = Some(if file_name.is_some() {
+                        "Custom sound could not be saved. The previous sound was kept."
+                    } else {
+                        "Custom sound could not be removed. It is still available."
+                    }.into());
+                }
+            }
+            return Outcome::None;
+        }
+        Message::CustomNotificationSoundPicked { sound, file } => {
+            return match file {
+                Some(file) => Outcome::ReadCustomNotificationSound { sound, file },
+                None => { state.custom_notification_sounds_pending.remove(&sound); Outcome::None }
+            };
+        }
+        Message::CustomNotificationSoundRead {
+            sound,
+            file_name,
+            content_type,
+            result,
+        } => {
+            return match result {
+                Ok(bytes) => Outcome::SaveCustomNotificationSound { sound, file_name, content_type, bytes },
+                Err(_) => {
+                    state.custom_notification_sounds_pending.remove(&sound);
+                    state.custom_notification_sound_error = Some("Custom sound could not be read. The previous sound was kept.".into());
+                    Outcome::None
+                }
+            };
+        }
+        other => other,
+    };
+    let message = match message {
+        Message::ToggleSections(tab) if app.ui.settings == Some(tab) && !state.search.active() => {
+            state.tree.toggle(tab);
+            return Outcome::None;
+        }
+        Message::JumpToSection(tab, id)
+            if app.ui.settings == Some(tab) && !state.search.active() =>
+        {
+            state.tree.select(tab, id);
+            return Outcome::JumpToSection(id);
+        }
         Message::Security(message) => return security::update(&mut state.security, message, app),
         Message::Search(message) => return search::update(&mut state.search, message, app),
         Message::Privacy(message) => return privacy::update(&mut state.privacy, message, app),
@@ -629,6 +795,17 @@ pub fn update_with(state: &mut State, message: Message, app: &App) -> Outcome {
     }
 }
 
+/// Keep only a short printable basename in the UI state; picker paths never reach Settings.
+fn safe_custom_sound_file_name(input: &str) -> String {
+    let name = input.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = name
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(96)
+        .collect();
+    if name.is_empty() { "Custom sound".into() } else { name }
+}
+
 /// Turns a message into what the shell has to do about it. `app` is the state the message
 /// was sent for; it is only read. The entrance sound section's messages need the screen's
 /// state: they go through [`update_with`] (here they do nothing).
@@ -641,14 +818,23 @@ pub fn update(message: Message, app: &App) -> Outcome {
             return with_recorder_stopped(app, UserAction::OpenSettings(Some(tab)));
         }
         Message::Close => return with_recorder_stopped(app, UserAction::CloseSettings),
+        Message::ToggleSections(_) | Message::JumpToSection(..) => return Outcome::None,
         Message::LogOut => UserAction::Logout,
         Message::NotificationsToggled(enabled) => UserAction::SetNotificationsEnabled(enabled),
         Message::StatusApiToggled(enabled) => UserAction::SetStatusApiEnabled(enabled),
         Message::RegenerateStatusToken => UserAction::RegenerateStatusToken,
         Message::Voice(message) => return voice_video::update(message),
-        Message::Entrance(_) => return Outcome::None,
+        Message::Entrance(_)
+        | Message::CustomNotificationSoundPicked { .. }
+        | Message::CustomNotificationSoundRead { .. }
+        | Message::CustomNotificationSoundSaveFinished { .. } => return Outcome::None,
         Message::ExperimentalE2eeToggled(on) => {
             UserAction::SetVoiceSetting(advanced::e2ee_change(on))
+        }
+        Message::LocationTabsToggled(on) => {
+            return Outcome::Client(ClientAction::DesktopTab(
+                flaxative_core::desktop_tabs::DesktopTabAction::SetEnabled(on),
+            ));
         }
         Message::CopyStatusUrl => {
             return companion_apps::model(app)
@@ -717,6 +903,8 @@ pub fn update(message: Message, app: &App) -> Outcome {
         Message::Themes(message) => {
             return themes::update(message, app).map_or(Outcome::None, Outcome::Action);
         }
+        // The shell's own.
+        Message::CustomTheme(_) => return Outcome::None,
         Message::Appearance(appearance::Message::OpenThemes) => {
             return with_recorder_stopped(app, UserAction::OpenSettings(Some(SettingsTab::Themes)));
         }
@@ -742,6 +930,8 @@ pub fn update(message: Message, app: &App) -> Outcome {
         Message::Streamer(message) => streamer::update(message),
         // The search's state is the screen's (`update_with`).
         Message::Search(_) => return Outcome::None,
+        // The screen keeps it (`apply_local`).
+        Message::KeybindSearch(_) => return Outcome::None,
         // About the accounts themselves, for the client (multi-instance plan Task 22).
         Message::Accounts(message) => return accounts::update(message),
     };
@@ -789,6 +979,8 @@ pub struct SettingsModel {
     pub title: &'static str,
     /// The page, top to bottom. Never empty.
     pub panels: Vec<Panel>,
+    /// Anchors that correspond one-for-one with the page's actual visible panels.
+    section_links: Vec<Option<nav::SectionLink>>,
     /// The account the settings are of, named over the navigation when there are several
     /// (multi-instance spec §6.5); `None` with one.
     pub header: Option<String>,
@@ -886,6 +1078,7 @@ pub enum Panel {
 #[must_use]
 pub fn model(app: &App) -> SettingsModel {
     let tab = app.ui.settings.unwrap_or(app.ui.last_settings_tab);
+    let (panels, section_links) = panel_entries(tab, app).into_iter().unzip();
     SettingsModel {
         nav: nav::model_for(
             tab,
@@ -894,7 +1087,8 @@ pub fn model(app: &App) -> SettingsModel {
         ),
         tab,
         title: tab.label(),
-        panels: panels(tab, app),
+        panels,
+        section_links,
         header: flaxative_core::selectors::accounts::settings_header(&app.machine),
     }
 }
@@ -920,38 +1114,82 @@ pub fn model_in(app: &App, client: Option<&ClientSnapshot>) -> SettingsModel {
 /// The page of `tab`: one panel per section, then a placeholder for the settings outside
 /// any section when every section is built (or there is none).
 pub(crate) fn panels(tab: SettingsTab, app: &App) -> Vec<Panel> {
+    panel_entries(tab, app)
+        .into_iter()
+        .map(|(panel, _)| panel)
+        .collect()
+}
+
+/// Build navigation from the same panels the renderer uses, not a second list of tabs'
+/// settings. Folded/unavailable controls do not get empty or misleading jump links.
+fn panel_entries(tab: SettingsTab, app: &App) -> Vec<(Panel, Option<nav::SectionLink>)> {
+    let entry = |panel, id, label| (panel, Some(nav::SectionLink { id, label }));
     // The account pages are the gate while streaming privacy hides personal information
     // (Settings plan Task 22; `AccountSecurityTab.tsx:27-35`).
     if streamer::gated(app, tab) {
-        return vec![Panel::StreamerGate];
+        return vec![(Panel::StreamerGate, None)];
     }
     // The tab has no sections: its page is the list of accounts (multi-instance plan Task
     // 22); a store on its own is its one account ([`model_in`] lists the client's).
     if tab == SettingsTab::Accounts {
-        return vec![Panel::Accounts(Box::new(accounts::solo(app)))];
+        return vec![(Panel::Accounts(Box::new(accounts::solo(app))), None)];
     }
     // The tab has no sections: its page is the list (Settings plan Task 16).
     if tab == SettingsTab::AuthorizedApps {
-        return vec![Panel::AuthorizedApps(Box::new(authorized_apps::model(app)))];
+        return vec![(
+            Panel::AuthorizedApps(Box::new(authorized_apps::model(app))),
+            None,
+        )];
     }
     let mut panels = Vec::new();
     if tab == SettingsTab::AdvancedSettings {
-        panels.push(Panel::Experimental(advanced::model(app)));
-        panels.push(Panel::AdvancedRows(advanced::appearance_rows(app)));
-        panels.push(Panel::AdvancedMedia(Box::new(advanced_media::model(app))));
-        panels.push(Panel::AdvancedChat(Box::new(advanced_chat::model(app))));
-        panels.push(Panel::AdvancedRows(advanced::developer_rows(app)));
-        panels.push(Panel::Updates(update_settings(app)));
+        panels.extend([
+            entry(
+                Panel::Experimental(advanced::model(app)),
+                "experimental",
+                "Experimental",
+            ),
+            entry(
+                Panel::AdvancedRows(advanced::appearance_rows(app)),
+                "advanced-appearance",
+                "Appearance",
+            ),
+            entry(
+                Panel::AdvancedRows(advanced::accessibility_rows(app)),
+                "advanced-accessibility",
+                "Accessibility",
+            ),
+            entry(
+                Panel::AdvancedMedia(Box::new(advanced_media::model(app))),
+                "media",
+                "Media",
+            ),
+            entry(
+                Panel::AdvancedChat(Box::new(advanced_chat::model(app))),
+                "advanced-chat",
+                "Chat",
+            ),
+            entry(
+                Panel::AdvancedRows(advanced::developer_rows(app)),
+                "developer",
+                "Developer",
+            ),
+            entry(Panel::Updates(update_settings(app)), "updates", "Updates"),
+        ]);
     }
     // The shell's "Desktop window" section comes before the tab's Companion apps section,
     // as in `DesktopSettingsTab.tsx`.
     if tab == SettingsTab::DesktopSettings {
-        panels.push(Panel::Desktop(Box::new(desktop::model(app))));
+        panels.push(entry(
+            Panel::Desktop(Box::new(desktop::model(app))),
+            "desktop-window",
+            "Desktop window",
+        ));
     }
     // The Themes tab is its base theme and the sentence in place of the rest (Settings spec
     // §6.3; Settings plan, Task 12).
     if tab == SettingsTab::Themes {
-        return vec![Panel::Themes(themes::model(app))];
+        return vec![(Panel::Themes(themes::model(app)), None)];
     }
     let mut all_built = true;
     for section in tab.sections() {
@@ -962,18 +1200,28 @@ pub(crate) fn panels(tab: SettingsTab, app: &App) -> Vec<Panel> {
         {
             continue;
         }
-        let panel = built(tab, section, app).unwrap_or_else(|| {
-            all_built = false;
-            Panel::Placeholder {
-                section: Some(section.label),
-                owner: section.owner,
+        let (panel, link) = match built(tab, section, app) {
+            Some(panel) => entry(panel, section.id, section.label),
+            None => {
+                all_built = false;
+                (
+                    Panel::Placeholder {
+                        section: Some(section.label),
+                        owner: section.owner,
+                    },
+                    None,
+                )
             }
-        });
+        };
         let custom = matches!(panel, Panel::Keybinds(_));
-        panels.push(panel);
+        panels.push((panel, link));
         // "System-wide shortcuts" follows the custom list (`KeybindsTab.tsx`).
         if custom && let Some(system) = system_shortcuts::model(app) {
-            panels.push(Panel::SystemShortcuts(Box::new(system)));
+            panels.push(entry(
+                Panel::SystemShortcuts(Box::new(system)),
+                "system-shortcuts",
+                "System-wide shortcuts",
+            ));
         }
     }
     // The Chat tab is its two sections: the original lists its other chat settings in the
@@ -983,18 +1231,35 @@ pub(crate) fn panels(tab: SettingsTab, app: &App) -> Vec<Panel> {
     // Accessibility is whole: its other sections are not shown (Settings plan Task 19).
     // Profile is whole with its badges (#1095): the Operator Pass sections are not on this
     // instance.
+    // Blocked users is its list, with no extra section. Shortcuts has concrete
+    // remaining controls, not an unspecified unsupported page.
+    if all_built && tab == SettingsTab::Keybinds {
+        panels.push((
+            Panel::Placeholder {
+                section: Some(keybinds::MISSING_CONTROLS),
+                owner: tab.owner(),
+            },
+            None,
+        ));
+    }
     if all_built
+        && tab != SettingsTab::BlockedUsers
+        && tab != SettingsTab::Keybinds
         && tab != SettingsTab::MyProfile
         && tab != SettingsTab::ChatSettings
         && tab != SettingsTab::Devices
         && tab != SettingsTab::AccountSecurity
         && tab != SettingsTab::PrivacySafety
         && tab != SettingsTab::Accessibility
+        && tab != SettingsTab::Appearance
     {
-        panels.push(Panel::Placeholder {
-            section: None,
-            owner: tab.owner(),
-        });
+        panels.push((
+            Panel::Placeholder {
+                section: None,
+                owner: tab.owner(),
+            },
+            None,
+        ));
     }
     panels
 }
@@ -1186,32 +1451,25 @@ fn screen_with<'a>(
         .then(|| voice_video::entrance::model(app, &state.entrance));
     let footer =
         client_info::model(app).map(|line| client_info::view(&line, state.client_info_copied));
-    let bar = flaxative_core::selectors::profile_edit::bar(app);
     // While a query is typed, the navigation lists the tabs it finds (#1252).
-    let header = model.header.as_deref();
-    let nav = if state.search.active() {
-        nav::view_with_account(
-            &search::filter_nav(&model.nav, &state.search),
-            &state.search,
-            header,
-            footer,
-        )
+    let room = settings_shell::Room::default();
+    let groups = if state.search.active() {
+        search::filter_nav(&model.nav, &state.search)
     } else {
-        nav::view_with_account(&model.nav, &state.search, header, footer)
+        model.nav.clone()
     };
-    let screen: Element<'a, Message> = row![
-        nav,
-        page(
-            &model,
-            app,
-            bar,
-            state,
-            entrance.as_ref(),
-            images,
-            profile_view
-        )
-    ]
-    .into();
+    let nav = nav::settings_view(&groups, &model, state, app, images, footer);
+    let page = page(
+        &model,
+        app,
+        state,
+        entrance.as_ref(),
+        images,
+        profile_view,
+        &room,
+    );
+    let card = settings_shell::dialog(&room, nav, page);
+    let screen = modal::settings_layer(card, Message::Close);
     // The blocked user's more menu, then the store's confirm (Unblock) over the page.
     let screen = blocked_users::menu_over(screen, &state.blocked, Message::BlockedUsers);
     // Settings → Profile's crop step or refused-image alert (Profile plan, Task 9).
@@ -1289,11 +1547,11 @@ fn screen_with<'a>(
 fn page<'a>(
     model: &SettingsModel,
     app: &App,
-    bar: Option<ProfileBar>,
     state: &State,
     entrance: Option<&voice_video::entrance::EntranceSectionModel>,
     images: Option<&crate::images::Images>,
     profile_view: Option<ProfileView<'a>>,
+    room: &settings_shell::Room,
 ) -> Element<'a, Message> {
     let spacing = DARK.spacing;
     let mut sections = Column::new();
@@ -1312,7 +1570,13 @@ fn page<'a>(
             )
             .map(Message::Appearance),
             Panel::Notifications(notifications) => {
-                notifications::view(notifications, state.notification_sounds_expanded)
+                notifications::view_with_custom(
+                    notifications,
+                    state.notification_sounds_expanded,
+                    &state.custom_notification_sounds,
+                    &state.custom_notification_sounds_pending,
+                    state.custom_notification_sound_error.as_deref(),
+                )
             }
             Panel::CompanionApps(companion) => companion_apps::view(companion),
             // The entrance section's model is computed with the panel (`view_with_images`).
@@ -1334,8 +1598,17 @@ fn page<'a>(
                 blocked_users::view(blocked, images).map(Message::BlockedUsers)
             }
             Panel::Desktop(desktop) => desktop::view(desktop).map(Message::Desktop),
-            Panel::Keybinds(custom) => keybinds::view(custom).map(Message::Keybinds),
-            Panel::DefaultShortcuts(defaults) => keybinds::defaults_view(defaults),
+            // The search is over the custom list, and filters the defaults too
+            // (`KeybindsTab.tsx`).
+            Panel::Keybinds(custom) => column![
+                keybinds::search_field(&state.keybind_query, Message::KeybindSearch),
+                keybinds::view(&custom.matching(&state.keybind_query)).map(Message::Keybinds),
+            ]
+            .spacing(spacing.s4)
+            .into(),
+            Panel::DefaultShortcuts(defaults) => {
+                keybinds::defaults_view(&defaults.matching(&state.keybind_query))
+            }
             Panel::SystemShortcuts(system) => {
                 system_shortcuts::view(system).map(Message::SystemShortcuts)
             }
@@ -1358,7 +1631,19 @@ fn page<'a>(
             Panel::AuthorizedApps(model) => authorized_apps::view(model)
                 .map(|message| Message::Security(security::Message::Apps(message))),
             Panel::DangerZone => account::danger_zone_view(),
-            Panel::Themes(themes) => themes::view(themes, app).map(Message::Themes),
+            Panel::Themes(themes) => match &state.custom_theme {
+                None => themes::view(themes, app).map(Message::Themes),
+                Some(custom) => column![
+                    container(custom_theme::view(custom).map(Message::CustomTheme))
+                        .id(nav::section_id(nav::CUSTOM_CSS.id))
+                        .width(Fill),
+                    container(themes::base_view(themes, app).map(Message::Themes))
+                        .id(nav::section_id(nav::BASE_THEME.id))
+                        .width(Fill),
+                ]
+                .spacing(spacing.s6)
+                .into(),
+            },
             Panel::Language(language) => language::view(language).map(Message::Language),
             Panel::Privacy(panel) => privacy::view(panel).map(Message::Privacy),
             Panel::Accessibility(panel) => {
@@ -1372,11 +1657,18 @@ fn page<'a>(
             Panel::Placeholder { section, owner } => placeholder::view(model.tab, *section, *owner),
         };
         // `.section { padding-top: var(--spacing-6); padding-bottom: var(--spacing-6) }`
-        sections = sections.push(container(panel).padding(Padding {
-            top: spacing.s6,
+        let section = container(panel).width(Fill).padding(Padding {
+            // The scroll column provides the first spacer. The canonical first section has
+            // no additional top padding, unlike sections below a divider.
+            top: if index == 0 { 0.0 } else { spacing.s6 },
             bottom: spacing.s6,
             ..Padding::ZERO
-        }));
+        });
+        let section = match model.section_links[index] {
+            Some(link) => section.id(nav::section_id(link.id)),
+            None => section,
+        };
+        sections = sections.push(section);
     }
     // While a query is typed, the page is what it finds (#1252).
     let sections: Element<'a, Message> = if state.search.active() {
@@ -1384,47 +1676,42 @@ fn page<'a>(
     } else {
         sections.into()
     };
-    let content = container(container(sections).max_width(CONTENT_MAX_WIDTH).width(Fill))
-        .center_x(Fill)
-        .padding(Padding {
-            left: CONTENT_GUTTER,
-            right: CONTENT_GUTTER,
-            ..Padding::ZERO
-        });
+    let content = settings_shell::column(room, sections);
     let title = if state.search.active() {
-        header(search::SEARCH_RESULTS)
+        header(search::SEARCH_RESULTS, None)
     } else {
-        header(model.title)
+        header(model.title, nav::account_parent(model.tab))
     };
-    let header = crate::screens::entity_settings::bar::header(
+    let header = crate::screens::entity_settings::bar::header_in(
         title,
-        bar.map(unsaved_bar),
+        flaxative_core::selectors::profile_edit::bar(app).map(unsaved_bar),
         crate::screens::main::media::reduced_motion(app),
+        Some(room),
     );
     // The row opened from the search's results, marked a moment (#1252).
     let mark = state
         .search
         .mark
         .filter(|mark| mark.tab == model.tab && !state.search.active());
-    let content = search::mark_over(content.into(), mark);
-    container(column![
-        header,
-        border(),
-        scrollable(content)
-            .id(search::PAGE_ID)
-            .width(Fill)
-            .height(Fill),
-    ])
-    .width(Fill)
-    .height(Fill)
-    // `.desktopContent { background: var(--background-secondary) }`, `--background-primary`
-    // in the light theme.
-    .style(palette::container::settings_content)
-    .into()
+    let content = search::mark_over(content, mark);
+    let scroller = iced::widget::keyed::Column::new()
+        .push(
+            (model.tab, state.search.active()),
+            scrollable(content)
+                .id(search::PAGE_ID)
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill);
+    column![header, border(), scroller]
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 /// `.desktopHeader`: the tab's name on the left, the close button on the right.
-fn header<'a>(title: &'static str) -> Element<'a, Message> {
+fn header<'a>(title: &'static str, parent: Option<SettingsTab>) -> Element<'a, Message> {
     let close = button(
         container(
             svg(icons::svg(IconName::X))
@@ -1439,16 +1726,40 @@ fn header<'a>(title: &'static str) -> Element<'a, Message> {
     .padding(0)
     .on_press(Message::Close)
     .style(palette::button::ghost);
-    container(
-        row![
-            text(title)
+    let close = key_press::key_press(
+        close,
+        Message::Close,
+        key_press::id("settings-close"),
+        6.0,
+        true,
+    );
+    let title = text(title).size(TITLE_SIZE).font(FONT_SANS_SEMIBOLD);
+    let label: Element<'_, Message> = if let Some(parent) = parent {
+        let back = Message::SelectTab(parent);
+        let link = button(
+            text(parent.label())
                 .size(TITLE_SIZE)
-                .font(FONT_SANS_SEMIBOLD)
-                .width(Fill),
-            close,
+                .font(FONT_SANS_SEMIBOLD),
+        )
+        .padding([4, 6])
+        .on_press(back.clone())
+        .style(palette::button::ghost);
+        row![
+            key_press::key_press(link, back, key_press::id("settings-parent"), 6.0, true),
+            svg(icons::svg(IconName::CaretRight))
+                .width(16)
+                .height(16)
+                .style(palette::svg::icon_muted),
+            title.width(Fill),
         ]
-        .align_y(Center),
-    )
+        .spacing(6)
+        .width(Fill)
+        .align_y(Center)
+        .into()
+    } else {
+        title.width(Fill).into()
+    };
+    container(row![label, close].align_y(Center).spacing(8))
     .height(HEADER_HEIGHT - 1.0)
     .center_y(HEADER_HEIGHT - 1.0)
     // `.desktopHeader { padding: 0 1rem }`

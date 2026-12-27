@@ -41,14 +41,23 @@ fn update_all(local: &mut Local, app: &mut App, published: Vec<Message>) {
 
 #[test]
 fn search_bar_keeps_focus_while_suggestions_open() {
+    check_focus(iced::Size::new(1280.0,720.0), 16.0, search::bar::WIDTH);
+}
+
+#[test]
+fn collapsed_search_bar_keeps_focus_while_suggestions_open() {
+    check_focus(SIZE, 12.0, search::bar::WIDTH_COLLAPSED);
+}
+
+fn check_focus(size: iced::Size, gap: f32, width: f32) {
     let mut app = app_with_history(Vec::new());
     let mut local = Local::default();
-    let mut harness = Harness::new();
+    let mut harness = Harness::sized(size);
 
     // The bar, right of the member list toggle: the header's edge, the inbox button and a
     // gap from the window's right edge (no update button in the fixture).
     let bar = Point::new(
-        SIZE.width - (16.0 + 32.0 + 16.0) - search::bar::WIDTH / 2.0,
+        size.width - (16.0 + 32.0 + gap) - width / 2.0,
         DARK.layout.header_height / 2.0,
     );
     let model = main::model(&app);

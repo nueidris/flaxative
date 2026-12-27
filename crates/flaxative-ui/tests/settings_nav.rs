@@ -207,7 +207,7 @@ fn unbuilt_tabs_and_sections_keep_their_owner_and_say_not_yet() {
             owner: 20
         }]
     );
-    assert_eq!(placeholder::TEXT, "Not available in Flaxative yet.");
+    assert_eq!(placeholder::TEXT, "Not available in Aurora yet.");
 
     // Sections have their own owner: audio came with voice (Voice plan, Task 21), video
     // with screen share (Screen share plan, Task 28), the overlay's with the overlay
@@ -305,9 +305,14 @@ fn appearance_starts_with_the_preview_and_the_themes_link() {
             settings::appearance::AppearancePanel::Theme
         ))
     );
+    assert!(model.panels.iter().any(|panel| matches!(
+        panel,
+        Panel::Appearance(settings::appearance::AppearancePanel::Interface { .. })
+    )));
+    // Genuine missing sections remain visibly identified.
     assert!(model.panels.contains(&Panel::Placeholder {
-        section: Some("Interface"),
-        owner: 7
+        section: Some("Active now"),
+        owner: 20
     }));
 }
 
@@ -456,7 +461,7 @@ const MOVED_TO_DAILY_USE: [&str; 3] = [
 /// owner. (The native title bar, once theme files' (18, D14), is built: #1500, owner 6.)
 const MOVED_FROM_THE_SHELL: [(&str, u8); 1] = [("advanced-hardware-acceleration", 20)];
 
-/// Flaxative's own settings that another sub-project added to a section the skeleton gives to
+/// Aurora's own settings that another sub-project added to a section the skeleton gives to
 /// User settings (7), with that sub-project: "Show member name styles" in Accessibility →
 /// Visual (member cosmetics plan Task 33, owner 21: member cosmetics, #1486), and "Show community
 /// tags" under it (community tags, #1530, with the cosmetics). Also the original's settings a
@@ -541,7 +546,10 @@ fn advanced_tab_offers_experimental_e2ee_off_by_default() {
     let panels = settings::model(&app).panels;
     assert_eq!(
         panels[0],
-        Panel::Experimental(ExperimentalModel { e2ee: false })
+        Panel::Experimental(ExperimentalModel {
+            e2ee: false,
+            location_tabs: false
+        })
     );
     // Then Appearance (Settings plan Task 20), the screen-share settings of Advanced → Media
     // (Screen share plan, Task 28), the chat settings of Advanced → Chat (Text chat plan,
@@ -554,18 +562,25 @@ fn advanced_tab_offers_experimental_e2ee_off_by_default() {
         ),
         "{panels:?}"
     );
-    assert!(matches!(panels[2], Panel::AdvancedMedia(_)), "{panels:?}");
-    assert!(matches!(panels[3], Panel::AdvancedChat(_)), "{panels:?}");
     assert!(
         matches!(
-            panels[4],
+            panels[2],
+            Panel::AdvancedRows(advanced::RowsSection::Accessibility { .. })
+        ),
+        "{panels:?}"
+    );
+    assert!(matches!(panels[3], Panel::AdvancedMedia(_)), "{panels:?}");
+    assert!(matches!(panels[4], Panel::AdvancedChat(_)), "{panels:?}");
+    assert!(
+        matches!(
+            panels[5],
             Panel::AdvancedRows(advanced::RowsSection::Developer { .. })
         ),
         "{panels:?}"
     );
-    assert!(matches!(panels[5], Panel::Updates(_)), "{panels:?}");
+    assert!(matches!(panels[6], Panel::Updates(_)), "{panels:?}");
     assert_eq!(
-        panels[6..],
+        panels[7..],
         [Panel::Placeholder {
             section: None,
             owner: 7
@@ -592,7 +607,10 @@ fn advanced_tab_offers_experimental_e2ee_off_by_default() {
     );
     assert_eq!(
         settings::model(&app).panels[0],
-        Panel::Experimental(ExperimentalModel { e2ee: true })
+        Panel::Experimental(ExperimentalModel {
+            e2ee: true,
+            location_tabs: false
+        })
     );
 }
 

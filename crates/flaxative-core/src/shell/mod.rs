@@ -32,6 +32,7 @@ pub use keybinds::{Keybinds, Matcher, ShortcutKind};
 pub const REDACTED_KEY: &str = "…";
 pub use notif_prefs::{
     MentionPreference, NotificationPrefs, NotificationPrefsAction, NotificationSound,
+    SoundPackOverride,
 };
 pub use ports::{
     ActivationToken, AutostartState, AutostartUnavailable, BackendFailure, BackendKind,
@@ -95,6 +96,8 @@ pub struct ShellState {
     /// Local storage runs read-only this session, and why (review of #1278, F4); shown as a
     /// banner ([`crate::selectors::storage_notice`]).
     pub storage_problem: Option<ports::StorageProblem>,
+    /// Whether the window wears the user's CSS theme, as it last said.
+    pub custom_theme: bool,
 }
 
 impl Default for ShellState {
@@ -118,15 +121,22 @@ impl Default for ShellState {
             system_shortcuts: SystemShortcutsState::default(),
             tray_model: None,
             storage_problem: None,
+            custom_theme: false,
         }
     }
 }
 
 /// Reduces an event into the shell's state. A stub: every group is given its behaviour by a
-/// later task of the plan (Tasks 8–16), which adds its arm here.
-pub(crate) fn reduce(shell: &mut ShellState, event: &CoreEvent, effects: &mut Effects<'_>) {
+/// later task of the plan (Tasks 8–16), which adds its arm here. `toast` gets what a failed
+/// write says.
+pub(crate) fn reduce(
+    shell: &mut ShellState,
+    event: &CoreEvent,
+    toast: &mut Option<String>,
+    effects: &mut Effects<'_>,
+) {
     // The mention preference writes (Task 14).
-    notif_prefs::reduce(&mut shell.notif_prefs, event, effects);
+    notif_prefs::reduce(&mut shell.notif_prefs, event, toast, effects);
     match event {
         CoreEvent::Shell(shell_event) => match shell_event {
             // The tray's availability and rows: `tray::reduce`, which `App::apply` calls
@@ -159,6 +169,7 @@ pub(crate) fn reduce(shell: &mut ShellState, event: &CoreEvent, effects: &mut Ef
             // mention preference by `notif_prefs::reduce` above, the preview by
             // `notif_prefs::follow`.
             ShellAction::NotificationPrefs(_) => {}
+            ShellAction::CustomTheme(worn) => shell.custom_theme = *worn,
         },
         _ => {}
     }

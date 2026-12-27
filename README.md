@@ -1,180 +1,78 @@
 <div align="center">
 
-<img src="packaging/logo/flaxative.svg" alt="Flaxative" width="112">
+<img src="packaging/logo/flaxative.svg" alt="Aurora's Veil icon" width="120">
 
-# Flaxative
+# ✨ Aurora
 
-**A native desktop client for [Fluxer](https://github.com/fluxerapp/fluxer).**
-Written in Rust. No Electron, no browser engine.
+**Your Fluxer. A little more you.**
 
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
-![Linux](https://img.shields.io/badge/Linux-x86__64-informational?logo=linux&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-10%2B-informational?logo=windows&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-1.98-orange?logo=rust)
+A free, open-source desktop client for Fluxer, with expressive themes, familiar chats and calls, and a native Rust foundation.
 
-[**Download**](https://github.com/chdao/flaxative/releases) ·
-[What's new](CHANGELOG.md) ·
-[Install guide](docs/guides/install.md) ·
-[Build from source](docs/guides/building.md)
+[![Preview](https://img.shields.io/badge/Status-Development%20preview-F5A9B8?style=for-the-badge&labelColor=263246)](https://github.com/nueidris/flaxative/releases)
+[![Windows](https://img.shields.io/badge/Windows-x64-5BCEFA?style=for-the-badge&logo=windows&logoColor=white&labelColor=263246)](#-quick-start)
+[![Linux](https://img.shields.io/badge/Linux-packaging%20planned-C4B5FD?style=for-the-badge&logo=linux&logoColor=white&labelColor=263246)](docs/guides/install.md)
+[![Open Source](https://img.shields.io/badge/Open%20source-AGPL--3.0%2B-F5A9B8?style=for-the-badge&labelColor=263246)](LICENSE)
 
-<img src="docs/screenshots/member-list-banner-activity.png" alt="Flaxative: a community with its channels, chat and member list" width="900">
+[**🌈 Releases**](https://github.com/nueidris/flaxative/releases) · [📖 Installation & updates](docs/guides/install.md) · [💬 Report a bug](https://github.com/nueidris/flaxative/issues)
 
 </div>
 
-Flaxative looks and behaves like the Fluxer app you know, but it is a native program drawn
-on your GPU with [iced](https://iced.rs) and wgpu instead of a bundled web browser. It talks
-to any Fluxer instance, and to **several instances at once**: add your accounts on different
-servers and they all stay signed in, side by side in one window. On the first start you type
-your instance's address, and nothing is sent anywhere before that.
+---
 
-It is in daily use and ships as nightly and stable builds that update themselves.
+## 🌸 What is Aurora?
 
-## Highlights
+Aurora is an independent, community-made Fluxer desktop client. It's for people who want a familiar place to chat with friends, make their desktop feel like their own, and enjoy voice calls without a bundled browser engine.
 
-- **Everything you chat with:** communities, channels, DMs and group DMs, threads and forums,
-  Markdown with code highlighting, replies, reactions, custom emoji, stickers, GIFs, embeds,
-  pictures and video, voice messages, search, pins and the inbox.
-- **Voice and video:** voice channels and DM calls, push-to-talk, per-user volume, the
-  soundboard with entrance sounds, cameras, and screen sharing with sound (AV1 or H.264,
-  encoded on your GPU when it can).
-- **Name banners and fonts:** stand out in the member list with a banner behind your name
-  and a font for it, per community or everywhere: the community's own banners, your personal
-  banner (animated too) and flag banners, plus community tags beside names. Admins upload and
-  moderate a community's banners. These come from the Fluxer server fork Flaxative grows
-  with: on a server that does not offer them, nothing is shown or sent.
-- **Several instances and accounts at once:** connect to as many Fluxer instances as you
-  like, with one or more accounts on each, all live in one window: the server list is grouped
-  per account, notifications, unread badges and the tray cover every account, and there is one
-  call for the whole client.
-- **In-game overlay:** see who is in your call and who is talking, drawn over your games on
-  Linux (Wayland and X11) and Windows.
-- **Game activity:** "Playing …" for running Steam games and the games you add, off until you
-  turn it on.
-- **Read aloud:** messages and `/tts` spoken by a natural neural voice (Kokoro), run entirely
-  on your computer.
-- **Runs your community:** community, channel and role settings, members, moderation, bans,
-  invites, the soundboard, and creating a community from a template.
-- **At home on your desktop:** its own title bar, tray icon, notifications and badge, global
-  shortcuts (also on Wayland), `fluxer://` links, and a local status API for stream decks and
-  overlays.
+Aurora is built on the open-source Flaxative project. It connects to Fluxer; it isn't a new chat service, and you don't need to create a different kind of account.
 
-## A look around
+> **Development preview:** Our Windows x64 portable builds are being tested with friends. Public release downloads, a dedicated installer, validated Linux packages and Aurora's own automatic update channel are still being prepared. For now, use a trusted Aurora preview package and update it manually. Do not download Flaxative from the original project's releases expecting Aurora.
 
-### Chat
+## 💖 Made for everyday use
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/code-block-highlighted.png" alt="Code blocks with syntax highlighting"></td>
-    <td><img src="docs/screenshots/embed-youtube.png" alt="A link embed"></td>
-  </tr>
-  <tr>
-    <td align="center">Markdown and highlighted code</td>
-    <td align="center">Link embeds</td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/attachments-mosaic-4.png" alt="A mosaic of pictures in a message"></td>
-    <td><img src="docs/screenshots/forum-gallery.png" alt="A forum channel in gallery view"></td>
-  </tr>
-  <tr>
-    <td align="center">Pictures, video and voice messages</td>
-    <td align="center">Threads and forums</td>
-  </tr>
-</table>
+- **Make it yours.** Luna's Theme, custom CSS, image and animated wallpaper support, and your own notification sounds. Existing theme choices stay yours.
+- **Talk to your people.** Servers, private messages, group chats, replies, reactions, stickers, GIFs, and familiar voice controls.
+- **Stay organized.** Server folders, Personal Notes, channel shortcuts and configurable notifications.
+- **Customize at your pace.** One-click theme selection, without needing to write CSS to get started.
+- **Native desktop foundation.** Aurora is written in Rust rather than shipping a browser engine. Performance and feature parity are actively being tested.
 
-### Voice, video and the soundboard
+Some newer or experimental Fluxer features remain in progress. For screen sharing, calls, Linux packaging and other changes, check the current preview notes before relying on them.
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/call-grid-cameras.png" alt="A voice call with cameras on"></td>
-    <td><img src="docs/screenshots/soundboard-popout.png" alt="The soundboard"></td>
-  </tr>
-  <tr>
-    <td align="center">Calls with cameras and screen shares</td>
-    <td align="center">The soundboard</td>
-  </tr>
-</table>
+## 🚀 Quick start
 
-### Name banners and fonts
+### 🪟 Windows (64-bit)
 
-<p align="center">
-  <img src="docs/readme/member-banners.png" alt="Member list rows with a community banner, a flag banner and a personal banner" width="820">
-</p>
+If a maintainer sends you the Aurora Windows preview ZIP:
 
-<table>
-  <tr>
-    <td width="50%"><img src="docs/readme/banner-picker.png" alt="Choosing a name banner and a name font"></td>
-    <td width="50%"><img src="docs/screenshots/guild-settings-banners.png" alt="A community's banners in its settings"></td>
-  </tr>
-  <tr>
-    <td align="center">Pick a banner and a font, for one community or all</td>
-    <td align="center">Communities upload their own banners</td>
-  </tr>
-</table>
+1. Download the ZIP from the trusted Aurora maintainer or our own Releases page **when assets are published**.
+2. Right-click the ZIP → **Extract All**. Keep the extracted files together.
+3. Open the extracted folder and double-click **Open Aurora.cmd**, if included.
+4. In Aurora, enter `https://fluxer.com` for the public Fluxer service, or your own instance's address. Sign in with your regular Fluxer account.
+5. Pick a theme under Settings → Themes. You're ready!
 
-### People and communities
+There is no need to install Rust, Python or a developer toolchain to use a packaged Windows preview. The full [Windows and Linux guide](docs/guides/install.md) covers troubleshooting and manual updates. Aurora's public installer is planned, not published yet.
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/profile-modal-overview.png" alt="A member's full profile"></td>
-    <td><img src="docs/screenshots/activity-section-grouped.png" alt="Members grouped by the game they are playing"></td>
-  </tr>
-  <tr>
-    <td align="center">Profiles, with voice and local time</td>
-    <td align="center">Who is playing what</td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/rail-three-accounts.png" alt="Three accounts side by side in the server list"></td>
-    <td><img src="docs/screenshots/light-member-list-banner-activity.png" alt="The light theme"></td>
-  </tr>
-  <tr>
-    <td align="center">Several instances and accounts in one window</td>
-    <td align="center">Dark and light themes</td>
-  </tr>
-</table>
+### 🐧 Linux (64-bit)
 
-<sub>These pictures are drawn by the test suite from sample data (`docs/screenshots/`), so
-they always show the current version.</sub>
+A future Aurora AppImage is planned for modern x86_64 Linux desktops. See the **Ubuntu, Debian, Arch and Fedora** walkthroughs in the [installation guide](docs/guides/install.md). We will label supported distributions once our own package has been tested there. An original Flaxative AppImage is not an Aurora release.
 
-## Install
+## 🔄 Updating Aurora
 
-Download the latest build from the
-[releases page](https://github.com/chdao/flaxative/releases):
+For development previews, close **Aurora**, extract the new complete ZIP into a new folder and open the new launcher. Keep your old working copy until you're happy with the new one. Your account and settings live separately from the program folder; don't delete them.
 
-- **Linux:** `Flaxative-<version>-linux-x86_64.AppImage`. Make it executable
-  (`chmod +x`) and run it. It needs glibc 2.35+ and PipeWire 0.3.53+ (Ubuntu 24.04, Debian
-  12, Fedora 36, Arch or newer).
-- **Windows 10 or newer:** `Flaxative-<version>-win-x64-Setup.exe`. It installs for your user,
-  no administrator rights needed.
+**Automatic Aurora updates are not ready yet.** The inherited release feed is disabled by default; automatic updates remain unavailable until Aurora has its own tested release feed. For the status of our own release system, see [issue #24](https://github.com/nueidris/flaxative/issues/24).
 
-Flaxative updates itself. Choose **Nightly** (every build that passes the tests) or
-**Stable** (builds promoted by hand) under Settings → Advanced → Updates.
+## 🫶 Help make Aurora better
 
-The [install guide](docs/guides/install.md) lists the Linux libraries per distribution, the
-Windows installer's details, where your data lives, and the command-line options.
+If something feels off, open a [bug report](https://github.com/nueidris/flaxative/issues/new) with your operating system, Aurora version, what happened and what you expected. Screenshots help, but please remove private messages, account details, or other sensitive information before sharing them.
 
-## Build from source
+Developers can find the [build guide](docs/guides/building.md), [project conventions](CLAUDE.md) and [feature parity notes](docs/parity/) here. Contributions are welcome.
 
-```sh
-cargo run -p flaxative                # the client
-cargo run -p flaxative -- --devserver # against built-in sample data: no account, no network
-cargo xtask ci                        # everything CI checks
-```
+## 📜 Open source
 
-You need Rust 1.98 (pinned, installed by rustup), clang 21+ and a few system libraries. The
-[build guide](docs/guides/building.md) has the exact packages, the bundled FFmpeg, hardware
-encoding, the test suites and a map of the repository.
+Aurora is licensed under the [GNU AGPL v3 or later](LICENSE), based on Flaxative and the open-source [Fluxer](https://github.com/fluxerapp/fluxer) ecosystem. Aurora is an independent community project, not the official Fluxer client. Bundled components keep their own [licenses](docs/guides/licences.md).
 
-## Contributing
+<div align="center">
 
-Bug reports and ideas are welcome in the issues. The design notes are in `docs/`: one spec and
-plan per area in `docs/superpowers/`, and how close each area is to the web app, feature by
-feature, in `docs/parity/`. Read [`CLAUDE.md`](CLAUDE.md) for the project's conventions before
-sending a change.
+**A little more color. A little more yours.** 🩵🩷
 
-## Licence
-
-Flaxative is free software under the
-[GNU Affero General Public License, version 3 or later](LICENSE), like Fluxer itself, whose
-Markdown parser it shares. It was formerly called Fluxer Native, a name some paths and crates
-still carry. The packages bundle FFmpeg (LGPL), eSpeak NG (GPL), ONNX Runtime and other
-components under their own licences: see [Licences](docs/guides/licences.md).
+</div>

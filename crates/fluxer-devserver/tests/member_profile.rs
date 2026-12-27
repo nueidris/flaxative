@@ -399,9 +399,9 @@ async fn discovery_says_whether_the_instance_has_them() {
 }
 
 #[tokio::test]
-async fn feature_off_drops_four_members_silently() {
+async fn feature_off_drops_three_members_silently() {
     let session = Session::start("community_profile_off").await;
-    let (avatar, _) = picture("off-avatar", "image/png");
+    let (avatar, avatar_bytes) = picture("off-avatar", "image/png");
     let (banner, _) = picture("off-banner", "image/png");
     let member = session
         .save(
@@ -413,13 +413,13 @@ async fn feature_off_drops_four_members_silently() {
                 "bio": "Dropped.",
                 "pronouns": "they/them",
                 "accent_color": 0x0012_3456,
-                "profile_flags": MEMBER_AVATAR_UNSET,
+                "profile_flags": MEMBER_BANNER_UNSET,
             }),
         )
         .await;
     assert_eq!(member["nick"], "Chuck");
-    assert_eq!(member["profile_flags"], MEMBER_AVATAR_UNSET);
-    assert_eq!(member.get("avatar").unwrap_or(&Value::Null), &Value::Null);
+    assert_eq!(member["profile_flags"], MEMBER_BANNER_UNSET);
+    assert_eq!(member["avatar"], helper_hash(&avatar_bytes, false));
     assert_eq!(member.get("banner").unwrap_or(&Value::Null), &Value::Null);
     assert_eq!(
         member.get("accent_color").unwrap_or(&Value::Null),
@@ -430,6 +430,48 @@ async fn feature_off_drops_four_members_silently() {
     assert_eq!(profile["guild_member_profile"]["bio"], Value::Null);
     assert_eq!(profile["guild_member_profile"]["accent_color"], Value::Null);
     assert_profile_agrees(&session, FORKED, &member).await;
+    let member = session.save(FORKED, json!({"avatar": null})).await;
+    assert_eq!(member.get("avatar").unwrap_or(&Value::Null), &Value::Null);
+}
+
+#[tokio::test]
+async fn an_older_instance_drops_the_avatar_too() {
+    let session = Session::start("community_profile_old").await;
+    let (avatar, _) = picture("old-avatar", "image/png");
+    let member = session
+        .save(FORKED, json!({"avatar": avatar, "pronouns": "they/them"}))
+        .await;
+    assert_eq!(member.get("avatar").unwrap_or(&Value::Null), &Value::Null);
+    let profile = session.profile(FORKED).await;
+    assert_eq!(profile["guild_member_profile"]["pronouns"], "they/them");
+    assert_profile_agrees(&session, FORKED, &member).await;
+}
+
+#[tokio::test]
+async fn an_unverified_account_may_only_remove_its_avatar() {
+    let session = Session::start("community_profile_unverified_enforced").await;
+    assert_eq!(
+        session.well_known().await["features"]["interaction_tier"],
+        "enforced"
+    );
+    let (avatar, _) = picture("unverified-avatar", "image/png");
+    let (status, answer) = session
+        .patch(FORKED, json!({"avatar": avatar, "pronouns": "they/them"}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["code"], "PROFILE_EMAIL_VERIFICATION_REQUIRED");
+    assert_eq!(
+        session.profile(FORKED).await["guild_member_profile"]["pronouns"],
+        Value::Null,
+        "nothing of the refused patch is kept"
+    );
+    session
+        .save(
+            FORKED,
+            json!({"avatar": null, "profile_flags": MEMBER_AVATAR_UNSET}),
+        )
+        .await;
+    session.save(FORKED, json!({"pronouns": "they/them"})).await;
 }
 
 #[tokio::test]
@@ -522,18 +564,19 @@ async fn pictures() {
 }
 
 #[tokio::test]
-async fn pictures_need_no_grant_but_keep_the_size_limit() {
+async fn only_an_animated_avatar_needs_a_grant_and_the_size_limit_stays() {
     // `[profile]` without the GIF avatar and banner grants, 64 KiB pictures.
     let session = Session::start("community_profile_restricted").await;
     let (gif, _) = picture("member-gif", "image/gif");
+    let (status, body) = session.patch(FORKED, json!({"avatar": gif})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    refused_on(&body, "avatar", "ANIMATED_AVATARS_REQUIRE_PREMIUM");
+    let (avatar, avatar_bytes) = picture("member-avatar", "image/png");
     let (banner, _) = picture("member-banner", "image/png");
     let member = session
-        .save(FORKED, json!({"avatar": gif, "banner": banner}))
+        .save(FORKED, json!({"avatar": avatar, "banner": banner}))
         .await;
-    assert!(
-        member["avatar"].as_str().unwrap().starts_with("a_"),
-        "{member}"
-    );
+    assert_eq!(member["avatar"], helper_hash(&avatar_bytes, false));
     assert!(member["banner"].is_string(), "{member}");
     // Noise does not compress: well over 64 KiB as a PNG.
     let mut state = 0x1234_5678_u32;

@@ -6,6 +6,7 @@
 //! Text and code files of at most 128 KiB get the inline preview instead
 //! ([`text_preview`](super::text_preview), #377).
 
+use flaxative_core::theme_css::Part;
 use fluxer_proto::Snowflake;
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Column, button, center, container, row, svg, text};
@@ -17,6 +18,7 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 
 /// `ATTACHMENT_CARD_WIDTH`.
 pub const WIDTH: f32 = 400.0;
@@ -254,7 +256,7 @@ fn card<'a>(model: &Model) -> Element<'a, Message> {
     )
     .padding(PADDING)
     .width(WIDTH)
-    .style(|theme: &Theme| {
+    .style(surface(Part::Attachment, |theme: &Theme| {
         let colors = theme.colors();
         container::Style {
             background: Some(colors.background_secondary.into()),
@@ -263,6 +265,6 @@ fn card<'a>(model: &Model) -> Element<'a, Message> {
                 .color(colors.background_modifier_accent),
             ..container::Style::default()
         }
-    })
+    }))
     .into()
 }

@@ -18,6 +18,7 @@ use super::links::{LinkWarning, Links};
 use super::media::MediaPlayback;
 use super::navigation::Navigation;
 use super::pins::{Inbox, Pins};
+use super::polls::Polls;
 use super::reactions::ReactionOps;
 use super::search::Search;
 use super::settings::{ChatSettings, LocalChatSettings, SyncedDisplay};
@@ -44,6 +45,8 @@ pub struct Chat {
     pub expressions: Expressions,
     /// Optimistic reaction changes awaiting the server.
     pub reactions: ReactionOps,
+    /// Votes awaiting the server and the list of voters.
+    pub polls: Polls,
     /// The pins popout.
     pub pins: Pins,
     pub search: Search,
@@ -139,6 +142,14 @@ pub struct ChatLimits {
     pub max_group_dm_recipients: u32,
     /// `max_voice_message_duration`, in whole seconds (voice messages spec §5.4).
     pub max_voice_message_duration: u32,
+    /// `max_poll_question_length`, in characters.
+    pub max_poll_question: u32,
+    /// `max_poll_answers`.
+    pub max_poll_answers: u32,
+    /// `max_poll_answer_length`, in characters.
+    pub max_poll_answer: u32,
+    /// `max_poll_duration_hours`.
+    pub max_poll_hours: u32,
 }
 
 impl Default for ChatLimits {
@@ -157,6 +168,10 @@ impl Default for ChatLimits {
             // `LimitResolver.resolve({key: 'max_voice_message_duration', fallback: 1200})`
             // (`VoiceMessageRecorder.tsx:164-167`).
             max_voice_message_duration: 1200,
+            max_poll_question: 300,
+            max_poll_answers: 10,
+            max_poll_answer: 55,
+            max_poll_hours: 768,
         }
     }
 }
@@ -238,5 +253,9 @@ pub(crate) fn resolve_limits(
             fluxer_proto::limits::MAX_VOICE_MESSAGE_DURATION,
             defaults.max_voice_message_duration,
         ),
+        max_poll_question: as_u32("max_poll_question_length", defaults.max_poll_question),
+        max_poll_answers: as_u32("max_poll_answers", defaults.max_poll_answers),
+        max_poll_answer: as_u32("max_poll_answer_length", defaults.max_poll_answer),
+        max_poll_hours: as_u32("max_poll_duration_hours", defaults.max_poll_hours),
     }
 }

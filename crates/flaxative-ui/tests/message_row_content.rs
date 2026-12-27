@@ -126,6 +126,7 @@ fn ctx(app: &App, guild: Option<Snowflake>) -> RowCtx<'_> {
         // No attachment revealed (Text chat 22); a test's one empty set.
         revealed_attachments: Box::leak(Box::default()),
         selection: flaxative_ui::widgets::text_selection::RowSelection::Off,
+        poll: None,
     }
 }
 

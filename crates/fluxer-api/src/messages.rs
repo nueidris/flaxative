@@ -33,6 +33,15 @@ impl ApiClient {
         self.execute_json(request, Retry::Once).await
     }
 
+    /// `GET /channels/{id}/messages/{id}`: one message as the user sees it now.
+    pub async fn message(&self, channel: Snowflake, message: Snowflake) -> Result<Message> {
+        let request = self.request(
+            Method::GET,
+            self.api_url(&format!("/channels/{channel}/messages/{message}")),
+        );
+        self.execute_json(request, Retry::Once).await
+    }
+
     /// `POST /users/@me/preload-messages`: the newest message of each channel, `None` for one
     /// without (the fork answers only for the user's DMs and group DMs). The caller keeps to
     /// [`PreloadMessagesRequest::MAX_CHANNELS`] ids per call, which the server enforces. Safe

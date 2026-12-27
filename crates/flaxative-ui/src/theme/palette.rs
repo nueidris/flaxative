@@ -11,13 +11,14 @@
 //! web app sets in a module rather than the colour system ([`UPDATE_ICON`]).
 
 use std::cell::RefCell;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use iced::theme::{self, Base, Mode};
 use iced::widget::overlay::menu as iced_menu;
 use iced::widget::pick_list as iced_pick_list;
 use iced::{Border, Color};
 
+use super::skin::{self, Skin, SkinId};
 use super::tokens::{
     COAL, COAL_SATURATION, Colors, DARK, DARK_LEGACY, DARK_LEGACY_SATURATION, DARK_SATURATION,
     LIGHT, LIGHT_SATURATION, Saturation, Tokens,
@@ -107,42 +108,76 @@ impl ThemeId {
 pub struct Theme {
     tokens: Tokens,
     id: ThemeId,
+    skin: Option<SkinId>,
+    /// Whether a CSS theme takes the corners of everything it does not round itself.
+    square: bool,
 }
 
 impl Theme {
     /// The dark theme, the web app's default, at saturation factor 1.
-    pub const DARK: Theme = Theme {
-        tokens: DARK,
-        id: ThemeId::Dark,
-    };
+    pub const DARK: Theme = Theme::plain(DARK, ThemeId::Dark);
 
     /// The light theme at saturation factor 1.
-    pub const LIGHT: Theme = Theme {
-        tokens: LIGHT,
-        id: ThemeId::Light,
-    };
+    pub const LIGHT: Theme = Theme::plain(LIGHT, ThemeId::Light);
 
     /// The coal theme at saturation factor 1.
-    pub const COAL: Theme = Theme {
-        tokens: COAL,
-        id: ThemeId::Coal,
-    };
+    pub const COAL: Theme = Theme::plain(COAL, ThemeId::Coal);
 
     /// The legacy dark theme at saturation factor 1.
-    pub const DARK_LEGACY: Theme = Theme {
-        tokens: DARK_LEGACY,
-        id: ThemeId::DarkLegacy,
-    };
+    pub const DARK_LEGACY: Theme = Theme::plain(DARK_LEGACY, ThemeId::DarkLegacy);
+
+    const fn plain(tokens: Tokens, id: ThemeId) -> Self {
+        Self {
+            tokens,
+            id,
+            skin: None,
+            square: false,
+        }
+    }
 
     /// The theme `id` at saturation factor `saturation` (0 to 1, the accessibility
     /// "Saturation"; clamped, and 1 for a value that is not a number): its generated tokens
     /// with [`Tokens::with_saturation`] applied once, with its own `*_SATURATION`.
     #[must_use]
     pub fn new(id: ThemeId, saturation: f32) -> Self {
+        Self::plain(id.tokens().with_saturation(id.saturation(), saturation), id)
+    }
+
+    /// This theme with the tokens of the CSS theme `skin`, which takes the corners of what it
+    /// does not round itself when `square`.
+    pub(super) const fn wearing(self, tokens: Tokens, skin: SkinId, square: bool) -> Self {
         Self {
-            tokens: id.tokens().with_saturation(id.saturation(), saturation),
-            id,
+            tokens,
+            id: self.id,
+            skin: Some(skin),
+            square,
         }
+    }
+
+    /// The corner radius of something the client draws with `radius`: for what no style of a
+    /// built-in widget describes, a picture for one ([`view_corner`]).
+    #[must_use]
+    pub const fn corner(&self, radius: f32) -> f32 {
+        if self.square { 0.0 } else { radius }
+    }
+
+    /// The result of the style function `style`, without its corners when the CSS theme takes
+    /// them.
+    pub(super) fn cornered<S: Corners>(&self, style: impl FnOnce() -> S) -> S {
+        if !self.square {
+            return style();
+        }
+        let (mut style, own) = skin::noting_corners(style);
+        if !own {
+            style.square();
+        }
+        style
+    }
+
+    /// The CSS theme drawn over this one.
+    #[must_use]
+    pub fn skin(&self) -> Option<Arc<Skin>> {
+        Skin::find(self.skin?)
     }
 
     /// The theme of `choice` under the reported `system` scheme ([`ThemeId::resolve`]), at
@@ -208,6 +243,19 @@ pub fn view_theme() -> Theme {
 /// A colour of [`view_theme`]'s tokens, without copying the theme.
 pub fn view_color(pick: impl FnOnce(&Colors) -> Color) -> Color {
     VIEW.with_borrow(|theme| pick(theme.colors()))
+}
+
+/// [`Theme::corner`] of [`view_theme`], for a picture: iced takes its radius as a value.
+#[must_use]
+pub fn view_corner(radius: f32) -> f32 {
+    VIEW.with_borrow(|theme| theme.corner(radius))
+}
+
+/// `--message-line-height` of [`view_theme`]: a line of 16 px message text. A paragraph's
+/// layout is made when the view is built, not when it is drawn.
+#[must_use]
+pub fn view_message_line() -> f32 {
+    VIEW.with_borrow(|theme| theme.tokens().layout.message_line_height)
 }
 
 /// Makes `theme` the [`view_theme`] of this thread.
@@ -298,8 +346,9 @@ impl Base for Theme {
     }
 
     fn base(&self) -> theme::Style {
+        let background = self.colors().background_primary;
         theme::Style {
-            background_color: self.colors().background_primary,
+            background_color: self.skin().map_or(background, |skin| skin.canvas()),
             text_color: self.colors().text_primary,
         }
     }
@@ -518,6 +567,18 @@ pub const ACRONYM_DISC_DARK: Color = Color::from_rgb(
     0x14 as f32 / 255.0,
 );
 
+/// The translucent tint of a list's row: `--background-modifier-selected`, else
+/// `--background-modifier-hover` while it is hovered.
+#[must_use]
+pub fn row_tint(theme: &Theme, selected: bool, hovered: bool) -> Option<Color> {
+    let colors = theme.colors();
+    if selected {
+        Some(colors.background_modifier_selected)
+    } else {
+        hovered.then_some(colors.background_modifier_hover)
+    }
+}
+
 /// CSS `color-mix(in srgb, a <100 - percent_b>%, b <percent_b>%)` for opaque colours.
 pub fn mix(a: Color, b: Color, percent_b: f32) -> Color {
     let t = (percent_b / 100.0).clamp(0.0, 1.0);
@@ -539,6 +600,69 @@ fn outline(color: Color, radius: f32) -> Border {
     }
 }
 
+/// The style of a widget whose corners a CSS theme can take away.
+pub(super) trait Corners {
+    fn square(&mut self) {}
+}
+
+macro_rules! corners {
+    ($($module:ident),+ $(,)?) => {$(
+        impl Corners for iced::widget::$module::Style {
+            fn square(&mut self) {
+                self.border.radius = 0.0.into();
+            }
+        }
+    )+};
+}
+
+corners!(
+    container,
+    progress_bar,
+    button,
+    text_input,
+    text_editor,
+    checkbox,
+    pick_list
+);
+
+impl Corners for iced_menu::Style {
+    fn square(&mut self) {
+        self.border.radius = 0.0.into();
+    }
+}
+
+impl Corners for iced::widget::rule::Style {
+    fn square(&mut self) {
+        self.radius = 0.0.into();
+    }
+}
+
+impl Corners for iced::widget::float::Style {
+    fn square(&mut self) {
+        self.shadow_border_radius = 0.0.into();
+    }
+}
+
+impl Corners for iced::widget::toggler::Style {
+    fn square(&mut self) {
+        self.border_radius = Some(0.0.into());
+    }
+}
+
+// Scrollbars and the parts of a slider are not elements in CSS, so a rule for every element
+// does not reach them.
+impl Corners for iced::widget::scrollable::Style {
+    fn square(&mut self) {
+        self.container.square();
+    }
+}
+
+impl Corners for iced::widget::slider::Style {}
+impl Corners for iced::widget::radio::Style {}
+impl Corners for iced::widget::text::Style {}
+impl Corners for iced::widget::svg::Style {}
+impl Corners for iced::widget::table::Style {}
+
 /// Catalog for widgets whose style does not depend on a status.
 macro_rules! plain_catalogs {
     ($($module:ident => $default:path),+ $(,)?) => {$(
@@ -550,7 +674,7 @@ macro_rules! plain_catalogs {
             }
 
             fn style(&self, class: &Self::Class<'_>) -> iced::widget::$module::Style {
-                class(self)
+                self.cornered(|| class(self))
             }
         }
     )+};
@@ -571,7 +695,7 @@ macro_rules! status_catalogs {
                 class: &Self::Class<'_>,
                 status: iced::widget::$module::Status,
             ) -> iced::widget::$module::Style {
-                class(self, status)
+                self.cornered(|| class(self, status))
             }
         }
     )+};
@@ -609,7 +733,7 @@ impl iced_menu::Catalog for Theme {
     }
 
     fn style(&self, class: &iced_menu::StyleFn<'_, Self>) -> iced_menu::Style {
-        class(self)
+        self.cornered(|| class(self))
     }
 }
 
@@ -625,7 +749,7 @@ impl iced_pick_list::Catalog for Theme {
         class: &iced_pick_list::StyleFn<'_, Self>,
         status: iced_pick_list::Status,
     ) -> iced_pick_list::Style {
-        class(self, status)
+        self.cornered(|| class(self, status))
     }
 }
 
@@ -729,14 +853,25 @@ pub mod container {
         let colors = theme.colors();
         surface(colors.background_channel_header, colors.text_primary)
     }
+
+    /// A row of the DM list or of the member list: [`super::row_tint`] with round corners.
+    pub fn list_row(theme: &Theme, selected: bool, hovered: bool) -> Style {
+        Style {
+            background: super::row_tint(theme, selected, hovered).map(Into::into),
+            border: iced::border::rounded(theme.tokens().radii.md),
+            ..Style::default()
+        }
+    }
 }
 
 /// Button styles, after `fork:fluxer_app/src/features/ui/button/Button.module.css`.
 pub mod button {
+    use flaxative_core::theme_css::{Part, States};
     use iced::widget::button::{Status, Style};
     use iced::{Background, Color};
 
     use super::{Theme, mix, outline};
+    use crate::theme::skin;
 
     /// The web app dims disabled buttons with `opacity: 0.5`.
     const DISABLED_OPACITY: f32 = 0.5;
@@ -811,6 +946,8 @@ pub mod button {
     pub fn secondary(theme: &Theme, status: Status) -> Style {
         let colors = theme.colors();
         let light = super::is_light(theme);
+        let dressed =
+            |states, native| skin::dressed_button(theme, Part::SecondaryButton, states, native);
         let idle = filled(
             theme,
             colors.button_secondary_fill,
@@ -822,17 +959,20 @@ pub mod button {
             },
         );
         match status {
-            Status::Active => idle,
-            Status::Hovered | Status::Pressed => Style {
-                background: Some(colors.button_secondary_active_fill.into()),
-                text_color: if light {
-                    colors.button_ghost_text
-                } else {
-                    colors.button_secondary_active_text
+            Status::Active => dressed(States::NONE, idle),
+            Status::Hovered | Status::Pressed => dressed(
+                States::HOVER,
+                Style {
+                    background: Some(colors.button_secondary_active_fill.into()),
+                    text_color: if light {
+                        colors.button_ghost_text
+                    } else {
+                        colors.button_secondary_active_text
+                    },
+                    ..idle
                 },
-                ..idle
-            },
-            Status::Disabled => dimmed(theme, idle),
+            ),
+            Status::Disabled => dimmed(theme, dressed(States::NONE, idle)),
         }
     }
 
@@ -885,12 +1025,42 @@ pub mod button {
 
 /// Single-line text input styles.
 pub mod text_input {
+    use flaxative_core::theme_css::{Part, States};
+    use iced::Color;
+    use iced::widget::container;
     use iced::widget::text_input::{Status, Style};
 
     use super::{Theme, outline};
+    use crate::theme::skin;
 
     /// A field on `--background-textarea` with the theme's border colours.
     pub fn default(theme: &Theme, status: Status) -> Style {
+        let native = native(theme, status);
+        let states = match status {
+            Status::Active | Status::Disabled => States::NONE,
+            Status::Hovered => States::HOVER,
+            Status::Focused { .. } => States::FOCUS,
+        };
+        let dressed = skin::dressed(
+            theme,
+            Part::Input,
+            states,
+            container::Style {
+                text_color: Some(native.value),
+                background: Some(native.background),
+                border: native.border,
+                ..container::Style::default()
+            },
+        );
+        Style {
+            background: dressed.background.unwrap_or(Color::TRANSPARENT.into()),
+            border: dressed.border,
+            value: dressed.text_color.unwrap_or(native.value),
+            ..native
+        }
+    }
+
+    fn native(theme: &Theme, status: Status) -> Style {
         let colors = theme.colors();
         let radius = theme.tokens().radii.lg;
         let idle = Style {
@@ -1012,6 +1182,47 @@ pub mod scrollable {
                 shadow: Shadow::default(),
                 icon: colors.text_primary_muted,
             },
+        }
+    }
+
+    /// Fluxer's standard fading list scrollbar: idle rails are transparent,
+    /// while hover and drag use the very same themed style as other scrollables.
+    /// Chat deliberately uses the always-visible style, as its canonical Scroller does.
+    pub fn fade_idle(theme: &Theme, status: Status) -> Style {
+        let idle = matches!(status, Status::Active { .. });
+        let mut style = default(theme, status);
+        if idle {
+            for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+                rail.background = None;
+                rail.scroller.background = Color::TRANSPARENT.into();
+            }
+        }
+        style
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fading_list_uses_shared_scrollbar_style_when_hovered() {
+            let idle = Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            };
+            let hovered = Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            };
+            let style = fade_idle(&Theme::DARK, idle);
+            assert_eq!(style.vertical_rail.background, None);
+            assert_eq!(style.vertical_rail.scroller.background, Color::TRANSPARENT.into());
+            assert_eq!(
+                fade_idle(&Theme::DARK, hovered).vertical_rail.scroller.background,
+                default(&Theme::DARK, hovered).vertical_rail.scroller.background,
+            );
         }
     }
 }

@@ -1327,6 +1327,21 @@ async fn edit_delete_save_and_thread_endpoints() {
             _ => None,
         })
         .await;
+    for (message, query, saved) in [
+        (sent.id, "?with_saved=true", json!(true)),
+        (FILES, "?with_saved=true", json!(false)),
+        (sent.id, "", Value::Null),
+    ] {
+        let (status, body) = session
+            .call(
+                Method::GET,
+                &format!("/channels/{GENERAL}/messages/{message}{query}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["saved"], saved, "{message}{query}");
+    }
     let (status, _) = session
         .call(
             Method::DELETE,

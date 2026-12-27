@@ -387,7 +387,7 @@ pub fn tile_faded<'a, M: 'a>(
                     .content_fit(ContentFit::Cover)
                     .filter_method(FilterMethod::Linear)
                     .opacity(opacity)
-                    .border_radius(radius),
+                    .border_radius(crate::theme::view_corner(radius)),
             )
             // The 1 px inner border, inside the picture's rounded edge.
             .push(

@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{is_false, null_to_default, present};
+use super::{MentionReplyFlags, is_false, null_to_default, present};
 use crate::lenient::{lenient_option, lenient_vec};
 use crate::{Snowflake, Timestamp};
 
@@ -53,6 +53,20 @@ pub struct UserPartial {
     /// Public user flags bitfield.
     #[serde(default, deserialize_with = "null_to_default")]
     pub flags: u64,
+    /// See [`UserPartial::mention_reply`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_flags: Option<u32>,
+    /// See [`UserPartial::mention_reply`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_reply_flags: Option<u32>,
     /// The community tag the user wears (#1530): `None` when the payload has no `tag` key
     /// (it does not say), `Some(None)` when it says none (`null`, or a value that is not a
     /// tag). See [`UserTag`](super::UserTag) and `flaxative_core::users` for how a copy without
@@ -103,11 +117,21 @@ pub struct UserPrivate {
     pub verified: bool,
     #[serde(default, deserialize_with = "null_to_default")]
     pub mfa_enabled: bool,
-    /// The account-wide reply mention preference (`MentionReplyPreferences`: 0 none, 1 prefer
-    /// the mention, 2 prefer none). Omitted when the user has none
-    /// (`UserResponseSchemas.ts:68-72`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The account-wide reply mention preference without its "no warning" bit, or an older
+    /// server's whole value; omitted at 0. Read both with [`UserPrivate::mention_reply`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mention_flags: Option<u32>,
+    /// The whole preference ([`MentionReplyFlags`]), omitted at 0 and by older servers.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_reply_flags: Option<u32>,
     /// Banner hash (the server hides it when the account may not have a banner,
     /// `AssetEntitlementUtils.ts`, `stripBannerForUser`).
     #[serde(default, deserialize_with = "lenient_option")]
@@ -375,6 +399,7 @@ impl fmt::Debug for UserPrivate {
             .field("verified", &self.verified)
             .field("mfa_enabled", &self.mfa_enabled)
             .field("mention_flags", &self.mention_flags)
+            .field("mention_reply_flags", &self.mention_reply_flags)
             .field("banner", &Len(&self.banner))
             .field("banner_color", &self.banner_color)
             .field("bio", &Len(&self.bio))
@@ -430,7 +455,8 @@ impl fmt::Debug for UserPrivate {
 /// `Debug` shows the length of every text and image member, never its content.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPatch {
-    /// The reply mention preference (`MentionPreferenceTab.tsx`).
+    /// The whole reply mention preference: 0, 1, 2, 5 or 6 ([`MentionReplyFlags`]); anything
+    /// else is refused. Requests have no `mention_reply_flags`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mention_flags: Option<u32>,
     /// The new username: 1 to [`USERNAME_MAX`] of `[a-zA-Z0-9_]`; it cannot be removed.
@@ -549,9 +575,21 @@ impl UserPartial {
     pub fn worn_tag(&self) -> Option<&super::UserTag> {
         self.tag.as_ref().and_then(Option::as_deref)
     }
+
+    /// The user's account-wide reply mention preference.
+    #[must_use]
+    pub const fn mention_reply(&self) -> MentionReplyFlags {
+        MentionReplyFlags::read(self.mention_reply_flags, self.mention_flags)
+    }
 }
 
 impl UserPrivate {
+    /// The account-wide reply mention preference.
+    #[must_use]
+    pub const fn mention_reply(&self) -> MentionReplyFlags {
+        MentionReplyFlags::read(self.mention_reply_flags, self.mention_flags)
+    }
+
     /// The tag the user wears, when the payload said one.
     #[must_use]
     pub fn worn_tag(&self) -> Option<&super::UserTag> {
@@ -571,6 +609,8 @@ impl UserPrivate {
             bot: self.bot,
             system: self.system,
             flags: self.flags,
+            mention_flags: self.mention_flags,
+            mention_reply_flags: self.mention_reply_flags,
             tag: self.tag.clone(),
         }
     }
@@ -588,6 +628,8 @@ impl From<UserPrivate> for UserPartial {
             bot: user.bot,
             system: user.system,
             flags: user.flags,
+            mention_flags: user.mention_flags,
+            mention_reply_flags: user.mention_reply_flags,
             tag: user.tag,
         }
     }

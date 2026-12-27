@@ -3,8 +3,8 @@
 //! room, and the message a channel that requires encryption fails with.
 
 use flaxative_core::voice::{
-    E2EE_REQUIRED_MESSAGE, StoredValue, VoiceCommand, VoiceConnection, VoiceFailure,
-    VoiceSettingChange, VoiceSettings,
+    E2EE_REQUIRED_MESSAGE, StoredValue, UNSUPPORTED_MESSAGE, VoiceCommand, VoiceConnection,
+    VoiceFailure, VoiceSettingChange, VoiceSettings,
 };
 use flaxative_core::{ApiResult, App, CoreConfig, CoreEvent, Effect, UserAction};
 use fluxer_proto::gateway::{GatewayError, GatewayErrorCode};
@@ -236,4 +236,24 @@ fn e2ee_required_error_message() {
         None
     );
     assert_eq!(VoiceFailure::Room("refused".to_owned()).message(), None);
+}
+
+#[test]
+fn e2ee_required_with_the_setting_on_does_not_say_to_enable_it() {
+    let mut app = new_app();
+    log_in(&mut app);
+    set_e2ee(&mut app, true);
+    ready(&mut app);
+    join_hangout(&mut app);
+    let error: GatewayError =
+        serde_json::from_value(payload(VOICE_GATEWAY_ERROR)).expect("gateway error fixture");
+    app.apply(CoreEvent::GatewayError(error));
+
+    let VoiceConnection::Failed { reason, .. } = &app.voice.connection else {
+        panic!("the join should have failed: {:?}", app.voice.connection);
+    };
+    assert_eq!(reason, &VoiceFailure::Unsupported);
+    assert_eq!(reason.message(), Some(UNSUPPORTED_MESSAGE));
+    // The refusal does not switch the user's encryption off.
+    assert!(app.machine.voice.settings.experimental_e2ee);
 }

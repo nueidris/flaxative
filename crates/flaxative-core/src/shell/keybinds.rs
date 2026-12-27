@@ -30,7 +30,7 @@ use super::ports::{
     BackendStatus, KeyCombo, KeybindAction, Modifiers, SessionEvent, ShellAction, ShellEvent,
     ShortcutAction, ShortcutEvent, ShortcutInput,
 };
-use super::settings::StoredKeybinds;
+use super::settings::{ShellSettingChange, StoredKeybinds};
 use crate::App;
 use crate::event::{CoreEvent, UserAction};
 use crate::machine::MachineVoice;
@@ -173,6 +173,9 @@ impl ShortcutAction {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Keybinds {
     pub custom: BTreeMap<ShortcutAction, Vec<KeyCombo>>,
+    /// "Disable built-ins": an action without an entry has no combo. Follows
+    /// [`ShellSettings::disable_builtin_keybinds`](super::ShellSettings::disable_builtin_keybinds).
+    pub builtins_disabled: bool,
 }
 
 impl fmt::Debug for Keybinds {
@@ -182,13 +185,14 @@ impl fmt::Debug for Keybinds {
 }
 
 impl Keybinds {
-    /// The action's combos: the user's, else the defaults.
+    /// The action's combos: the user's, else the defaults unless those are disabled.
     #[must_use]
     pub fn effective(&self, action: ShortcutAction) -> Vec<KeyCombo> {
-        self.custom
-            .get(&action)
-            .cloned()
-            .unwrap_or_else(|| action.default_combos())
+        match self.custom.get(&action) {
+            Some(combos) => combos.clone(),
+            None if self.builtins_disabled => Vec::new(),
+            None => action.default_combos(),
+        }
     }
 
     /// The user's entries by the original's ids, for the `[keybinds]` table, in the order
@@ -1033,7 +1037,10 @@ pub(crate) fn reduce(
         // them: the matcher below and the system-wide back end (`system_shortcuts`, after
         // this reducer) take them on this same event. Then the key setting is reconciled.
         CoreEvent::Persisted(PersistResult::Loaded { settings, .. }) => {
-            shell.keybinds = Keybinds::default();
+            shell.keybinds = Keybinds {
+                builtins_disabled: settings.shell.disable_builtin_keybinds,
+                ..Keybinds::default()
+            };
             shell.keybinds.apply_stored(
                 settings
                     .keybinds
@@ -1046,6 +1053,9 @@ pub(crate) fn reduce(
         CoreEvent::User(UserAction::SetVoiceSetting(VoiceSettingChange::PttKey(_))) => {
             follow_ptt_key(shell, voice);
         }
+        CoreEvent::User(UserAction::Shell(ShellAction::SetSetting(
+            ShellSettingChange::DisableBuiltinKeybinds(on),
+        ))) => shell.keybinds.builtins_disabled = *on,
         CoreEvent::User(UserAction::Shell(ShellAction::Keybind(action))) => {
             edit(shell, action);
             let key = shell.keybinds.ptt_key();

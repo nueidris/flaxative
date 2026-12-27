@@ -9,7 +9,10 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxer_proto::prefs::{PrefsError, SyncedPreferences, UsageStat, wire};
+use fluxer_proto::prefs::{
+    FavoriteCategory, FavoriteChannel, FavoritesState, PrefsError, SyncedPreferences, UsageStat,
+    wire,
+};
 use proptest::prelude::*;
 
 fn fixture() -> String {
@@ -191,6 +194,86 @@ fn prefs_changing_each_picker_field_touches_only_its_field() {
         };
         assert_eq!(others(&before), others(&after), "changing field {field}");
     }
+}
+
+#[test]
+fn favorite_channels_round_trip_and_only_rewrite_field_40() {
+    let mut prefs = SyncedPreferences::default();
+    prefs.favorites = FavoritesState {
+        channels: vec![FavoriteChannel {
+            channel_id: "channel-1".into(),
+            guild_id: "guild-1".into(),
+            parent_id: Some("category-1".into()),
+            position: 3,
+            nickname: Some("Hangout".into()),
+            ..FavoriteChannel::default()
+        }],
+        categories: vec![FavoriteCategory {
+            id: "category-1".into(),
+            name: "Friends".into(),
+            position: 0,
+            ..FavoriteCategory::default()
+        }],
+        collapsed_category_ids: vec!["category-1".into()],
+        hide_muted_channels: true,
+        muted: false,
+        ..FavoritesState::default()
+    };
+
+    let encoded = prefs.encode();
+    let decoded = SyncedPreferences::decode(&encoded).expect("favorites decode");
+    assert_eq!(decoded.favorites, prefs.favorites);
+    assert_eq!(decoded.encode(), encoded);
+
+    let original = fixture();
+    let mut prefs = SyncedPreferences::decode(&original).expect("fixture");
+    prefs.favorites.channels.push(FavoriteChannel {
+        channel_id: "channel-2".into(),
+        guild_id: "guild-1".into(),
+        position: 0,
+        ..FavoriteChannel::default()
+    });
+    let changed = prefs.encode();
+    let before = chunks(&original);
+    let after = chunks(&changed);
+    let unrelated = |chunks: &[(u32, Vec<u8>)]| {
+        chunks
+            .iter()
+            .filter(|(number, _)| *number != 40)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unrelated(&before), unrelated(&after));
+    assert!(after.iter().any(|(number, _)| *number == 40));
+    assert_eq!(
+        SyncedPreferences::decode(&changed).expect("changed snapshot").favorites.channels
+            .last().expect("added channel").channel_id,
+        "channel-2"
+    );
+}
+
+#[test]
+fn unknown_fields_inside_favorite_entries_survive_edits() {
+    // Field 40: one channel with fields 1, 2 and unknown varint 99 = 7.
+    let raw = b"\xC2\x02\x19\x0A\x17\x0A\x09channel-1\x12\x07guild-1\x98\x06\x07".to_vec();
+
+    let mut prefs = SyncedPreferences::from_bytes(raw).expect("state");
+    prefs.favorites.channels[0].nickname = Some("Desk".into());
+    let encoded = STANDARD.encode(prefs.to_bytes());
+    let reread = SyncedPreferences::decode(&encoded).expect("reread");
+    assert_eq!(reread.favorites.channels[0].nickname.as_deref(), Some("Desk"));
+    let encoded_bytes = reread.to_bytes();
+    let outer = wire::fields(&encoded_bytes).expect("outer fields");
+    assert_eq!(outer[0].number, 40);
+    let inner = match outer[0].value {
+        wire::WireValue::Len(value) => value,
+        _ => panic!("favorites is a message"),
+    };
+    let channel = match wire::fields(inner).expect("favorite state")[0].value {
+        wire::WireValue::Len(value) => value,
+        _ => panic!("channel is a message"),
+    };
+    assert!(wire::fields(channel).expect("channel fields").iter().any(|field| field.number == 99));
 }
 
 #[test]

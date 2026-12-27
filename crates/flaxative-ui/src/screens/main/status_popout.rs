@@ -57,7 +57,7 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
-use crate::theme::palette;
+use crate::theme::{palette, user_fonts};
 use crate::widgets::emoji::{self, EmojiImages};
 use crate::widgets::inline_flow::measure_text;
 use crate::widgets::message_content::reactions::to_widget_emoji;
@@ -601,6 +601,66 @@ pub fn ellipsize_in(text: &str, room: f32, size: f32, font: Font) -> String {
     }
 }
 
+/// `name` cut with an ellipsis to `room` ([`fitted`]) at `size` in `font` on a `line_height`
+/// line, in `color`; cut, with the whole name as its tooltip.
+pub(super) fn fitted_label<'a, M: 'a>(
+    name: &str,
+    room: f32,
+    size: f32,
+    line_height: f32,
+    font: Font,
+    color: impl Fn(&Theme) -> Color + 'a,
+) -> Element<'a, M> {
+    let shown = fitted(name, room, size, font);
+    let cut = shown != name;
+    let label = text(shown)
+        .size(size)
+        .line_height(Pixels(line_height))
+        .font(font)
+        .wrapping(Wrapping::None)
+        .style(move |theme: &Theme| text::Style {
+            color: Some(color(theme)),
+        });
+    if cut {
+        tooltip_for(label, name, Position::Top).into()
+    } else {
+        label.into()
+    }
+}
+
+/// `text` cut to `width` at `size` in `font` ([`ellipsize_in`]), remembered per text, width,
+/// size and font: the lists are laid out again on every tick, and measuring shapes the text. A
+/// few hundred entries at most (it starts over past that).
+fn fitted(text: &str, width: f32, size: f32, font: Font) -> String {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    const MAX_ENTRIES: usize = 256;
+    type Key = (String, u32, u32, Font, u64);
+    thread_local! {
+        static FITTED: RefCell<HashMap<Key, String>> = RefCell::new(HashMap::new());
+    }
+    let fonts = user_fonts::generation();
+    let key = (
+        text.to_owned(),
+        width.to_bits(),
+        size.to_bits(),
+        font,
+        fonts,
+    );
+    if let Some(shown) = FITTED.with(|fitted| fitted.borrow().get(&key).cloned()) {
+        return shown;
+    }
+    let shown = ellipsize_in(text, width.max(0.0), size, font);
+    FITTED.with(|fitted| {
+        let mut fitted = fitted.borrow_mut();
+        if fitted.len() >= MAX_ENTRIES {
+            fitted.clear();
+        }
+        fitted.insert(key, shown.clone());
+    });
+    shown
+}
+
 /// An emoji `size` large: its image when loaded, else the system glyph (Unicode) or an empty
 /// box (custom), as `widgets::emoji` does.
 pub fn emoji_glyph<'a, M: 'a>(
@@ -635,7 +695,8 @@ pub fn images<'a>(
 }
 
 /// The custom status line under a name: the emoji, then the text cut to the room left
-/// (`CustomStatusDisplay` `constrained`), at [`LINE_SIZE`] in `color`.
+/// (`CustomStatusDisplay` `constrained`; the whole text in a tooltip when cut), at
+/// [`LINE_SIZE`] in `color`.
 pub fn line_view<'a, M: 'a>(
     status: &CustomStatusView,
     images: Option<EmojiImages<'_>>,
@@ -673,17 +734,7 @@ pub fn line_view_sized<'a, M: 'a>(
         })
     });
     let text_part = status.text.clone().map(move |label| {
-        responsive(move |bounds| {
-            text(ellipsize_in(&label, bounds.width, size, font))
-                .size(size)
-                .line_height(Pixels(line_height))
-                .font(font)
-                .wrapping(Wrapping::None)
-                .style(move |theme: &Theme| text::Style {
-                    color: Some(color(theme)),
-                })
-                .into()
-        })
+        responsive(move |bounds| fitted_label(&label, bounds.width, size, line_height, font, color))
     });
     let row = row![]
         .push(emoji)
@@ -1239,65 +1290,8 @@ fn expiry_menu<'a>(index: usize, row: &StatusRow) -> Element<'a, Message> {
 /// do not disturb a disc with a bar, invisible and offline a ring. The cut-outs are in
 /// `--background-primary`, the popout's surface.
 pub fn status_indicator<'a, M: 'a>(status: &UserStatus, size: f32) -> Element<'a, M> {
-    let color = avatar::status_color(status);
     let cut = crate::theme::view_color(|colors| colors.background_primary);
-    let disc = |diameter: f32, color: Color| {
-        container(Space::new().width(diameter).height(diameter)).style(move |_: &Theme| {
-            container::Style {
-                background: Some(color.into()),
-                border: border::rounded(diameter / 2.0),
-                ..container::Style::default()
-            }
-        })
-    };
-    let at = |element: Element<'a, M>, x: f32, y: f32| -> Element<'a, M> {
-        container(element)
-            .width(size)
-            .height(size)
-            .padding(Padding {
-                top: y,
-                left: x,
-                ..Padding::ZERO
-            })
-            .into()
-    };
-    let mark: Element<'a, M> = match status {
-        UserStatus::Online => disc(size, color).into(),
-        UserStatus::Idle => {
-            let hole = size * 0.75;
-            stack![disc(size, color), at(disc(hole, cut).into(), 0.0, 0.0),].into()
-        }
-        UserStatus::Dnd => {
-            let width = size * 0.625;
-            let height = size * 0.25;
-            let bar =
-                container(Space::new().width(width).height(height)).style(move |_: &Theme| {
-                    container::Style {
-                        background: Some(cut.into()),
-                        border: border::rounded(height / 2.0),
-                        ..container::Style::default()
-                    }
-                });
-            stack![
-                disc(size, color),
-                at(bar.into(), (size - width) / 2.0, (size - height) / 2.0),
-            ]
-            .into()
-        }
-        UserStatus::Offline | UserStatus::Invisible | UserStatus::Unknown(_) => {
-            let hole = size * 0.5;
-            stack![
-                disc(size, color),
-                at(
-                    disc(hole, cut).into(),
-                    (size - hole) / 2.0,
-                    (size - hole) / 2.0
-                ),
-            ]
-            .into()
-        }
-    };
-    container(mark).width(size).height(size).clip(true).into()
+    avatar::status_mark(status, size, cut)
 }
 
 // --- Game activity (Game activity plan, Task 12; spec §9.1, §9.3) ---------------------------

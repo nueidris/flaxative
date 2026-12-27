@@ -1017,7 +1017,7 @@ label = "Master volume"
 tags = []
 status = "done"
 owner = "6"
-note = "Desktop shell 14, 39: 0–200, with \"Disable all notification sounds\" and the per-sound switches for the sounds the client plays; custom uploads and per-sound volume are the parity remainder's (20, Settings spec D15)."
+note = "Desktop shell 14, 39: 0–200, with \"Disable all notification sounds\" and the per-sound switches for the sounds the client plays; custom uploads are device-local and bounded; per-sound volume replaces the master, reset inherits it. Full-pack audition uses master volume (Settings spec D15)."
 
 [[setting]]
 id = "plutonium-subscription"

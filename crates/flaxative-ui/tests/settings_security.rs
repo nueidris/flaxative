@@ -576,7 +576,7 @@ fn current_device_has_no_revoke() {
     let model = devices_model(&app);
     let current = model.current.as_ref().expect("the current device");
     assert!(current.current);
-    assert_eq!(current.title, ["Flaxative"]);
+    assert_eq!(current.title, ["Aurora"]);
     assert_eq!(
         current.meta.as_deref(),
         Some("Exampleville, Example Region, Exampleland")

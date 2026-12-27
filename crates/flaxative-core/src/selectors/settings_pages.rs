@@ -19,7 +19,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::App;
 use crate::settings::accessibility::{self, Motion, MotionInputs, StickerAnimation};
 use crate::settings::appearance::{self, SystemScheme};
-use crate::settings::local::{AccessibilityLocal, AppearanceLocal};
+use crate::settings::local::{AccessibilityLocal, AppFontKind, AppearanceLocal};
 use crate::time::TimeSettings;
 use crate::time::format;
 // Settings plan Task 17.
@@ -36,6 +36,12 @@ fn appearance_local(app: &App) -> AppearanceLocal {
         .as_ref()
         .map(|settings| *settings.appearance)
         .unwrap_or_default()
+}
+
+/// The typeface preference belongs to the device, not the appearance account.
+#[must_use]
+pub fn app_font(app: &App) -> AppFontKind {
+    appearance_local(app).app_font
 }
 
 /// What the window draws (multi-instance plan, decision 11): the appearance account's
@@ -270,6 +276,12 @@ pub fn date_format_choices(app: &App) -> Vec<FormatChoice<TimestampFormat>> {
 #[must_use]
 pub fn reduced_motion(app: &App, system: Option<bool>) -> accessibility::ReducedMotion {
     accessibility::reduced_motion(&accessibility_local(app), system)
+}
+
+/// Effective wheel animation for every native scrollable, including virtual chat.
+#[must_use]
+pub fn smooth_scrolling(app: &App, system: Option<bool>) -> bool {
+    accessibility::smooth_scrolling(&accessibility_local(app), system)
 }
 
 /// What every animated emoji, GIF and sticker follows (spec §10.2): the account's three

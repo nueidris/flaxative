@@ -299,7 +299,7 @@ fn rows_per_os_and_availability() {
     assert_eq!(
         labels(&linux),
         [
-            "Launch Flaxative at login",
+            "Launch Aurora at login",
             "Start minimized",
             "Remember window size and position",
             "Show system tray icon",
@@ -314,7 +314,7 @@ fn rows_per_os_and_availability() {
     assert_eq!(
         labels(&windows),
         [
-            "Launch Flaxative at login",
+            "Launch Aurora at login",
             "Start minimized",
             "Remember window size and position",
             "Show system tray icon",
@@ -328,12 +328,12 @@ fn rows_per_os_and_availability() {
     assert!(badge.enabled);
     assert_eq!(
         badge.description,
-        Some("Draw the unread badge on the Flaxative taskbar button in dark gray instead of red.")
+        Some("Draw the unread badge on the Aurora taskbar button in dark gray instead of red.")
     );
     assert_eq!(
         row(&windows, ShellSettingKey::ColoredTrayIcon).description,
         Some(
-            "Show the full-color Flaxative icon instead of a monochrome one that matches your taskbar."
+            "Show the full-color Aurora icon instead of a monochrome one that matches your taskbar."
         )
     );
 

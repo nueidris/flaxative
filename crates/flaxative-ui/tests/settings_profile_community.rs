@@ -16,7 +16,8 @@ use flaxative_core::admin::form::ImageValue;
 use flaxative_core::chat::port::{FileRef, FileSource};
 use flaxative_core::media_urls::Avatar;
 use flaxative_core::profile_edit::community::{
-    AssetChoice, AssetMode, CommunityField, CommunityFieldErrors, ProfileScope,
+    AssetChoice, AssetMode, COMMUNITY_AVATAR_NOT_CHANGED, CommunityField, CommunityFieldErrors,
+    ProfileScope,
 };
 use flaxative_core::profile_edit::images::COULDNT_UPLOAD_AVATAR;
 use flaxative_core::profile_edit::{ImageNotice, ImageSlot, ProfileAction, ProfileField};
@@ -150,6 +151,14 @@ fn scoped() -> App {
         &json!({ "bio": "Community bio", "pronouns": "she/her", "banner": null,
                  "accent_color": null }),
     )
+}
+
+/// The account's email is not confirmed, on an instance with the enforced interaction tier.
+fn unverified_under_enforced(app: &mut App) {
+    app.session.interaction_tier_enforced = true;
+    let mut me = app.session.user().expect("logged in").clone();
+    me.account_tier = Some("unverified".to_owned());
+    app.apply(CoreEvent::Api(ApiResult::Me(Box::new(me))));
 }
 
 fn ready(app: &App) -> CommunityForm {
@@ -544,22 +553,35 @@ fn mode_radios() {
 
 #[test]
 fn a_greyed_custom_choice_stays_checked() {
-    // The server has a custom avatar, the instance no longer grants per-community profiles:
-    // the choice is drawn checked, greyed, and the buttons under it are off.
-    let app = scoped_with(
+    // The server has a custom avatar, the email is not confirmed on an instance with the
+    // enforced tier: the choice is drawn checked and greyed, "Change" is off, and the avatar
+    // can still be removed.
+    let mut app = scoped_with(
         FORKED,
         false,
         true,
         &json!({ "nick": null, "avatar": MEMBER_AVATAR }),
         &json!({ "bio": null, "pronouns": null, "banner": null, "accent_color": null }),
     );
+    unverified_under_enforced(&mut app);
     let form = ready(&app);
+    assert_eq!(form.locked, None);
     assert_eq!(form.avatar, AssetMode::Custom);
     assert!(!form.rights.custom_avatar());
     let state = State::default();
+    assert!(
+        texts(&app, &state)
+            .iter()
+            .any(|text| text == profile::CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR)
+    );
     assert!(click_radio(&app, &state, ImageSlot::Avatar, AssetMode::Custom).is_empty());
     assert!(click(&app, &state, profile::CHANGE_AVATAR).is_empty());
-    assert!(click(&app, &state, profile::REMOVE_AVATAR).is_empty());
+    assert_eq!(
+        click(&app, &state, profile::REMOVE_AVATAR),
+        [Message::Profile(profile::Message::Remove(
+            ImageSlot::Avatar
+        ))]
+    );
     // "Use global profile" still works.
     assert_eq!(
         click_radio(&app, &state, ImageSlot::Avatar, AssetMode::Inherit),
@@ -716,6 +738,53 @@ fn a_picked_picture_goes_to_the_community_form() {
 }
 
 #[test]
+fn a_free_account_picks_a_community_avatar() {
+    let mut app = scoped_with(
+        FORKED,
+        false,
+        false,
+        &json!({ "nick": null }),
+        &json!({ "bio": null, "pronouns": null, "banner": null, "accent_color": null }),
+    );
+    let mut state = State::default();
+    let outcome = send(
+        &mut state,
+        profile::Message::Mode(ImageSlot::Avatar, AssetMode::Custom),
+        &app,
+    );
+    assert!(matches!(outcome, Outcome::None), "{outcome:?}");
+    assert_eq!(state.profile.source, Some(ImageSlot::Avatar));
+    let named = FileRef {
+        id: 81,
+        source: FileSource::Clipboard(81),
+        name: "image.png".to_owned(),
+        size: 4096,
+        content_type: "image/png".to_owned(),
+    };
+    let global_before = app.profile_edit.form.clone();
+    let outcome = pick_crop_and_save(&app, &mut state, ImageSlot::Avatar, png(300, 200), &named);
+    apply(&mut app, outcome);
+    assert_eq!(
+        draft(&app).avatar,
+        AssetChoice::Custom(ImageValue::Picked(named))
+    );
+    assert!(profile::pictures(&state.profile, &app).avatar.is_some());
+    assert!(selectors::bar(&app).is_some(), "there is something to save");
+    assert_eq!(app.profile_edit.form, global_before);
+    // The server kept the old avatar: the message stands under the avatar, above the banner.
+    app.profile_edit
+        .community
+        .as_mut()
+        .expect("community")
+        .errors
+        .avatar = Some(COMMUNITY_AVATAR_NOT_CHANGED.to_owned());
+    let placed = placed(&app, &state, TALL);
+    let message = bounds_of(&placed, COMMUNITY_AVATAR_NOT_CHANGED);
+    assert!(message.y > bounds_of(&placed, profile::AVATAR).y);
+    assert!(message.y < bounds_of(&placed, profile::BANNER).y);
+}
+
+#[test]
 fn not_enabled() {
     let app = scoped_with(
         FORKED,
@@ -729,8 +798,13 @@ fn not_enabled() {
     let notice = bounds_of(&placed, profile::NOT_ENABLED_NOTICE);
     assert!(notice.y > bounds_of(&placed, profile::PRONOUNS).y);
     assert!(notice.y < bounds_of(&placed, profile::AVATAR).y);
-    // "Use custom image" greyed twice; the modes still work.
-    assert!(click_radio(&app, &state, ImageSlot::Avatar, AssetMode::Custom).is_empty());
+    // "Use custom image" is live for the avatar, greyed for the banner; the modes still work.
+    assert_eq!(
+        click_radio(&app, &state, ImageSlot::Avatar, AssetMode::Custom),
+        [Message::Profile(profile::Message::Change(
+            ImageSlot::Avatar
+        ))]
+    );
     assert!(click_radio(&app, &state, ImageSlot::Banner, AssetMode::Custom).is_empty());
     assert_eq!(
         click_radio(&app, &state, ImageSlot::Banner, AssetMode::Unset),

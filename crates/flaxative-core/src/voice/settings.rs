@@ -474,7 +474,8 @@ pub struct VoiceSettings {
     pub input_volume: u8,
     /// Volume of everything that is heard, in percent, 0–200.
     pub output_volume: u8,
-    /// Applies in the custom mode; the voice mode has it on and the studio mode off.
+    /// Asked for in the custom mode; the voice mode has it on and the studio mode off.
+    /// Stored, but without effect until something cancels echo (#90).
     pub echo_cancellation: bool,
     /// Applies in the voice and custom modes.
     pub auto_gain_control: bool,
@@ -1592,8 +1593,8 @@ impl Processing {
             ),
         };
         // The original's `resolveStereoCapture`: what the profile allows and the user wants.
+        // Its echo cancellation condition is left out while nothing cancels echo (#90).
         let stereo_capture = mode != VoiceProcessingMode::Voice
-            && !echo_cancellation
             && !auto_gain
             && denoise == Denoise::None
             && settings.stereo_microphone == Some(true);
@@ -1669,9 +1670,10 @@ pub(crate) fn sends_stereo(settings: &VoiceSettings, mic_bitrate: u32) -> bool {
 ///
 /// There is no gate with push-to-talk either, nor on two channels. Two channels are
 /// captured when the user asked for them, the mode is not "voice", nothing in the chain
-/// works on one channel only (echo cancellation, automatic gain, RNNoise) and the bitrate
-/// of the channel this client is in is at least 64 kbit/s. The input volume applies in
-/// every mode.
+/// works on one channel only (automatic gain, RNNoise) and the bitrate of the channel this
+/// client is in is at least 64 kbit/s. The input volume applies in every mode.
+///
+/// Echo cancellation is only the request: nothing carries it out yet (#90).
 #[must_use]
 pub fn capture_config(app: &App) -> CaptureConfig {
     let machine = &app.machine.voice;

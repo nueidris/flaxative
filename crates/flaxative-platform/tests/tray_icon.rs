@@ -211,8 +211,11 @@ fn colored_keeps_the_logo_colours() {
         .map(|pixel| [pixel.0[0], pixel.0[1], pixel.0[2]])
         .collect();
     assert!(colours.len() > 2, "{}", colours.len());
-    // The brand indigo of the disc (`packaging/logo/README.md`).
-    assert!(colours.contains(&[0x46, 0x41, 0xd9]));
+    // The chosen Veil ribbon's three exact colours (cyan, pink and white).
+    // Its unread dot and monochrome fallback retain the shared rendering paths.
+    for colour in [[0x5b, 0xce, 0xfa], [0xf5, 0xa9, 0xb8], [0xff, 0xff, 0xff]] {
+        assert!(colours.contains(&colour), "missing {colour:?}");
+    }
 }
 
 #[test]

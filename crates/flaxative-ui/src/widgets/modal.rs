@@ -6,6 +6,7 @@
 //! title and the close X, the content, and a footer of buttons on the right. The upload
 //! modals (Text chat 26) and the confirm modals of the message actions use it.
 
+use flaxative_core::theme_css::{Part, States};
 use iced::widget::text::LineHeight;
 use iced::widget::{Row, button, column, container, mouse_area, opaque, row, space, stack, svg};
 use iced::{Center, Color, Fill, Padding, Pixels, Shadow, Vector, border};
@@ -14,16 +15,15 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
-use crate::theme::palette;
+use crate::theme::{palette, skin};
+use crate::widgets::glass::OnGlass as _;
 
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-pub const BACKDROP: Color = palette::BACKDROP;
 /// `.root.small { width: 27.5rem }`.
 pub const SMALL: f32 = 440.0;
 /// `.root.small:has(.footer) { min-height: 12.5rem }`.
 pub const SMALL_MIN_HEIGHT: f32 = 200.0;
 /// `.root { border-radius: 0.5rem }`.
-const RADIUS: f32 = 8.0;
+pub const RADIUS: f32 = 8.0;
 /// `.layout { padding: 1rem }`; `.content { padding: 0 1rem 1rem }`.
 const PADDING: f32 = 16.0;
 /// The content's side padding (`.content { padding: 0 1rem }`), for a body sized to the card.
@@ -49,15 +49,8 @@ pub fn over<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let layer = stack![
         opaque(
-            mouse_area(
-                container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                    container::Style {
-                        background: Some(BACKDROP.into()),
-                        ..container::Style::default()
-                    }
-                })
-            )
-            .on_press(close.clone())
+            mouse_area(container(space().width(Fill).height(Fill)).style(backdrop_style))
+                .on_press(close.clone())
         ),
         container(opaque(card)).center(Fill),
     ];
@@ -65,6 +58,19 @@ pub fn over<'a, M: Clone + 'a>(
         // Nothing of the screen under the modal floats over it (#646, #660).
         crate::widgets::covered::covered(base),
         crate::screens::main::screenshare::picker::on_escape(layer.into(), Some(close))
+    ]
+    .into()
+}
+
+/// The centered settings card and the full window's scrim. The settings window handles
+/// Escape itself (search and nested dialogs take precedence).
+pub fn settings_layer<'a, M: Clone + 'a>(card: Element<'a, M>, close: M) -> Element<'a, M> {
+    stack![
+        opaque(
+            mouse_area(container(space().width(Fill).height(Fill)).style(settings_backdrop_style))
+                .on_press(close)
+        ),
+        container(opaque(card)).center(Fill),
     ]
     .into()
 }
@@ -150,7 +156,10 @@ fn layout<'a, M: 'a>(
         }),
     ]
     .push(footer);
-    container(body).width(width).style(card_style).into()
+    container(body)
+        .width(width)
+        .style(card_style)
+        .on_glass(Part::Modal, RADIUS)
 }
 
 /// `Modal.Description`: the text of a confirm or error modal.
@@ -164,13 +173,53 @@ pub fn description<'a, M: 'a>(content: String) -> Element<'a, M> {
         .into()
 }
 
+/// The dimmed backdrop, as large as the window:
+/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
+pub fn backdrop_style(theme: &Theme) -> container::Style {
+    dimmed(theme, palette::BACKDROP)
+}
+
+/// The backdrop of a dialog as large as the settings: `.backdrop { background: black }` at
+/// the opacity of `ModalMotion.ts` (0.85).
+pub fn settings_backdrop_style(theme: &Theme) -> container::Style {
+    dimmed(theme, palette::scrim(0.85))
+}
+
+/// The window under a veil of `color`, or what the theme draws there.
+fn dimmed(theme: &Theme, color: Color) -> container::Style {
+    let native = container::Style {
+        background: Some(color.into()),
+        ..container::Style::default()
+    };
+    let mut style = skin::dressed(theme, Part::ModalBackdrop, States::NONE, native);
+    if let Some(skin) = theme.skin()
+        && let Some(opacity) = skin.style(Part::ModalBackdrop, States::NONE).opacity
+    {
+        style.background = style
+            .background
+            .map(|background| background.scale_alpha(opacity));
+        style.border.color = style.border.color.scale_alpha(opacity);
+    }
+    style
+}
+
 /// `.root`: `--background-secondary`, a `--background-header-secondary` border, the
 /// shadow.
 pub fn card_style(theme: &Theme) -> container::Style {
+    skin::dressed(
+        theme,
+        Part::Modal,
+        States::NONE,
+        native_card_style(theme, RADIUS),
+    )
+}
+
+/// [`card_style`] without a CSS theme, with corners of `radius`.
+pub(crate) fn native_card_style(theme: &Theme, radius: f32) -> container::Style {
     let colors = theme.colors();
     container::Style {
         background: Some(colors.background_secondary.into()),
-        border: border::rounded(RADIUS)
+        border: border::rounded(radius)
             .width(1.0)
             .color(colors.background_header_secondary),
         shadow: Shadow {

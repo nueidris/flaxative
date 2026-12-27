@@ -22,6 +22,7 @@
 
 use flaxative_core::selectors::members::status_of;
 use flaxative_core::selectors::{FriendPickerModel, FriendRow, friend_picker};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::{Snowflake, UserStatus};
 use iced::widget::text::Wrapping;
@@ -35,8 +36,9 @@ use crate::Element;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::{Theme, palette};
-use crate::widgets::avatar;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::text_input::input;
+use crate::widgets::{avatar, modal};
 
 /// `SELECT_FRIENDS_DESCRIPTOR`.
 pub const TITLE: &str = "Select friends";
@@ -311,15 +313,8 @@ pub fn view<'a>(model: &PickerModel, media: &media::State) -> Element<'a, Messag
         .width(Fill),
     )
     .width(WIDTH)
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_secondary.into()),
-        text_color: Some(theme.colors().text_primary),
-        border: border::rounded(8.0)
-            .width(1.0)
-            .color(theme.colors().background_header_secondary),
-        ..container::Style::default()
-    })
-    .into()
+    .style(crate::screens::main::message_actions::confirm::card_style)
+    .on_glass(Part::Modal, modal::RADIUS)
 }
 
 fn letter_group<'a>(group: &LetterGroup, media: &media::State) -> Element<'a, Message> {

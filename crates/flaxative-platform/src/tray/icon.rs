@@ -2,8 +2,7 @@
 //! `fluxer_desktop/src/main/TrayIconImage.ts`, ba98441b4): the packaged logo coloured, or a
 //! one-colour glyph, with the red "unread" dot in the top-right corner.
 //!
-//! The coloured logo is `packaging/logo/flaxative-small.svg` below 32 px and `flaxative.svg`
-//! from 32 px up (the split of the packaged icons, `packaging/logo/README.md`), rasterised with
+//! The selected Veil colour logo is shared with the desktop-entry icon and rasterised with
 //! `resvg` (the SVG renderer iced already brings). Pixels are worked on premultiplied, as
 //! Electron's bitmaps are, and come out as straight RGBA, which both back ends take.
 //!
@@ -35,10 +34,7 @@ const DOT_GAP_RATIO: f32 = 0.0625;
 /// Samples per pixel side for the dot's anti-aliasing (`:16`).
 const SUBSAMPLES: u32 = 4;
 
-const LOGO_SMALL: &[u8] = include_bytes!("../../../../packaging/logo/flaxative-small.svg");
-const LOGO: &[u8] = include_bytes!("../../../../packaging/logo/flaxative.svg");
-/// From this size up the detailed logo is used.
-const DETAILED_FROM: u32 = 32;
+const LOGO: &[u8] = crate::APP_ICON_SVG;
 
 /// The monochrome glyph the client draws. The other [`MonoGlyph`]s are candidates that
 /// `examples/tray_icons.rs` draws for comparison; switching is this one line.
@@ -192,12 +188,7 @@ pub fn render_with(
 /// The logo at `size`, premultiplied RGBA; `None` for a size of 0 (or a logo that does not
 /// parse, which the tests rule out).
 fn rasterise(size: u32) -> Option<Vec<u8>> {
-    let data = if size >= DETAILED_FROM {
-        LOGO
-    } else {
-        LOGO_SMALL
-    };
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(LOGO, &usvg::Options::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
     let tree_size = tree.size();
     let scale = size as f32 / tree_size.width().max(tree_size.height());
@@ -321,10 +312,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_logos_parse() {
-        for data in [LOGO, LOGO_SMALL] {
-            assert!(usvg::Tree::from_data(data, &usvg::Options::default()).is_ok());
-        }
+    fn selected_logo_parses() {
+        assert!(usvg::Tree::from_data(LOGO, &usvg::Options::default()).is_ok());
     }
 
     #[test]

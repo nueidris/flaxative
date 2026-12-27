@@ -3,8 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Channel, GuildEmoji, GuildSticker, MemberCosmetics, MessageNotifications, NameplateFlags,
-    UserRef, is_false, null_to_default, present,
+    Channel, GuildEmoji, GuildSticker, MemberCosmetics, MentionReplyFlags, MessageNotifications,
+    NameplateFlags, UserRef, is_false, null_to_default, present,
 };
 use crate::lenient::{lenient_default, lenient_option, lenient_vec};
 use crate::{
@@ -125,6 +125,13 @@ pub struct Guild {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub roles: Vec<Role>,
+    /// Configured member-selectable role sections returned with guild data.
+    #[serde(
+        default,
+        deserialize_with = "null_to_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub self_assignable_role_sections: Vec<SelfAssignableRoleSection>,
     #[serde(
         default,
         deserialize_with = "null_to_default",
@@ -201,11 +208,35 @@ pub struct Role {
     pub hoist: bool,
     #[serde(default, deserialize_with = "null_to_default")]
     pub mentionable: bool,
+    /// Whether the server manages this role and disallows manual changes.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub managed: bool,
     /// Role icon hash.
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
     pub unicode_emoji: Option<String>,
+}
+
+/// A server-configured group of roles members may select for themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfAssignableRoleSection {
+    pub id: Snowflake,
+    pub content: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub roles: Vec<SelfAssignableRole>,
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub max_roles: Option<u32>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub required_role_ids: Vec<Snowflake>,
+}
+
+/// A role choice in a self-assignable role section.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfAssignableRole {
+    pub id: Snowflake,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// A user's membership in a guild (`GuildMemberResponse`).
@@ -236,9 +267,22 @@ pub struct GuildMember {
     pub communication_disabled_until: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_flags: Option<u32>,
-    /// Per-guild reply mention preference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The member's own reply mention preference in this guild, as
+    /// [`UserPrivate::mention_flags`](super::UserPrivate::mention_flags); 0 or omitted means
+    /// the account's. Read both with [`GuildMember::mention_reply`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mention_flags: Option<u32>,
+    /// The whole preference ([`MentionReplyFlags`]), omitted at 0 and by older servers.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_reply_flags: Option<u32>,
     /// The banner and name font the member wears in this guild (member cosmetics, the fork's
     /// `feature/member-cosmetics`). The server leaves the key out when neither is set; a value
     /// that does not parse reads as `None` and never costs the member.
@@ -248,6 +292,14 @@ pub struct GuildMember {
         skip_serializing_if = "Option::is_none"
     )]
     pub cosmetics: Option<MemberCosmetics>,
+}
+
+impl GuildMember {
+    /// The member's own reply mention preference in this guild, without the account's.
+    #[must_use]
+    pub const fn mention_reply(&self) -> MentionReplyFlags {
+        MentionReplyFlags::read(self.mention_reply_flags, self.mention_flags)
+    }
 }
 
 /// Body of `POST /guilds` (`GuildCreateRequest`,

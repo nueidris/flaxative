@@ -34,15 +34,16 @@ pub mod overview;
 
 use flaxative_core::menus::RelationshipButtonKind;
 use flaxative_core::selectors::profile::{ProfileAction, ProfileModalModel, ProfilePopout};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, ProfileTab, SettingsTab, UserAction};
 use fluxer_proto::{Snowflake, UserStatus};
 use iced::widget::text::Wrapping;
 use iced::widget::text_editor::{self, Content};
 use iced::widget::{
-    Column, Space, column, container, image, mouse_area, opaque, responsive, row, scrollable,
-    space, stack, svg, text,
+    Column, Space, column, container, mouse_area, opaque, responsive, row, scrollable, space,
+    stack, svg, text,
 };
-use iced::{Center, Color, ContentFit, Fill, Length, Padding, Pixels, Size, border};
+use iced::{Border, Center, Color, Fill, Length, Padding, Pixels, Size, border};
 use url::Url;
 
 use super::media::{self, Animate};
@@ -51,6 +52,8 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::{surface, view_border};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::inline_flow::measure_text;
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::{avatar, modal};
@@ -549,13 +552,8 @@ pub fn over<'a, M: Clone + 'a>(
     let close = wrap(Message::Close);
     let escape = app.profiles.open.is_none().then(|| close.clone());
     let backdrop = opaque(
-        mouse_area(
-            container(space().width(Fill).height(Fill)).style(|_: &Theme| container::Style {
-                background: Some(modal::BACKDROP.into()),
-                ..container::Style::default()
-            }),
-        )
-        .on_press(close.clone()),
+        mouse_area(container(space().width(Fill).height(Fill)).style(modal::backdrop_style))
+            .on_press(close.clone()),
     );
     let model = model.clone();
     let card_wrap = wrap.clone();
@@ -594,7 +592,8 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let header = &model.header;
     let accent = rgb(header.accent);
-    let inner = width - 2.0 * BORDER;
+    let frame = view_border(Part::ProfileModal, border::rounded(RADIUS).width(BORDER));
+    let inner = width - 2.0 * frame.width;
     let scale = inner / VIEW_BOX_WIDTH;
 
     let mut body = Column::new()
@@ -629,15 +628,17 @@ pub fn view<'a>(
         .width(Fill)
         .height(Fill)
         .clip(true)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_primary.into()),
-            border: border::rounded(CONTENT_RADIUS),
-            ..container::Style::default()
-        });
+        .style(surface(Part::ProfileModalContent, |theme: &Theme| {
+            container::Style {
+                background: Some(theme.colors().background_primary.into()),
+                border: border::rounded(CONTENT_RADIUS),
+                ..container::Style::default()
+            }
+        }));
     body = body.push(content);
 
     let card = column![
-        media_header(model, app, media, accent, inner, scale),
+        media_header(model, app, media, accent, frame, width),
         container(body)
             .padding(CONTENT_MARGIN * scale)
             .width(Fill)
@@ -650,46 +651,37 @@ pub fn view<'a>(
     container(card)
         .width(width)
         .height(width * ASPECT)
-        .padding(BORDER)
+        .padding(frame.width)
         .clip(true)
-        .style(move |theme: &Theme| container::Style {
-            background: Some(theme.colors().background_primary.into()),
-            border: border::rounded(RADIUS).width(BORDER).color(accent),
-            ..container::Style::default()
-        })
-        .into()
+        .style(surface(Part::ProfileModal, move |theme: &Theme| {
+            container::Style {
+                background: Some(theme.colors().background_primary.into()),
+                border: border::rounded(RADIUS).width(BORDER).color(accent),
+                ..container::Style::default()
+            }
+        }))
+        .on_glass(Part::ProfileModal, RADIUS)
 }
 
 /// The banner, the avatar over its lower edge and the action buttons under it on the
-/// right (`ProfileMediaHeader`).
+/// right (`ProfileMediaHeader`), in a modal `width` wide with the line `frame` around it.
 fn media_header<'a>(
     model: &ProfileModalModel,
     app: &App,
     media: &media::State,
     accent: Color,
-    inner: f32,
-    scale: f32,
+    frame: Border,
+    width: f32,
 ) -> Element<'a, Message> {
     let header = &model.header;
+    let inner = width - 2.0 * frame.width;
+    let scale = inner / VIEW_BOX_WIDTH;
     let banner_height = inner * BANNER_RATIO;
     let picture = header
         .banner
         .as_ref()
         .and_then(|banner| media.image(banner, Animate::Playing));
-    let banner = container(picture.map(|handle| {
-        image(handle)
-            .content_fit(ContentFit::Cover)
-            .width(Fill)
-            .height(Fill)
-    }))
-    .width(Fill)
-    .height(banner_height)
-    .clip(true)
-    .style(move |_: &Theme| container::Style {
-        background: Some(accent.into()),
-        border: border::rounded(border::top(RADIUS - BORDER)),
-        ..container::Style::default()
-    });
+    let banner = profile_popout::banner(picture, accent, frame, Size::new(inner, banner_height));
     let buttons = container(action_buttons(header, app))
         .height(HEADER_MIN * scale)
         .align_y(Center);
@@ -707,18 +699,23 @@ fn media_header<'a>(
     let source = media.avatar(&header.avatar, Animate::Playing);
     let presence = (!matches!(header.status, UserStatus::Offline | UserStatus::Invisible))
         .then(|| header.status.clone());
-    let disc = container(avatar::view_on(
+    let disc = container(avatar::view_part(
+        Part::ProfileModalAvatarImage,
         source,
         size,
         presence,
         crate::theme::view_color(|colors| colors.background_primary),
+        1.0,
     ))
     .padding(ring)
-    .style(move |theme: &Theme| container::Style {
-        background: Some(theme.colors().background_primary.into()),
-        border: border::rounded(size / 2.0 + ring),
-        ..container::Style::default()
-    });
+    .style(surface(Part::ProfileModalAvatar, move |theme: &Theme| {
+        let corner = avatar::corner_of(theme, Part::ProfileModalAvatarImage, size);
+        container::Style {
+            background: Some(theme.colors().background_primary.into()),
+            border: border::rounded(corner + ring),
+            ..container::Style::default()
+        }
+    }));
     let avatar_top = banner_height - (AVATAR / 2.0 + AVATAR_RING) * scale;
     let avatar_layer = column![
         space().height(avatar_top),

@@ -28,6 +28,10 @@
 //! account. A row shows the window here; the [`Client`](crate::Client) brings the account to
 //! the front or starts adding one.
 //!
+//! While the window wears the user's CSS theme the menu has "Turn off custom theme" before
+//! "Restart": the way out of a theme that leaves the client unusable. The settings turn it on
+//! again.
+//!
 //! The window's visibility is not this module's: the window rules (Task 9, [`super::window`])
 //! own it and every show / hide decision. The first row and the icon's click read
 //! [`WindowState::shown`](super::WindowState::shown), the rows ask for a change with
@@ -50,13 +54,8 @@ use crate::event::{CoreEvent, UserAction};
 use crate::update::{BuildInfo, UpdateAction, UpdateState, UpdateStatus};
 use crate::voice::camera::CameraAction;
 
-/// The product name the original's strings put in `{appName}`.
-#[cfg(not(feature = "preview"))]
-pub const APP_NAME: &str = "Flaxative";
-/// The Flaxative Preview's product name (`flaxative_platform::APP_DISPLAY_NAME`, multi-instance
-/// spec §13), so its tray reads apart from the daily build's (#1319).
-#[cfg(feature = "preview")]
-pub const APP_NAME: &str = "Flaxative Preview";
+/// The shared product display name for this build.
+pub use crate::APP_DISPLAY_NAME as APP_NAME;
 
 /// `desktop.tray.status*`, in the original's order (`D/DesktopTray.ts:458-463`).
 const STATUSES: [(UserStatus, &str); 4] = [
@@ -75,6 +74,9 @@ pub const ADD_AN_ACCOUNT: &str = "Add an account";
 /// The tray row that turns the camera off, while it is on (a native addition: Camera spec
 /// §12, §16 D9; the window can be closed to the tray with the camera live).
 pub const TURN_OFF_CAMERA: &str = "Turn off camera";
+
+/// The tray row that takes the user's CSS theme off, while the window wears it.
+pub const TURN_OFF_THEME: &str = "Turn off custom theme";
 
 /// What the tooltip ends with while the camera is on (Camera spec §13.3, §16 D9).
 pub const CAMERA_ON_SUFFIX: &str = " - Camera on";
@@ -231,8 +233,8 @@ fn separator(menu: &mut Vec<TrayItem>) {
     }
 }
 
-/// `buildTrayMenu` (`D/DesktopTray.ts:407-532`) without the row that does not apply, custom
-/// CSS (theme files and sharing, 18). "Accounts ▸" follows "Status" as in the original
+/// `buildTrayMenu` (`D/DesktopTray.ts:407-532`); of the original's custom CSS row only the half
+/// that turns it off ([`TURN_OFF_THEME`]). "Accounts ▸" follows "Status" as in the original
 /// (`D/DesktopTray.ts:467-470`), but it is shown also with one account and ends with "Add an
 /// account" (multi-instance spec §7).
 fn menu(
@@ -337,6 +339,10 @@ fn menu(
     }
     if machine.update.build().is_some() {
         menu.push(action("Copy build info", TrayAction::CopyBuildInfo));
+    }
+    if shell.custom_theme {
+        separator(&mut menu);
+        menu.push(action(TURN_OFF_THEME, TrayAction::TurnOffTheme));
     }
     separator(&mut menu);
     menu.push(action(format!("Restart {APP_NAME}"), TrayAction::Restart));
@@ -449,6 +455,11 @@ fn on_action(
         // The existing shutdown (spec §6).
         TrayAction::Quit => {
             effects.push(Effect::Window(WindowCommand::Quit));
+            Vec::new()
+        }
+        // The theme is the window's own; a hidden one stays hidden.
+        TrayAction::TurnOffTheme => {
+            effects.push(Effect::Window(WindowCommand::TurnOffTheme));
             Vec::new()
         }
         // "Accounts ▸" (multi-instance spec §7): the window is shown, as the original's
@@ -608,15 +619,15 @@ mod tests {
         let app = ready_with(|_| {});
         let model = tray_model(&ClientView::solo(&app)).expect("a tray");
         assert_eq!(Some(&model), app.machine.shell.tray_model.as_ref());
-        assert_eq!(model.tooltip, "Flaxative - Unread messages: 1");
+        assert_eq!(model.tooltip, "Aurora - Unread messages: 1");
         assert!(model.indicator);
         assert_eq!(model.appearance, TrayAppearance::Colored);
         let labels = labels(&model.menu);
-        assert_eq!(labels[..3], ["Hide Flaxative", "Open settings", "---"]);
+        assert_eq!(labels[..3], ["Hide Aurora", "Open settings", "---"]);
         assert_eq!(labels[3], "Status");
         assert_eq!(
             labels[labels.len() - 2..],
-            ["Restart Flaxative", "Quit Flaxative"]
+            ["Restart Aurora", "Quit Aurora"]
         );
 
         // Logged out: the same rows, no badge.
@@ -652,7 +663,7 @@ mod tests {
             assert_eq!(shell.badge, BadgeState::Dot);
             let model = shell.tray_model.clone().expect("a tray");
             assert!(model.indicator, "{view:?}");
-            assert_eq!(model.tooltip, "Flaxative - Unread messages");
+            assert_eq!(model.tooltip, "Aurora - Unread messages");
             // Sent: the view's machine held a store's own model, which lists one account
             // (plan Task 28: "Accounts ▸" lists the view's accounts).
             assert_eq!(model.accounts.len(), 2, "{view:?}");
@@ -876,7 +887,7 @@ mod tests {
         let first_app = ready_with(|_| {});
         let second_app = ready_with(|_| {});
         let one = tray_model(&ClientView::solo(&first_app)).expect("a tray");
-        assert_eq!(one.tooltip, "Flaxative - Unread messages: 1");
+        assert_eq!(one.tooltip, "Aurora - Unread messages: 1");
 
         let view = two(&first_app, &second_app);
         let mut shell = view.machine.shell.clone();
@@ -893,7 +904,7 @@ mod tests {
         assert_eq!(shell.badge, BadgeState::Count(2));
         let model = shell.tray_model.clone().expect("a tray");
         assert!(model.indicator);
-        assert_eq!(model.tooltip, "Flaxative - Unread messages: 2");
+        assert_eq!(model.tooltip, "Aurora - Unread messages: 2");
         assert!(
             effects.iter().any(
                 |effect| matches!(effect, Effect::Shell(ShellCommand::Tray(sent)) if *sent == model)

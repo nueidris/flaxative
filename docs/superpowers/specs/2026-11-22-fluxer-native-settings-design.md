@@ -117,7 +117,7 @@ another spelling. "Here" = built by this sub-project; a name = the follow-up of 
 | # | Deferred item | Source of the deferral | Goes to |
 |---|---|---|---|
 | D1 | Light theme | `crates/fluxer-ui/src/screens/settings/appearance.rs:29`; program overview row 7 | here |
-| D2 | Custom themes, custom CSS, the tray's "Turn on / off custom CSS", the Quick CSS editor window | `appearance.rs:29`; `crates/fluxer-core/src/shell/tray.rs:153`; `docs/parity/shell.md:48,70`; Desktop shell spec §3 row 12 | Theme files and sharing |
+| D2 | Custom themes, custom CSS, the tray's "Turn on / off custom CSS", the Quick CSS editor window | `appearance.rs:29`; `crates/fluxer-core/src/shell/tray.rs:153`; `docs/parity/shell.md:48,70`; Desktop shell spec §3 row 12 | one theme from a CSS file and the tray's "Turn off custom theme": here (§6.3); the rest: Theme files and sharing |
 | D3 | Theme links (`theme/…`) | `docs/parity/shell.md:87`; Desktop shell spec §3 row 41 | Theme files and sharing |
 | D4 | Gift links (`gift/<code>`) | same row | n/a |
 | D5 | Typed `UserSettings` | `crates/fluxer-proto/src/models/settings.rs:3`; Foundation plan line 109 | here |
@@ -371,6 +371,16 @@ the tray's kill switch, and the transparent window and custom title bar. This su
 builds the prerequisite (tokens chosen at run time, §6) and stops there: the file format
 is a product decision that deserves the owner's review by itself (§18 Q2).
 
+*Amended 2026-12-23, approved by Lara (co-owner): a theme file is the original's own CSS, not
+a subset of it. iced still has no selectors and no cascade, so Flaxative brings both: a
+bounded engine in `flaxative-core` (`theme_css`) parses the file, resolves the cascade,
+variables and conditions, and matches the selectors against a declared tree of the native
+parts, which carry the original's `data-flx` values and module class names. The result
+drives native styles and layout; there is no WebView. It is not arbitrary CSS: a rule for a
+part that is not declared is listed in a coverage report as unsupported. Importing a theme
+makes no request, a remote picture or video is downloaded only when the user asks for it (§6.3),
+and a theme stays on this machine (it is not written to the account's synced quick CSS).*
+
 **19 — Keyboard.** Rebinding all 108 commands with "Disable built-ins" and sync (#937),
 message keyboard mode and Shift+F10, the two Accessibility switches that depend on it, and
 screen-reader announcements. It is a focus model for message rows first and a settings
@@ -584,6 +594,28 @@ nor followed.
 The page is the original's swatch row with its five tooltips. Under it, in place of "Your
 themes" and the sections after it, one line: "Custom themes are not available in Flaxative
 yet." (new string; §18 Q2).
+
+*Amended 2026-12-24 (§4.2):* where the client can keep a theme, "Custom theme" takes that
+line's place: import a CSS file, turn it on and off, remove it, choose the files that stand in
+for its pictures and fonts, and read how many of its rules are drawn, approximated or not
+supported. The files are kept in the configuration directory's `themes`, never in the account.
+`--no-custom-theme` starts the client without it, and so does a start after one that did not
+finish with it; the page then only turns it off or removes it. The tray has "Turn off custom
+theme" while one is worn.
+
+A picture the theme links to has a "Download" button naming its host. A press makes one request
+and keeps the file like a chosen one; there is no standing permission. The request is HTTPS
+only, goes to a public address on the theme's own host, carries no cookie, token or referrer,
+and stops at 100 MiB. A video plays looped, muted and without an audio output, and stands still
+while the window is hidden or unfocused or motion is reduced. Of an animated GIF or WebP only
+the first frame is shown.
+
+The options a theme declares are controls under it; changing one never rewrites the imported
+file. `backdrop-filter: blur()` blurs what is behind a popup: the window's renderer draws its
+layers so far into a texture of the client's own, which is blurred and drawn under the popup.
+It takes iced's renderer as it is, and draws the window once more for each popup shown. Without
+a GPU the popup gets a denser background instead. Other filters, and a blur behind a part that
+is not a popup, are listed as not supported.
 
 ## 7. Message display, zoom, time
 
@@ -965,6 +997,8 @@ a window) is opt-in and runs only inside `tools/overlay-private-display.sh`.
 - **D6.** "Turn on automatically when OBS or XSplit is detected" is off by default.
 - **D7.** The Advanced tab is sections, not the original's searchable list.
 - **D8.** Custom themes are absent, with a sentence saying so, until sub-project 18.
+  *Amended 2026-12-24: sub-project 18 is approved with the CSS engine of §4.2, and the Themes
+  page imports a CSS file (§6.3); the sentence stays only where a theme cannot be kept.*
 - **D9.** The selection mode of Devices and Authorized apps (Shift+X) is check boxes.
 - **D10.** The password field accepts up to 256 characters (the server's limit), not 128.
 - **D11.** User names are not shortened by streaming privacy.
@@ -1026,6 +1060,8 @@ each row of §3.2 marked "later" that has none, one per follow-up sub-project of
   clients and the web editor's changes can be read. Alternatives: a TOML format of
   Flaxative's own (simpler to parse, works nowhere else); or pull a minimal "load one theme
   file" into this sub-project (two more tasks).
+  *Answered 2026-12-23 by Lara: neither the subset nor TOML. Real theme CSS, through the
+  bounded engine described in §4.2's amendment.*
 - **Q3 — Which themes.** Recommended: all five of the original. Alternative: Dark, Light
   and System only (Coal and Dark (legacy) cost one generator block each and no UI work).
 - **Q4 — Streaming privacy's automatic detection.** Recommended: built, off by default,

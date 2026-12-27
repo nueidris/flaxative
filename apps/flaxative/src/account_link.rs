@@ -656,7 +656,14 @@ impl AccountLink {
                 let _ = io.send(IoEvent::Api { key, epoch, event });
             })
         };
+        let profile_queued = matches!(
+            &req,
+            ApiRequest::FetchProfile { .. } | ApiRequest::FetchCachedProfile { .. }
+        )
+        .then(std::time::Instant::now);
         let job = async move {
+            let profile_started =
+                profile_queued.map(|queued| (queued.elapsed(), std::time::Instant::now()));
             let services = Services {
                 templates: templates.as_ref(),
                 media: &media,
@@ -667,7 +674,12 @@ impl AccountLink {
                 progress,
             };
             let personal = req.needs_personal_nameplates();
-            let event = match perform(&client, &services, id, req).await {
+            let result = perform(&client, &services, id, req).await;
+            if let Some((queued, started)) = profile_started {
+                tracing::debug!(?queued, request = ?started.elapsed(), ok = result.is_ok(),
+                    "profile fetch including retries");
+            }
+            let event = match result {
                 Ok(result) => CoreEvent::Api(result),
                 Err(error) => {
                     // The store's error is logged, not the transport's: a personal name banner
@@ -845,6 +857,7 @@ impl TestParts {
             crate::voice_rt::VoiceBackend::paced_null(room, host, control),
             sink,
             flaxative_video::FrameBus::new(),
+            None,
         );
         let shared = LinkShared {
             io,

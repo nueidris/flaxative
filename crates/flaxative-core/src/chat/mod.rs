@@ -17,20 +17,24 @@
 pub mod actions;
 pub mod announcements;
 pub mod attachment_actions;
+pub mod auth_tokens;
 pub mod autocomplete;
 pub mod channel_kinds;
 pub mod composer;
 pub mod content;
 pub mod dms;
 pub mod expressions;
+pub mod favorites;
 pub mod forums;
 pub mod known;
 pub mod links;
 pub mod media;
 pub mod navigation;
 pub mod pins;
+pub mod polls;
 pub mod port;
 pub mod reactions;
+mod saved;
 pub mod search;
 pub mod settings;
 pub mod state;
@@ -42,7 +46,9 @@ pub mod uploads;
 pub mod video;
 pub mod voice_note;
 
-use fluxer_proto::UserPrivate;
+use std::time::Duration;
+
+use fluxer_proto::{Timestamp, UserPrivate};
 
 use crate::app::App;
 use crate::channels::Channels;
@@ -57,11 +63,12 @@ use crate::ui::UiState;
 use crate::users::Users;
 
 pub use actions::{
-    ActionBlock, ActionsModel, BarItem, Confirm, Forwards, MenuGroup, MenuItem, MessageAction,
-    RelationshipConfirm, can_report_message, message_actions, message_link,
+    ActionBlock, ActionsModel, BarItem, Confirm, ForwardRequest, Forwards, MenuGroup, MenuItem,
+    MessageAction, RelationshipConfirm, can_report_message, message_actions, message_link,
 };
 pub use announcements::{Announcements, CrosspostCardModel, SourceCard};
 pub use attachment_actions::{AttachmentActions, SavedMediaDraft};
+pub use auth_tokens::{Held, forward_needs_token_warning, held_forward_is_current};
 pub use autocomplete::{
     AutocompleteItem, AutocompleteModel, AutocompleteSection, AutocompleteState, SectionKind,
     Trigger,
@@ -86,6 +93,10 @@ pub use links::{LinkWarning, Links};
 pub use media::{Lightbox, MediaPlayback, PlaybackRates, Playing};
 pub use navigation::{ChannelHistory, HistoryEntry, JumpTarget, Navigation};
 pub use pins::{Inbox, InboxRefusal, PINS_PAGE_SIZE, Pins, PinsList};
+pub use polls::{
+    PollAnswerModel, PollBlock, PollError, PollModel, PollPrivacy, PollResultModel, Polls, Voters,
+    poll_block, poll_model, poll_summary,
+};
 pub use port::{
     ArchivedBefore, ArchivedKind, AutocompleteAction, BrowserTab, ClipboardWrite, CopyWhat,
     EmojiRef, FileDialog, FilePurpose, FileRef, FileSource, FilesPicked, ForumAction,
@@ -128,6 +139,7 @@ pub(crate) struct ChatCtx<'a> {
     /// This `SendDraft` was sent by the Foundation path (`ui.drafts` had text), so the
     /// composer leaves it alone.
     pub legacy_send: bool,
+    pub now: Timestamp,
     pub me: &'a UserPrivate,
     pub session: &'a Session,
     pub guilds: &'a Guilds,
@@ -154,6 +166,8 @@ pub(crate) struct ChatCtx<'a> {
     pub voice_capture: crate::voice::port::CaptureConfig,
     /// Another account's voice message recorder runs (one recorder app-wide, spec §5.6).
     pub voice_note_busy: bool,
+    /// The store's clock on its monotonic count.
+    pub monotonic_now: Duration,
 }
 
 impl<'a> ChatCtx<'a> {
@@ -161,6 +175,7 @@ impl<'a> ChatCtx<'a> {
     pub(crate) fn of(app: &'a App) -> Option<Self> {
         Some(Self {
             legacy_send: false,
+            now: app.notif_settings.now(),
             me: app.session.user()?,
             session: &app.session,
             guilds: &app.guilds,
@@ -177,6 +192,7 @@ impl<'a> ChatCtx<'a> {
             tts_command: crate::selectors::settings_pages::accessibility(app).enable_tts_command,
             voice_capture: crate::voice::settings::capture_config(app),
             voice_note_busy: app.machine.voice.voice_note_busy && !app.chat.voice_note.busy(),
+            monotonic_now: app.notif_settings.monotonic(),
         })
     }
 }
@@ -193,15 +209,28 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
-    chat.composer
-        .reduce(event, &env, &mut chat.confirm, effects);
+    chat.composer.reduce(
+        event,
+        &env,
+        &mut chat.confirm,
+        &mut chat.thread_admin.toast,
+        effects,
+    );
     // Before the uploads: a voice message's job joins the ones started by this event.
     chat.voice_note
         .reduce(event, ctx, &mut chat.composer, effects);
     chat.uploads
         .reduce(&mut chat.composer, event, &env, &mut chat.confirm, effects);
     chat.reactions.reduce(event, ctx, effects);
+    chat.polls.reduce(
+        event,
+        ctx,
+        &mut chat.confirm,
+        &mut chat.thread_admin.toast,
+        effects,
+    );
     chat.expressions
         .reduce(event, ctx, &mut chat.composer, &chat.settings, effects);
     let listed = known::Listed::new(&chat.pins, &chat.search, &chat.inbox);
@@ -225,7 +254,8 @@ pub(crate) fn reduce(
     );
     chat.text_previews.reduce(event, effects);
     chat.pins.reduce(event, ctx, effects);
-    chat.inbox.reduce(event, ctx, effects);
+    chat.inbox
+        .reduce(event, ctx, &mut chat.thread_admin.toast, effects);
     chat.nav.reduce(event, ctx, effects);
     chat.search.reduce(event, ctx, effects);
     chat.threads.reduce(event, ctx, effects);
@@ -233,6 +263,7 @@ pub(crate) fn reduce(
         ctx,
         expressions: &chat.expressions,
         settings: &chat.settings,
+        threads: &chat.threads,
     };
     let forum_env = forums::ForumEnv {
         composer: &env,
@@ -243,6 +274,7 @@ pub(crate) fn reduce(
         &forum_env,
         &mut chat.composer,
         &mut chat.uploads,
+        &mut chat.confirm,
         effects,
     );
     chat.announcements

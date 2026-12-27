@@ -17,7 +17,7 @@ use flaxative_platform::images::{
     NAMEPLATE_MAX_BYTES, NAMEPLATE_STILL_MAX_BYTES,
 };
 use flaxative_platform::media_source::MediaHttp;
-use flaxative_ui::images::{ImageLoader, LoadedImage, RestrictedBytes, RestrictedKind};
+use flaxative_ui::images::{ImageLoader, LoadedImage, Picture, RestrictedBytes, RestrictedKind};
 use fluxer_devserver::images::{FRAME_DELAY_MS, Kind, animated_webp, frames};
 use image::{ImageFormat, Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
@@ -417,6 +417,36 @@ async fn animated_banner_decodes_to_its_frames() {
         panic!("expected an animation");
     };
     assert_eq!(decoded.len(), frames.len());
+}
+
+#[tokio::test]
+async fn restricted_animation_shares_one_decoded_owner_until_last_handle_is_dropped() {
+    let media = MockServer::start().await;
+    let route = "/media/nameplates/7/a_shared.webp";
+    let originals = frames(Kind::Banner, "nameplate/shared", true);
+    serve(&media, route, animated_webp(&originals, FRAME_DELAY_MS).expect("animated webp"), "image/webp", 1).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (cache, _http) = cache_for(&dir, &media);
+    let url = url(&media, route);
+    let kind = RestrictedKind::NameplateAnimated;
+    let RestrictedBytes::Image(first) = cache.load_restricted_shared(url.clone(), kind).await.expect("first restricted animation") else {
+        panic!("font where a banner was expected");
+    };
+    let RestrictedBytes::Image(second) = cache.load_restricted_shared(url.clone(), kind).await.expect("cached restricted animation") else {
+        panic!("font where a banner was expected");
+    };
+    assert!(Arc::ptr_eq(&first, &second), "both loads share one allocation");
+    let LoadedImage::Animated(decoded) = first.as_ref() else { panic!("animated fixture") };
+    assert_eq!(decoded.len(), originals.len());
+    let owner = Arc::downgrade(&first);
+    let picture = Picture::from_shared_loaded(second);
+    assert!(picture.is_animated());
+    cache.forget(&url);
+    assert!(!cache.is_restricted_in_memory(&url, kind));
+    drop(first);
+    assert!(owner.upgrade().is_some(), "UI frame handles keep the shared pixels alive");
+    drop(picture);
+    assert!(owner.upgrade().is_none(), "no duplicate or retained owner after forget and UI drop");
 }
 
 #[tokio::test]

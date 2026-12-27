@@ -131,6 +131,10 @@ impl fmt::Debug for WindowRef {
 pub trait WindowHost: Send + Sync {
     /// The window opened; `window` is valid until [`WindowHost::closed`].
     fn opened(&self, window: WindowRef);
+    /// Windows may need its actual placement captured before toolkit fullscreen.
+    fn before_fullscreen(&self) {}
+    /// Correct platform-specific fullscreen bounds after the toolkit mode transition.
+    fn after_fullscreen(&self, _fullscreen: bool) {}
     /// The window is about to close (or the client to quit): the last `WindowRef` is gone.
     fn closed(&self);
 }
@@ -405,6 +409,9 @@ impl Lifecycle {
             // Minimising takes the focus away (and Windows reports no resize for it on
             // every version): ask.
             window::Event::Unfocused => vec![WindowOp::QueryState(id)],
+            // Restoring a minimised window can take focus without a resize. Query the
+            // actual state so visibility-gated render subscriptions resume promptly.
+            window::Event::Focused if self.minimized => vec![WindowOp::QueryState(id)],
             _ => Vec::new(),
         }
     }
@@ -553,6 +560,8 @@ impl Lifecycle {
                 .map(|id| vec![WindowOp::Attention(id, false)])
                 .unwrap_or_default(),
             WindowCommand::Quit => self.quit(),
+            // The app shell's, which has the theme.
+            WindowCommand::TurnOffTheme => Vec::new(),
         }
     }
 
@@ -662,6 +671,8 @@ impl Lifecycle {
         if self.fullscreen == fullscreen {
             return Vec::new();
         }
+        // Do not persist a late fullscreen resize as the restored window geometry.
+        self.pending_size = None;
         self.fullscreen = fullscreen;
         let mut ops = Vec::new();
         if let Some(id) = self.window().filter(|_| !self.hidden) {

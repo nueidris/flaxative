@@ -158,18 +158,26 @@ fn user_scope(action: &UserAction) -> Scope {
             SettingsAction::Local(_) | SettingsAction::Appearance(_) => Scope::Machine,
             SettingsAction::Write(_)
             | SettingsAction::WritePrefs(_)
+            | SettingsAction::EditFavoriteChannel(_)
+            | SettingsAction::EditFavoriteCategory(_)
+            | SettingsAction::SetFavoriteCategoryCollapsed(_)
+            | SettingsAction::MoveFavoriteChannel(_)
+            | SettingsAction::ReorderFavoriteChannel(_)
+            | SettingsAction::SetFavoriteHideMutedChannels(_)
             | SettingsAction::Privacy(_)
             | SettingsAction::DataRequest(_)
             | SettingsAction::Account(_)
             | SettingsAction::Security(_)
             | SettingsAction::Streamer(_)
-            | SettingsAction::CopyVoiceDiagnostics => Scope::Account,
+            | SettingsAction::CopyVoiceDiagnostics
+            | SettingsAction::EditSyncedKeybind(_) => Scope::Account,
         },
         UserAction::Shell(shell) => match shell {
             ShellAction::Keybind(_) | ShellAction::NotificationPrefs(_) => Scope::Machine,
             ShellAction::SetSetting(_)
             | ShellAction::Tray(_)
             | ShellAction::Window(_)
+            | ShellAction::CustomTheme(_)
             | ShellAction::Link(_)
             | ShellAction::Task(_)
             | ShellAction::SystemShortcuts(_) => Scope::Account,
@@ -264,6 +272,8 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::SaveEdit(..)
         | UserAction::CancelEdit(..)
         | UserAction::ConfirmEveryone(..)
+        | UserAction::ConfirmAuthToken
+        | UserAction::ConfirmReplyMention
         | UserAction::AddFiles { .. }
         | UserAction::OpenFileDialog(..)
         | UserAction::RemoveAttachment { .. }
@@ -279,6 +289,12 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::OpenReactors { .. }
         | UserAction::LoadMoreReactors
         | UserAction::OpenReactionTooltip { .. }
+        | UserAction::SendPoll { .. }
+        | UserAction::VotePoll { .. }
+        | UserAction::EndPoll { .. }
+        | UserAction::OpenPollVoters { .. }
+        | UserAction::LoadMorePollVoters
+        | UserAction::ClosePollVoters
         | UserAction::PickEmoji { .. }
         | UserAction::PickSticker { .. }
         | UserAction::PickMeme { .. }
@@ -296,6 +312,7 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::MarkUnread { .. }
         | UserAction::CopyMessage(..)
         | UserAction::ToggleBookmark { .. }
+        | UserAction::RefreshBookmark { .. }
         | UserAction::Forward { .. }
         | UserAction::JumpToMessage { .. }
         | UserAction::JumpToPresent(..)
@@ -311,6 +328,7 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::CloseThread
         | UserAction::CreateThread { .. }
         | UserAction::SetThreadStarterFiles { .. }
+        | UserAction::Favorites(..)
         | UserAction::LoadMoreInbox
         | UserAction::RemoveRecentMention(..)
         | UserAction::CreateDm { .. }
@@ -389,6 +407,7 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::CloseRecordDebug
         | UserAction::CopyChannelLink(..)
         | UserAction::CopyLinkChannelUrl(..)
+        | UserAction::CopyEmojiUrl(..)
         | UserAction::OpenNotificationSettings { .. }
         | UserAction::OpenFollowChannel { .. }
         | UserAction::ToggleCategory { .. }
@@ -450,6 +469,27 @@ mod tests {
 
     use super::*;
     use crate::ids::TimerId;
+
+    #[test]
+    fn favorite_reorder_is_account_scoped() {
+        let event = CoreEvent::User(UserAction::Settings(
+            crate::settings::SettingsAction::ReorderFavoriteChannel(
+                fluxer_proto::prefs::FavoriteChannelReorderEdit {
+                    channel_id: "channel".into(),
+                    guild_id: "guild".into(),
+                    category_id: Some("work".into()),
+                    before_channel_id: None,
+                },
+            ),
+        ));
+        assert_eq!(scope(&event), Scope::Account);
+        assert_eq!(
+            scope(&CoreEvent::User(UserAction::Settings(
+                crate::settings::SettingsAction::SetFavoriteHideMutedChannels(true),
+            ))),
+            Scope::Account
+        );
+    }
 
     #[test]
     fn effects_of_an_accounts_runtime_carry_its_key() {

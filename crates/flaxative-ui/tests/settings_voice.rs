@@ -134,7 +134,6 @@ fn custom_mode_reveals_extra_controls() {
         "the slider hides while automatic"
     );
     assert_eq!(extra.noise_suppression, NoiseSuppressionBackend::Rnnoise);
-    assert!(extra.echo_cancellation);
     assert!(!extra.stereo_microphone);
     assert_eq!(custom.auto_gain, Some(true));
 
@@ -161,6 +160,53 @@ fn custom_mode_reveals_extra_controls() {
     let mut harness = Harness::new();
     let frame = harness.frame(settings::view(&app));
     harness.draw(&frame, Point::ORIGIN, "settings_voice_custom");
+}
+
+/// Nothing cancels echo yet (#90): the row says so and its switch does nothing, while the
+/// switch of the row above it works.
+#[test]
+fn echo_cancellation_is_shown_as_unavailable() {
+    let mut app = app();
+    act(
+        &mut app,
+        VoiceMessage::Set(VoiceSettingChange::ProcessingMode(
+            VoiceProcessingMode::Custom,
+        )),
+    );
+    let model = page(&app).processing;
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(processing::view(&model));
+    let placed = harness.placed(&mut frame);
+    let row = |label: &str| {
+        placed
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, bounds)| *bounds)
+            .unwrap_or_else(|| panic!("no {label:?} in {placed:?}"))
+    };
+    let (stereo, stereo_help) = (
+        row(processing::STEREO_MICROPHONE),
+        row(processing::STEREO_MICROPHONE_DESCRIPTION),
+    );
+    let (echo, echo_help) = (
+        row(processing::ECHO_CANCELLATION),
+        row(processing::ECHO_CANCELLATION_UNAVAILABLE),
+    );
+    // Inside the card's 16 px padding, level with the middle of the row.
+    let x = harness.size().width - 16.0 - 20.0;
+    let middle = |top: iced::Rectangle, bottom: iced::Rectangle| {
+        Point::new(x, f32::midpoint(top.y, bottom.y + bottom.height))
+    };
+
+    let published = harness.click(&mut frame, middle(stereo, stereo_help), mouse::Button::Left);
+    assert_eq!(
+        published,
+        [VoiceMessage::Set(VoiceSettingChange::StereoMicrophone(
+            Some(true)
+        ))]
+    );
+    let published = harness.click(&mut frame, middle(echo, echo_help), mouse::Button::Left);
+    assert!(published.is_empty(), "{published:?}");
 }
 
 /// #868: DeepFilterNet is the client's own. The notice under the choice follows what the

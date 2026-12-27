@@ -45,7 +45,7 @@ use iced::{
     Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse,
 };
 
-use crate::theme::Theme;
+use crate::theme::{Theme, user_fonts};
 use crate::widgets::text_selection::{self, Gesture, Leaf, Release, TextPos};
 
 type Renderer = iced::Renderer;
@@ -897,6 +897,7 @@ impl<'a, Message> InlineFlow<'a, Message> {
 
     fn key(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        user_fonts::generation().hash(&mut hasher);
         self.line_height.to_bits().hash(&mut hasher);
         self.size.to_bits().hash(&mut hasher);
         for shape in self.shapes() {
@@ -1170,7 +1171,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for InlineFlow<'_, Message
                             width: bounds.width,
                             height,
                         },
-                        border: Border::default().rounded(pill.radius),
+                        border: Border::default().rounded(theme.corner(pill.radius)),
                         ..Quad::default()
                     },
                     pill.color,

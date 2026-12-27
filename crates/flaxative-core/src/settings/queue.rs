@@ -28,6 +28,8 @@
 //!   the snapshot and one base. Each such write has a ticket; how it ended (taken, or
 //!   refused for good) is [`SettingsQueue::take_picker_outcomes`], for the expressions to
 //!   keep or roll back their change.
+//! - A change of a synced shortcut ([`KeybindEdit`]) names one record of the account's list.
+//!   It is made on the newest snapshot; when that no longer has the record, it is dropped.
 //!
 //! Requests: [`ApiRequest::WriteUserSettings`] (answered by
 //! [`ApiResult::UserSettingsWritten`] with the same `seq`) and
@@ -43,7 +45,11 @@ use std::fmt;
 use std::time::Duration;
 
 use fluxer_proto::models::UserSettingsPatch;
-use fluxer_proto::prefs::{DmMessagePreviewMode, FavoriteGifEntry, SyncedPreferences, UsageStat};
+use fluxer_proto::prefs::{
+    ChannelTypingMode, DmMessagePreviewMode, FavoriteCategoryCollapse, FavoriteCategoryEdit,
+    FavoriteChannelCategoryEdit, FavoriteChannelEdit, FavoriteChannelReorderEdit,
+    FavoriteGifEntry, FavoritesState, KeybindEdit, SyncedPreferences, UsageStat,
+};
 use fluxer_proto::{GatewayEvent, UserSettings};
 
 use super::SettingsAction;
@@ -84,6 +90,7 @@ pub enum PrefsMember {
     MessageGroupSpacing,
     FontSize,
     ShowUserAvatarsInCompactMode,
+    ChannelTypingIndicatorMode,
     VoiceChannelJoinRequiresDoubleClick,
     DmMessagePreviewMode,
     ShowFadedUnreadOnMutedChannels,
@@ -116,6 +123,7 @@ pub enum PrefsChange {
     MessageGroupSpacing(f64),
     FontSize(f64),
     ShowUserAvatarsInCompactMode(bool),
+    ChannelTypingIndicatorMode(ChannelTypingMode),
     VoiceChannelJoinRequiresDoubleClick(bool),
     DmMessagePreviewMode(DmMessagePreviewMode),
     ShowFadedUnreadOnMutedChannels(bool),
@@ -154,6 +162,7 @@ impl PrefsChange {
             Self::MessageGroupSpacing(_) => PrefsMember::MessageGroupSpacing,
             Self::FontSize(_) => PrefsMember::FontSize,
             Self::ShowUserAvatarsInCompactMode(_) => PrefsMember::ShowUserAvatarsInCompactMode,
+            Self::ChannelTypingIndicatorMode(_) => PrefsMember::ChannelTypingIndicatorMode,
             Self::VoiceChannelJoinRequiresDoubleClick(_) => {
                 PrefsMember::VoiceChannelJoinRequiresDoubleClick
             }
@@ -188,6 +197,7 @@ impl PrefsChange {
             Self::MessageGroupSpacing(v) => a.message_group_spacing = Some(v),
             Self::FontSize(v) => a.font_size = Some(v),
             Self::ShowUserAvatarsInCompactMode(v) => a.show_user_avatars_in_compact_mode = Some(v),
+            Self::ChannelTypingIndicatorMode(v) => a.channel_typing_indicator_mode = v.into(),
             Self::VoiceChannelJoinRequiresDoubleClick(v) => {
                 a.voice_channel_join_requires_double_click = Some(v);
             }
@@ -304,6 +314,35 @@ pub struct PickerOutcome {
     pub accepted: bool,
 }
 
+/// Ordered operations on field 40. Membership and category edits must replay in the
+/// order they happened, including when a conflict fetch supplies a newer snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FavoriteEdit {
+    Membership(FavoriteChannelEdit),
+    Category(FavoriteCategoryEdit),
+    Collapse(FavoriteCategoryCollapse),
+    Move(FavoriteChannelCategoryEdit),
+    ReorderChannel(FavoriteChannelReorderEdit),
+    HideMutedChannels(bool),
+}
+
+impl FavoriteEdit {
+    fn apply(&self, favorites: &mut FavoritesState) -> bool {
+        match self {
+            Self::Membership(edit) => favorites.apply_channel(edit),
+            Self::Category(edit) => favorites.apply_category(edit),
+            Self::Collapse(edit) => favorites.apply_category_collapse(edit),
+            Self::Move(edit) => favorites.apply_channel_category(edit),
+            Self::ReorderChannel(edit) => favorites.reorder_channel(edit),
+            Self::HideMutedChannels(hide) => {
+                let changed = favorites.hide_muted_channels != *hide;
+                favorites.hide_muted_channels = *hide;
+                changed
+            }
+        }
+    }
+}
+
 /// Changes not sent yet, or on their way: the members of a patch and the synced members.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Batch {
@@ -314,18 +353,20 @@ struct Batch {
     picker: PickerParts,
     /// The tickets of the picker writes this batch carries.
     tickets: Vec<u64>,
+    /// At most one change per synced shortcut.
+    keybinds: Vec<KeybindEdit>,
+    /// Ordered account-scoped Favorite changes, never a full stale snapshot.
+    favorite_edits: Vec<FavoriteEdit>,
 }
 
 impl Batch {
     fn is_empty(&self) -> bool {
-        self.patch == UserSettingsPatch::default()
-            && self.prefs.is_empty()
-            && self.picker.is_empty()
+        self.patch == UserSettingsPatch::default() && !self.writes_prefs()
     }
 
     /// Whether the batch writes the synced preferences.
     fn writes_prefs(&self) -> bool {
-        !self.prefs.is_empty() || !self.picker.is_empty()
+        !self.prefs.is_empty() || !self.picker.is_empty() || !self.keybinds.is_empty() || !self.favorite_edits.is_empty()
     }
 
     /// Takes `later` in: its members replace this batch's, member by member.
@@ -336,6 +377,10 @@ impl Batch {
         }
         self.picker.merge(&later.picker);
         self.tickets.extend_from_slice(&later.tickets);
+        for edit in &later.keybinds {
+            self.push_keybind(edit);
+        }
+        self.favorite_edits.extend_from_slice(&later.favorite_edits);
     }
 
     /// Writes the synced members into a snapshot.
@@ -344,11 +389,30 @@ impl Batch {
         for change in &self.prefs {
             change.apply_to(prefs);
         }
+        for edit in &self.keybinds {
+            prefs.keybinds.apply(edit);
+        }
+        for edit in &self.favorite_edits {
+            edit.apply(&mut prefs.favorites);
+        }
     }
 
     fn push_pref(&mut self, change: PrefsChange) {
         self.prefs.retain(|known| known.member() != change.member());
         self.prefs.push(change);
+    }
+
+    fn push_keybind(&mut self, edit: &KeybindEdit) {
+        let Some(known) = self.keybinds.iter_mut().find(|known| known.id == edit.id) else {
+            self.keybinds.push(edit.clone());
+            return;
+        };
+        if edit.enabled.is_some() {
+            known.enabled = edit.enabled;
+        }
+        if edit.combo.is_some() {
+            known.combo.clone_from(&edit.combo);
+        }
     }
 }
 
@@ -450,6 +514,31 @@ impl SettingsQueue {
         self.pump(effects);
     }
 
+    /// Queues a change of one synced shortcut, if it changes what is shown.
+    fn change_keybind(&mut self, edit: &KeybindEdit, effects: &mut Effects<'_>) {
+        let changes = self
+            .view_prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.keybinds.clone().apply(edit));
+        if changes {
+            self.pending.push_keybind(edit);
+            self.rebuild();
+            self.pump(effects);
+        }
+    }
+
+    fn change_favorite(&mut self, edit: FavoriteEdit, effects: &mut Effects<'_>) {
+        let changes = self
+            .view_prefs
+            .as_ref()
+            .is_some_and(|prefs| edit.apply(&mut prefs.favorites.clone()));
+        if changes {
+            self.pending.favorite_edits.push(edit);
+            self.rebuild();
+            self.pump(effects);
+        }
+    }
+
     /// Queues a write of the pickers' parts (#1212) under `ticket`; how it ends comes out of
     /// [`take_picker_outcomes`](Self::take_picker_outcomes).
     pub(crate) fn change_picker(
@@ -494,6 +583,33 @@ impl SettingsQueue {
             }
             CoreEvent::User(UserAction::Settings(SettingsAction::WritePrefs(changes))) => {
                 self.change_prefs(changes, effects);
+            }
+            CoreEvent::User(UserAction::Settings(SettingsAction::EditFavoriteChannel(edit))) => {
+                self.change_favorite(FavoriteEdit::Membership(edit.clone()), effects);
+            }
+            CoreEvent::User(UserAction::Settings(SettingsAction::EditFavoriteCategory(edit))) => {
+                self.change_favorite(FavoriteEdit::Category(edit.clone()), effects);
+            }
+            CoreEvent::User(UserAction::Settings(
+                SettingsAction::SetFavoriteCategoryCollapsed(edit),
+            )) => {
+                self.change_favorite(FavoriteEdit::Collapse(edit.clone()), effects);
+            }
+            CoreEvent::User(UserAction::Settings(SettingsAction::MoveFavoriteChannel(edit))) => {
+                self.change_favorite(FavoriteEdit::Move(edit.clone()), effects);
+            }
+            CoreEvent::User(UserAction::Settings(
+                SettingsAction::ReorderFavoriteChannel(edit),
+            )) => {
+                self.change_favorite(FavoriteEdit::ReorderChannel(edit.clone()), effects);
+            }
+            CoreEvent::User(UserAction::Settings(
+                SettingsAction::SetFavoriteHideMutedChannels(hide),
+            )) => {
+                self.change_favorite(FavoriteEdit::HideMutedChannels(*hide), effects);
+            }
+            CoreEvent::User(UserAction::Settings(SettingsAction::EditSyncedKeybind(edit))) => {
+                self.change_keybind(edit, effects);
             }
             CoreEvent::Gateway(GatewayEvent::Ready(ready)) => {
                 self.take_server(&ready.user_settings);
@@ -656,22 +772,29 @@ impl SettingsQueue {
         if batch.writes_prefs() {
             match server.synced_prefs() {
                 Ok(snapshot) => {
-                    let mut next = snapshot.clone();
-                    batch.apply_prefs(&mut next);
-                    patch.synced_preferences = Some(wire_snapshot(next.encode()));
-                    base = server
-                        .has_synced_preferences()
-                        .then(|| PrefsBase(snapshot.to_bytes()));
+                    let mut keybinds = snapshot.keybinds.clone();
+                    batch.keybinds.retain(|edit| keybinds.apply(edit));
+                    if batch.writes_prefs() {
+                        let mut next = snapshot.clone();
+                        batch.apply_prefs(&mut next);
+                        patch.synced_preferences = Some(wire_snapshot(next.encode()));
+                        base = server
+                            .has_synced_preferences()
+                            .then(|| PrefsBase(snapshot.to_bytes()));
+                    }
                 }
                 // No synced write on a snapshot that cannot be read: those changes wait.
                 Err(_) => {
                     self.pending.prefs = std::mem::take(&mut batch.prefs);
                     self.pending.picker = std::mem::take(&mut batch.picker);
                     self.pending.tickets = std::mem::take(&mut batch.tickets);
+                    self.pending.keybinds = std::mem::take(&mut batch.keybinds);
+                    self.pending.favorite_edits = std::mem::take(&mut batch.favorite_edits);
                 }
             }
         }
         if batch.is_empty() {
+            self.conflicts = 0;
             return;
         }
         self.seq += 1;
@@ -1241,6 +1364,280 @@ mod tests {
             h.queue.prefs().map(|prefs| prefs.sanitize_urls),
             Some(false)
         );
+    }
+
+    /// `keybinds` (111): "a", enabled, with an unknown field; "b", unassigned, on a gamepad.
+    const KEYBINDS: &[u8] =
+        b"\xFA\x06\x12\x0A\x07\x0A\x01a\x20\x01\x78\x07\x0A\x07\x0A\x01b\x1A\x02\x68\x03";
+    /// [`KEYBINDS`] with "a" disabled.
+    const A_DISABLED: &[u8] =
+        b"\xFA\x06\x10\x0A\x05\x0A\x01a\x78\x07\x0A\x07\x0A\x01b\x1A\x02\x68\x03";
+    /// [`KEYBINDS`] after another device removed "a".
+    const A_REMOVED: &[u8] = b"\xFA\x06\x09\x0A\x07\x0A\x01b\x1A\x02\x68\x03";
+
+    fn with_keybinds(skin_tone: &str, keybinds: &[u8]) -> UserSettings {
+        let mut raw = SyncedPreferences::decode(&snapshot(skin_tone))
+            .expect("decodes")
+            .to_bytes();
+        raw.extend_from_slice(keybinds);
+        let prefs = SyncedPreferences::from_bytes(raw).expect("decodes");
+        settings(json!({"synced_preferences": prefs.encode()}))
+    }
+
+    fn enable_keybind(id: &str, enabled: bool) -> SettingsAction {
+        SettingsAction::EditSyncedKeybind(Box::new(KeybindEdit {
+            id: id.to_owned(),
+            enabled: Some(enabled),
+            combo: None,
+        }))
+    }
+
+    fn written(sent: &Sent) -> SyncedPreferences {
+        let encoded = sent.patch.synced_preferences.clone().flatten();
+        SyncedPreferences::decode(&encoded.expect("a snapshot")).expect("decodes")
+    }
+
+    fn conflict() -> CoreError {
+        CoreError::Http {
+            status: 409,
+            code: Some(SYNCED_PREFERENCES_CONFLICT.to_owned()),
+            message: "conflict".to_owned(),
+        }
+    }
+
+    fn favorite(channel: &str, desired: bool) -> SettingsAction {
+        SettingsAction::EditFavoriteChannel(FavoriteChannelEdit {
+            channel_id: channel.to_owned(),
+            guild_id: "guild-1".to_owned(),
+            favorite: desired,
+        })
+    }
+
+    #[test]
+    fn favorite_membership_rebases_and_refusal_preserves_other_fields() {
+        let mut h = Harness::new(with_keybinds("1", KEYBINDS));
+        h.act(favorite("channel-1", true));
+        let first = written(&h.sent[0]);
+        assert_eq!(first.favorites.channels.len(), 1);
+        assert!(first.to_bytes().ends_with(KEYBINDS));
+        assert_eq!(first.skin_tone, "1");
+        // Another device added a distinct favorite while our edit was in flight.
+        let mut remote = SyncedPreferences::from_bytes(KEYBINDS.to_vec()).expect("snapshot");
+        remote.skin_tone = "2".into();
+        remote.favorites.apply_channel(&FavoriteChannelEdit {
+            channel_id: "remote-2".into(), guild_id: "guild-1".into(), favorite: true,
+        });
+        h.event(&CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+            settings(json!({"synced_preferences": remote.encode()})),
+        )));
+        let shown = h.queue.prefs().expect("snapshot");
+        assert_eq!(shown.favorites.channels.len(), 2);
+        assert_eq!(shown.skin_tone, "2");
+        h.refuse_last(refusal("INVALID_FORM_BODY", "rejected"));
+        assert_eq!(h.queue.prefs().map(|prefs| &prefs.favorites), Some(&remote.favorites));
+        assert_eq!(h.queue.prefs().map(|prefs| &prefs.keybinds), Some(&remote.keybinds));
+    }
+
+    #[test]
+    fn favorite_category_operations_replay_in_order_with_membership() {
+        let mut prefs = SyncedPreferences::from_bytes(KEYBINDS.to_vec()).expect("snapshot");
+        let membership = FavoriteChannelEdit {
+            channel_id: "channel".into(),
+            guild_id: "guild".into(),
+            favorite: true,
+        };
+        let category = FavoriteCategoryEdit::Upsert {
+            category_id: "category".into(),
+            name: Some("Work".into()),
+            position: None,
+        };
+        let movement = FavoriteChannelCategoryEdit {
+            channel_id: "channel".into(),
+            guild_id: "guild".into(),
+            category_id: Some("category".into()),
+        };
+        let mut first = Batch {
+            favorite_edits: vec![
+                FavoriteEdit::Membership(membership.clone()),
+                FavoriteEdit::Category(category),
+            ],
+            ..Batch::default()
+        };
+        let second = Batch {
+            favorite_edits: vec![
+                FavoriteEdit::Move(movement.clone()),
+                FavoriteEdit::Membership(FavoriteChannelEdit {
+                    favorite: false,
+                    ..membership.clone()
+                }),
+                FavoriteEdit::Membership(membership),
+                FavoriteEdit::Collapse(FavoriteCategoryCollapse {
+                    category_id: "category".into(),
+                    collapsed: true,
+                }),
+            ],
+            ..Batch::default()
+        };
+        first.merge(&second);
+        first.apply_prefs(&mut prefs);
+        assert_eq!(prefs.favorites.channels.len(), 1);
+        assert!(
+            prefs.favorites.channels[0].parent_id.is_none(),
+            "remove/re-add must not replay stale move after membership"
+        );
+        assert_eq!(prefs.favorites.collapsed_category_ids, ["category"]);
+        assert!(prefs.to_bytes().ends_with(KEYBINDS));
+    }
+
+    #[test]
+    fn favorite_reorder_replays_against_remote_channels_after_conflict() {
+        use fluxer_proto::prefs::{FavoriteCategory, FavoriteChannel, FavoriteChannelReorderEdit};
+
+        let mut initial = SyncedPreferences::default();
+        initial.favorites.categories.push(FavoriteCategory {
+            id: "work".into(),
+            name: "Work".into(),
+            position: 0,
+            ..FavoriteCategory::default()
+        });
+        initial.favorites.channels = ["a", "b", "c"]
+            .into_iter()
+            .enumerate()
+            .map(|(position, channel_id)| FavoriteChannel {
+                channel_id: channel_id.into(),
+                guild_id: "guild".into(),
+                parent_id: Some("work".into()),
+                position: i32::try_from(position).expect("three channels"),
+                ..FavoriteChannel::default()
+            })
+            .collect();
+        let mut h = Harness::new(settings(json!({"synced_preferences": initial.encode()})));
+        h.act(SettingsAction::ReorderFavoriteChannel(FavoriteChannelReorderEdit {
+            channel_id: "c".into(),
+            guild_id: "guild".into(),
+            category_id: Some("work".into()),
+            before_channel_id: Some("a".into()),
+        }));
+        assert_eq!(
+            h.queue
+                .prefs()
+                .unwrap()
+                .favorites
+                .channels
+                .iter()
+                .map(|channel| channel.channel_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+
+        h.refuse_last(CoreError::Http {
+            status: 409,
+            code: Some(SYNCED_PREFERENCES_CONFLICT.to_owned()),
+            message: "conflict".to_owned(),
+        });
+        let mut remote = initial;
+        remote.favorites.channels.push(FavoriteChannel {
+            channel_id: "remote".into(),
+            guild_id: "remote-guild".into(),
+            parent_id: Some("work".into()),
+            position: 3,
+            ..FavoriteChannel::default()
+        });
+        h.event(&CoreEvent::Api(ApiResult::UserSettingsFetched(Box::new(settings(
+            json!({"synced_preferences": remote.encode()}),
+        )))));
+        h.advance(500);
+        let written = written(h.sent.last().expect("rebased write"));
+        assert_eq!(
+            written
+                .favorites
+                .channels
+                .iter()
+                .map(|channel| channel.channel_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b", "remote"]
+        );
+        assert_eq!(
+            written
+                .favorites
+                .channels
+                .iter()
+                .map(|channel| channel.position)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn other_synced_writes_keep_the_keybinds() {
+        let mut h = Harness::new(with_keybinds("1", KEYBINDS));
+        h.act(SettingsAction::WritePrefs(vec![PrefsChange::SanitizeUrls(
+            true,
+        )]));
+        let written = written(&h.sent[0]);
+        assert!(written.sanitize_urls);
+        assert!(written.to_bytes().ends_with(KEYBINDS));
+    }
+
+    #[test]
+    fn a_keybind_edit_is_made_on_the_newest_snapshot() {
+        let mut h = Harness::new(with_keybinds("1", KEYBINDS));
+        h.act(enable_keybind("a", false));
+        assert_eq!(h.sent.len(), 1);
+        assert!(written(&h.sent[0]).to_bytes().ends_with(A_DISABLED));
+        let shown = h.queue.prefs().expect("readable");
+        assert!(!shown.keybinds.custom_keybinds()[0].enabled, "at once");
+
+        h.refuse_last(conflict());
+        let newest = with_keybinds("4", KEYBINDS);
+        let base = newest.synced_prefs().expect("decodes").to_bytes();
+        h.event(&CoreEvent::Api(ApiResult::UserSettingsFetched(Box::new(
+            newest,
+        ))));
+        h.advance(500);
+        assert_eq!(h.sent.len(), 2);
+        let second = written(&h.sent[1]);
+        assert_eq!(second.skin_tone, "4");
+        assert!(second.to_bytes().ends_with(A_DISABLED));
+        assert_eq!(h.sent[1].base, Some(PrefsBase(base)));
+    }
+
+    #[test]
+    fn a_keybind_edit_with_nothing_to_change_sends_nothing() {
+        let mut h = Harness::new(with_keybinds("1", KEYBINDS));
+        h.act(enable_keybind("missing", false));
+        h.act(enable_keybind("a", true));
+        h.act(enable_keybind("b", false));
+        assert!(h.sent.is_empty());
+        assert!(!h.queue.busy());
+
+        // Changed and changed back while another write is out.
+        h.act(theme(Theme::Light));
+        h.act(enable_keybind("a", false));
+        h.act(enable_keybind("a", true));
+        h.answer_last();
+        h.advance(5_000);
+        assert_eq!(h.sent.len(), 1);
+        assert!(!h.queue.busy());
+
+        let mut h = Harness::new(settings(json!({"synced_preferences": "!!!"})));
+        h.act(enable_keybind("a", false));
+        assert!(!h.queue.busy(), "an unreadable snapshot takes no edit");
+    }
+
+    #[test]
+    fn a_keybind_removed_elsewhere_is_not_written_back() {
+        let mut h = Harness::new(with_keybinds("1", KEYBINDS));
+        h.act(enable_keybind("a", false));
+        h.refuse_last(conflict());
+        h.event(&CoreEvent::Api(ApiResult::UserSettingsFetched(Box::new(
+            with_keybinds("1", A_REMOVED),
+        ))));
+        h.advance(5_000);
+        assert_eq!(h.sent.len(), 1);
+        assert!(!h.queue.busy());
+        let shown = h.queue.prefs().expect("readable");
+        assert!(shown.to_bytes().ends_with(A_REMOVED));
     }
 
     proptest::proptest! {

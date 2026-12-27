@@ -3,6 +3,7 @@
 
 use flaxative_ui::UiMessage;
 use flaxative_ui::testing::Offscreen;
+use flaxative_ui::widgets::round_image::CIRCLE;
 use flaxative_ui::widgets::{avatar, group_avatar, round_image};
 use fluxer_proto::UserStatus;
 use iced::Color;
@@ -23,7 +24,7 @@ fn is_red(pixel: &Rgba<u8>) -> bool {
 #[test]
 fn the_mask_cuts_the_centred_square_to_a_circle() {
     let picture = RgbaImage::from_pixel(60, 40, Rgba(RED));
-    let round = round_image::round(picture);
+    let round = round_image::round(picture, CIRCLE);
     assert_eq!(round.dimensions(), (40, 40));
     // Corners transparent, centre opaque, the edge in between.
     assert_eq!(round.get_pixel(0, 0).0[3], 0);
@@ -35,9 +36,21 @@ fn the_mask_cuts_the_centred_square_to_a_circle() {
     // The same picture again is the same masked handle, made once.
     let handle = red(10, 10);
     assert_eq!(
-        round_image::masked(&handle).id(),
-        round_image::masked(&handle).id()
+        round_image::masked(&handle, CIRCLE).id(),
+        round_image::masked(&handle, CIRCLE).id()
     );
+}
+
+#[test]
+fn the_mask_can_leave_the_corners_or_a_part_of_them() {
+    let alpha = |corner, x, y| {
+        let picture = RgbaImage::from_pixel(60, 40, Rgba(RED));
+        round_image::round(picture, corner).get_pixel(x, y).0[3]
+    };
+    assert_eq!([alpha(0.0, 0, 0), alpha(0.0, 39, 39)], [255, 255]);
+    // A radius of 10 px: the corner is cut, and 10 px along the edge nothing is.
+    assert_eq!([alpha(0.25, 0, 0), alpha(0.25, 10, 0)], [0, 255]);
+    assert_eq!(alpha(0.5, 10, 0), 0);
 }
 
 #[test]

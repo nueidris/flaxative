@@ -16,6 +16,10 @@
 //!   (`DefaultKeybindsList.tsx`, `keybinds_tab/shared.ts`: `SECTION_DISPLAY_ORDER`, the
 //!   prev/next pairs on one row); "Open your settings" is `hideFromDefaults`.
 //!
+//! Above both, "Search keybinds…" filters the two lists ([`Query`]), not the system-wide
+//! section (`KeybindsTab.tsx`). "Disable built-ins" (`CustomKeybindsList.tsx`) leaves only the
+//! custom shortcuts working; the list of defaults stays as it is.
+//!
 //! The original's custom list is of entries with an action picker; here each action has its
 //! row and its combos, as the core's `Keybinds` holds them (one list per action). Ctrl+/ and
 //! Ctrl+Shift+H open the page ([`open_page`]).
@@ -30,7 +34,8 @@ use std::fmt;
 
 use flaxative_core::shell::system_shortcuts::{HintPlace, RowHint, row_hint, wanted_backend};
 use flaxative_core::shell::{
-    BackendKind, KeyCombo, KeybindAction, ShellAction, ShortcutAction, keybinds::conflicts,
+    BackendKind, KeyCombo, KeybindAction, ShellAction, ShellSettingChange, ShortcutAction,
+    keybinds::conflicts,
 };
 use flaxative_core::{App, SettingsTab, UserAction};
 use iced::widget::{Column, Row, button, column, container, row, space, svg, text, toggler};
@@ -46,6 +51,8 @@ use crate::widgets::keybind_recorder;
 
 /// `CUSTOM_SHORTCUTS_DESCRIPTOR`.
 pub const CUSTOM_TITLE: &str = "Custom shortcuts";
+/// Remaining controls in canonical KeybindsTab/CustomKeybindsList, not the built lists.
+pub const MISSING_CONTROLS: &str = "Sync shortcuts across devices";
 /// `SHORTCUTS_ARE_PAUSED_WHILE_RECORDING_DESCRIPTOR`.
 pub const CUSTOM_SUBTITLE: &str = "Shortcuts are paused while recording.";
 /// The custom list's "Add shortcut".
@@ -64,6 +71,14 @@ pub const RECORDER_HINT: &str = "Press a key or mouse button to bind. Escape can
 pub const RECORDING: &str = "Press a shortcut…";
 /// The recorder's "Done", which stops it.
 pub const DONE: &str = "Done";
+/// The page's search field.
+pub const SEARCH_PLACEHOLDER: &str = "Search keybinds…";
+/// The custom list's option that turns every default shortcut off.
+pub const DISABLE_BUILTINS: &str = "Disable built-ins";
+/// The custom list when the search finds nothing in it.
+pub const NO_CUSTOM_MATCH: &str = "No custom keybinds match that search.";
+/// The defaults when the search finds nothing in them.
+pub const NO_DEFAULT_MATCH: &str = "No keybinds match that search.";
 
 /// "Conflicts with {label}".
 #[must_use]
@@ -77,9 +92,33 @@ pub const fn open_page() -> UserAction {
     UserAction::OpenSettings(Some(SettingsTab::Keybinds))
 }
 
+/// What the page's search field holds. Its `Debug` prints none of it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Query(String);
+
+impl Query {
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    /// The text to look for (`normalizeQuery`, `keybinds_tab/shared.ts`).
+    fn normalized(&self) -> String {
+        self.0.trim().to_lowercase()
+    }
+}
+
+impl fmt::Debug for Query {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Query(…)")
+    }
+}
+
 /// What the user did on the page.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Message {
+    /// The "Disable built-ins" switch.
+    DisableBuiltins(bool),
     /// "Add shortcut" of the action's row: the recorder opens for it.
     Record(ShortcutAction),
     /// The recorder caught a combo.
@@ -97,6 +136,7 @@ pub enum Message {
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DisableBuiltins(on) => f.debug_tuple("DisableBuiltins").field(on).finish(),
             Self::Record(action) => f.debug_tuple("Record").field(action).finish(),
             Self::Captured(_) => f.write_str("Captured(…)"),
             Self::CancelRecord => f.write_str("CancelRecord"),
@@ -118,6 +158,11 @@ impl fmt::Debug for Message {
 #[must_use]
 pub fn update(message: Message) -> UserAction {
     let action = match message {
+        Message::DisableBuiltins(on) => {
+            return UserAction::Shell(ShellAction::SetSetting(
+                ShellSettingChange::DisableBuiltinKeybinds(on),
+            ));
+        }
         Message::Record(action) => KeybindAction::Record(action),
         Message::Captured(combo) => KeybindAction::Captured(combo),
         Message::CancelRecord => KeybindAction::CancelRecord,
@@ -145,6 +190,8 @@ pub struct KeybindsModel {
     pub rows: Vec<KeybindRow>,
     /// The action the recorder is open for.
     pub recording: Option<ShortcutAction>,
+    /// "Disable built-ins" is on.
+    pub builtins_disabled: bool,
 }
 
 impl fmt::Debug for KeybindsModel {
@@ -152,7 +199,34 @@ impl fmt::Debug for KeybindsModel {
         f.debug_struct("KeybindsModel")
             .field("rows", &self.rows)
             .field("recording", &self.recording)
+            .field("builtins_disabled", &self.builtins_disabled)
             .finish()
+    }
+}
+
+impl KeybindsModel {
+    /// The rows `query` finds, by label, by a combo as it reads ("Ctrl + Shift + M") or by
+    /// its key's name.
+    #[must_use]
+    pub fn matching(&self, query: &Query) -> Self {
+        let query = query.normalized();
+        let found = |text: &str| text.to_lowercase().contains(&query);
+        Self {
+            rows: self
+                .rows
+                .iter()
+                .filter(|row| {
+                    found(row.label)
+                        || row
+                            .combos
+                            .iter()
+                            .any(|combo| found(&combo.caps.join(" + ")) || found(&combo.key))
+                })
+                .cloned()
+                .collect(),
+            recording: self.recording,
+            builtins_disabled: self.builtins_disabled,
+        }
     }
 }
 
@@ -200,6 +274,8 @@ impl fmt::Debug for KeybindRow {
 pub struct ComboView {
     /// Its key caps.
     pub caps: Vec<String>,
+    /// Its key's own name, for the search ("ArrowUp" where the cap is an arrow).
+    pub key: String,
     /// Its "Global shortcut" switch; `None` where the switch is not shown.
     pub global: Option<bool>,
 }
@@ -254,6 +330,7 @@ pub fn model(app: &App) -> KeybindsModel {
                     .iter()
                     .map(|combo| ComboView {
                         caps: combo_caps(combo),
+                        key: combo.key.clone(),
                         global: switch.then_some(combo.global),
                     })
                     .collect(),
@@ -268,6 +345,7 @@ pub fn model(app: &App) -> KeybindsModel {
     KeybindsModel {
         rows,
         recording: app.machine.shell.recording,
+        builtins_disabled: keybinds.builtins_disabled,
     }
 }
 
@@ -516,6 +594,39 @@ pub struct DefaultsModel {
     pub sections: Vec<DefaultsSection>,
 }
 
+impl DefaultsModel {
+    /// The rows `query` finds, by label or by one key cap; of a pair, only the chords with
+    /// the cap (the original filters before it pairs them). A section left empty goes.
+    #[must_use]
+    pub fn matching(&self, query: &Query) -> Self {
+        let query = query.normalized();
+        let found = |text: &str| text.to_lowercase().contains(&query);
+        let sections = self
+            .sections
+            .iter()
+            .map(|section| DefaultsSection {
+                title: section.title,
+                rows: section
+                    .rows
+                    .iter()
+                    .map(|row| DefaultRow {
+                        label: row.label,
+                        chords: row
+                            .chords
+                            .iter()
+                            .filter(|caps| found(row.label) || caps.iter().any(|cap| found(cap)))
+                            .cloned()
+                            .collect(),
+                    })
+                    .filter(|row| !row.chords.is_empty())
+                    .collect(),
+            })
+            .filter(|section| !section.rows.is_empty())
+            .collect();
+        Self { sections }
+    }
+}
+
 /// A section of the defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultsSection {
@@ -590,6 +701,10 @@ fn section_of(command: &Command, label: &str) -> Option<usize> {
     Some(match command {
         Command::OpenKeybinds if label == "Show keyboard shortcuts list" => 0,
         Command::Switcher(_)
+        | Command::NewDesktopTab
+        | Command::CloseDesktopTab
+        | Command::DesktopTabSlot(_)
+        | Command::ToggleDesktopSplit
         | Command::Navigate(
             NavAction::Guild(_)
             | NavAction::Channel(_)
@@ -761,7 +876,22 @@ fn small_button<'a>(label: &str, primary: bool, on_press: Message) -> Element<'a
         .into()
 }
 
-/// "Custom shortcuts": the header, then a card per action.
+/// The page's search field, holding `query`.
+pub fn search_field<'a, M: Clone + 'a>(
+    query: &Query,
+    on_search: impl Fn(Query) -> M + 'a,
+) -> Element<'a, M> {
+    super::search::page_field(SEARCH_PLACEHOLDER, &query.0, move |text| {
+        on_search(Query::new(text))
+    })
+}
+
+/// A list's line when the search finds nothing in it.
+fn no_match<'a, M: 'a>(line: &'static str) -> Element<'a, M> {
+    text(line).size(LABEL_SIZE).style(muted).into()
+}
+
+/// "Custom shortcuts": the header, "Disable built-ins", then a card per action.
 pub fn view<'a>(model: &KeybindsModel) -> Element<'a, Message> {
     let spacing = DARK.spacing;
     // `.customHeaderText { gap: 0.125rem }`
@@ -776,12 +906,23 @@ pub fn view<'a>(model: &KeybindsModel) -> Element<'a, Message> {
             .style(muted),
     ]
     .spacing(2);
+    let builtins = super::switch(
+        DISABLE_BUILTINS,
+        model.builtins_disabled,
+        Message::DisableBuiltins,
+    );
     let mut rows = Column::new().spacing(spacing.s2).width(Fill);
+    if model.rows.is_empty() {
+        rows = rows.push(no_match(NO_CUSTOM_MATCH));
+    }
     for keybind_row in &model.rows {
         rows = rows.push(action_row(keybind_row));
     }
     // `.customSection { gap: var(--spacing-3) }`
-    column![header, rows].spacing(spacing.s3).width(Fill).into()
+    column![header, builtins, rows]
+        .spacing(spacing.s3)
+        .width(Fill)
+        .into()
 }
 
 /// An action's card: its label and buttons, its combos, the recorder while it is open for
@@ -947,6 +1088,9 @@ fn conflict_line<'a>(conflict: &str) -> Element<'a, Message> {
 pub fn defaults_view<'a, M: 'a>(model: &DefaultsModel) -> Element<'a, M> {
     let spacing = DARK.spacing;
     let mut sections = Column::new().spacing(spacing.s4).width(Fill);
+    if model.sections.is_empty() {
+        sections = sections.push(no_match(NO_DEFAULT_MATCH));
+    }
     for section in &model.sections {
         let mut rows = Column::new().width(Fill);
         for (index, default_row) in section.rows.iter().enumerate() {

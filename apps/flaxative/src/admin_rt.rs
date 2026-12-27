@@ -216,6 +216,9 @@ pub fn handles(req: &ApiRequest) -> bool {
             | ApiRequest::UpdateOwnMember { .. }
             | ApiRequest::AddMemberRole { .. }
             | ApiRequest::RemoveMemberRole { .. }
+            | ApiRequest::AddOwnMemberRole { .. }
+            | ApiRequest::RemoveOwnMemberRole { .. }
+            | ApiRequest::UpdateSelfAssignableRoleSections { .. }
             | ApiRequest::KickMember { .. }
             | ApiRequest::BanMember { .. }
             | ApiRequest::FetchBans { .. }
@@ -382,6 +385,30 @@ pub async fn perform(
                 guild_id,
                 user_id,
                 role_id,
+            }
+        }
+        ApiRequest::AddOwnMemberRole { guild_id, user_id, role_id } => {
+            client.add_own_member_role(guild_id, role_id).await?;
+            ApiResult::MemberRoleAdded {
+                guild_id,
+                user_id,
+                role_id,
+            }
+        }
+        ApiRequest::RemoveOwnMemberRole { guild_id, user_id, role_id } => {
+            client.remove_own_member_role(guild_id, role_id).await?;
+            ApiResult::MemberRoleRemoved {
+                guild_id,
+                user_id,
+                role_id,
+            }
+        }
+        ApiRequest::UpdateSelfAssignableRoleSections { guild_id, request } => {
+            ApiResult::SelfAssignableRoleSectionsUpdated {
+                guild_id,
+                sections: client
+                    .update_self_assignable_role_sections(guild_id, &request)
+                    .await?,
             }
         }
         ApiRequest::KickMember { guild_id, user_id } => {

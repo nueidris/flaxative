@@ -10,6 +10,47 @@ use std::sync::OnceLock;
 
 use crate::clip::{self, Clip, ClipError};
 
+/// A notification sound set. `Original` continues to use the existing mp3 assets verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChimePack {
+    #[default]
+    Original,
+    Crystal,
+    Cozy,
+    Retro,
+}
+
+impl ChimePack {
+    /// All selectable whole-pack choices.
+    pub const ALL: [Self; 4] = [Self::Original, Self::Crystal, Self::Cozy, Self::Retro];
+
+    /// Stable local-settings value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Crystal => "crystal",
+            Self::Cozy => "cozy",
+            Self::Retro => "retro",
+        }
+    }
+
+    /// Pack stored in local settings; unknown values leave the default unchanged.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|pack| pack.as_str() == value)
+    }
+
+    const fn index(self) -> Option<usize> {
+        match self {
+            Self::Original => None,
+            Self::Crystal => Some(0),
+            Self::Cozy => Some(1),
+            Self::Retro => Some(2),
+        }
+    }
+}
+
 /// A bundled sound. Which one plays when is `flaxative-core`'s decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Chime {
@@ -49,6 +90,63 @@ pub enum Chime {
 /// One decoded clip per chime, in the order of [`Chime::ALL`].
 static CLIPS: [OnceLock<Result<Clip, ClipError>>; Chime::ALL.len()] =
     [const { OnceLock::new() }; Chime::ALL.len()];
+static PACK_CLIPS: [[OnceLock<Result<Clip, ClipError>>; Chime::ALL.len()]; 3] = [
+    [const { OnceLock::new() }; Chime::ALL.len()],
+    [const { OnceLock::new() }; Chime::ALL.len()],
+    [const { OnceLock::new() }; Chime::ALL.len()],
+];
+
+const CRYSTAL: [&[u8]; Chime::ALL.len()] = [
+    include_bytes!("../assets/notification-packs/crystal/user-join.wav"),
+    include_bytes!("../assets/notification-packs/crystal/user-leave.wav"),
+    include_bytes!("../assets/notification-packs/crystal/user-move.wav"),
+    include_bytes!("../assets/notification-packs/crystal/mute.wav"),
+    include_bytes!("../assets/notification-packs/crystal/unmute.wav"),
+    include_bytes!("../assets/notification-packs/crystal/deaf.wav"),
+    include_bytes!("../assets/notification-packs/crystal/undeaf.wav"),
+    include_bytes!("../assets/notification-packs/crystal/voice-disconnect.wav"),
+    include_bytes!("../assets/notification-packs/crystal/viewer-join.wav"),
+    include_bytes!("../assets/notification-packs/crystal/viewer-leave.wav"),
+    include_bytes!("../assets/notification-packs/crystal/incoming-ring.wav"),
+    include_bytes!("../assets/notification-packs/crystal/stream-start.wav"),
+    include_bytes!("../assets/notification-packs/crystal/stream-stop.wav"),
+    include_bytes!("../assets/notification-packs/crystal/camera-on.wav"),
+    include_bytes!("../assets/notification-packs/crystal/camera-off.wav"),
+];
+const COZY: [&[u8]; Chime::ALL.len()] = [
+    include_bytes!("../assets/notification-packs/cozy/user-join.wav"),
+    include_bytes!("../assets/notification-packs/cozy/user-leave.wav"),
+    include_bytes!("../assets/notification-packs/cozy/user-move.wav"),
+    include_bytes!("../assets/notification-packs/cozy/mute.wav"),
+    include_bytes!("../assets/notification-packs/cozy/unmute.wav"),
+    include_bytes!("../assets/notification-packs/cozy/deaf.wav"),
+    include_bytes!("../assets/notification-packs/cozy/undeaf.wav"),
+    include_bytes!("../assets/notification-packs/cozy/voice-disconnect.wav"),
+    include_bytes!("../assets/notification-packs/cozy/viewer-join.wav"),
+    include_bytes!("../assets/notification-packs/cozy/viewer-leave.wav"),
+    include_bytes!("../assets/notification-packs/cozy/incoming-ring.wav"),
+    include_bytes!("../assets/notification-packs/cozy/stream-start.wav"),
+    include_bytes!("../assets/notification-packs/cozy/stream-stop.wav"),
+    include_bytes!("../assets/notification-packs/cozy/camera-on.wav"),
+    include_bytes!("../assets/notification-packs/cozy/camera-off.wav"),
+];
+const RETRO: [&[u8]; Chime::ALL.len()] = [
+    include_bytes!("../assets/notification-packs/retro/user-join.wav"),
+    include_bytes!("../assets/notification-packs/retro/user-leave.wav"),
+    include_bytes!("../assets/notification-packs/retro/user-move.wav"),
+    include_bytes!("../assets/notification-packs/retro/mute.wav"),
+    include_bytes!("../assets/notification-packs/retro/unmute.wav"),
+    include_bytes!("../assets/notification-packs/retro/deaf.wav"),
+    include_bytes!("../assets/notification-packs/retro/undeaf.wav"),
+    include_bytes!("../assets/notification-packs/retro/voice-disconnect.wav"),
+    include_bytes!("../assets/notification-packs/retro/viewer-join.wav"),
+    include_bytes!("../assets/notification-packs/retro/viewer-leave.wav"),
+    include_bytes!("../assets/notification-packs/retro/incoming-ring.wav"),
+    include_bytes!("../assets/notification-packs/retro/stream-start.wav"),
+    include_bytes!("../assets/notification-packs/retro/stream-stop.wav"),
+    include_bytes!("../assets/notification-packs/retro/camera-on.wav"),
+    include_bytes!("../assets/notification-packs/retro/camera-off.wav"),
+];
 
 impl Chime {
     /// Every chime.
@@ -113,6 +211,19 @@ impl Chime {
         }
     }
 
+    /// Bytes for this registry cue in `pack`; Original returns the pre-existing asset.
+    #[must_use]
+    pub fn bytes_in(self, pack: ChimePack) -> &'static [u8] {
+        let Some(index) = pack.index() else {
+            return self.bytes();
+        };
+        match index {
+            0 => CRYSTAL[self as usize],
+            1 => COZY[self as usize],
+            _ => RETRO[self as usize],
+        }
+    }
+
     /// The decoded sound. Decoded on first use and kept for the life of the process, outside
     /// the [`ClipCache`](crate::ClipCache): a chime is never evicted by soundboard sounds.
     pub fn clip(self) -> Result<Clip, ClipError> {
@@ -120,5 +231,33 @@ impl Chime {
         let slot = CLIPS.get(self as usize).ok_or(ClipError::Empty)?;
         slot.get_or_init(|| clip::decode(self.bytes(), Some("audio/mpeg")))
             .clone()
+    }
+
+    /// Decoded cue in `pack`. Original shares the existing cached clip unchanged.
+    pub fn clip_in(self, pack: ChimePack) -> Result<Clip, ClipError> {
+        let Some(index) = pack.index() else {
+            return self.clip();
+        };
+        PACK_CLIPS[index][self as usize]
+            .get_or_init(|| clip::decode(self.bytes_in(pack), Some("audio/wav")))
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_packs_match_every_registry_cue_and_leave_original_intact() {
+        for chime in Chime::ALL {
+            assert_eq!(chime.bytes_in(ChimePack::Original), chime.bytes());
+            for pack in [ChimePack::Crystal, ChimePack::Cozy, ChimePack::Retro] {
+                let bytes = chime.bytes_in(pack);
+                assert_eq!(&bytes[..4], b"RIFF", "{} / {}", pack.as_str(), chime.name());
+                assert_eq!(&bytes[8..12], b"WAVE", "{} / {}", pack.as_str(), chime.name());
+                assert!(chime.clip_in(pack).is_ok(), "{} / {}", pack.as_str(), chime.name());
+            }
+        }
     }
 }

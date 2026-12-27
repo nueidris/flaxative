@@ -26,9 +26,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
+use flaxative_core::chat::poll_model;
 use flaxative_core::media_urls::default_avatar_index;
 use flaxative_core::selectors::members::display_name;
 use flaxative_core::selectors::settings_pages::{self, MessageDisplay};
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::time::format;
 use flaxative_core::{App, Auth, Avatar, MessageRecord, MessageState};
 use fluxer_markdown_parser::Node;
@@ -46,17 +48,52 @@ use crate::screens::main::media::{self, Animate};
 use crate::screens::main::threads::chip;
 use crate::theme::fonts::{FONT_SANS_ITALIC, FONT_SANS_MEDIUM};
 use crate::theme::tokens::DARK;
-use crate::theme::{Theme, palette};
+use crate::theme::user_fonts::sans_explicit_regular;
+use crate::theme::{Theme, palette, skin, user_fonts, view_message_line};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::inline_flow::measure_text;
 use crate::widgets::message_content::{
-    MediaPolicy, attachments, embed, forward, reactions, reply_preview, sticker, system,
+    MediaPolicy, attachments, embed, forward, poll, reactions, reply_preview, sticker, system,
 };
 use crate::widgets::rich_text::{self, RenderCtx, TextDisplay, parse_message};
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::text_selection::{BlockText, RowSelection};
 use crate::widgets::tooltip::tooltip_for;
-use crate::widgets::{avatar, popout};
+use crate::widgets::{avatar, popout, user_tag};
+
+type ClockReader = fn(Option<&str>) -> Option<format::Clock>;
+static CLOCK_READER: std::sync::OnceLock<ClockReader> = std::sync::OnceLock::new();
+
+/// Set at startup by the desktop client. Headless fixtures keep their fixed clock.
+pub fn set_clock_reader(reader: ClockReader) {
+    let _ = CLOCK_READER.set(reader);
+}
+
+fn chat_time_settings(app: &App) -> format::TimeSettings {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(Option<String>, format::Clock)>> = const { std::cell::RefCell::new(None) };
+    }
+    let settings = settings_pages::time_settings(app);
+    let Some(read) = CLOCK_READER.get() else {
+        return settings;
+    };
+    let region = app
+        .user_settings
+        .queue
+        .settings()
+        .and_then(|s| s.regional_format());
+    let clock = LAST.with_borrow_mut(|last| {
+        if let Some((saved, clock)) = last
+            && saved.as_deref() == region
+        {
+            return *clock;
+        }
+        let clock = read(region).unwrap_or_default();
+        *last = Some((region.map(str::to_owned), clock));
+        clock
+    });
+    settings.with_auto_clock(clock)
+}
 
 /// The label of a message that could not be sent.
 pub const FAILED_TEXT: &str = "Failed to send";
@@ -84,11 +121,13 @@ const PADDING_X: f32 = 16.0;
 const ACTION_BAR_OFFSET: f32 = 48.0;
 /// `--message-spacing-y`: 0.125rem above and below every message.
 const SPACING_Y: f32 = 2.0;
+// The reply line needs room within the row's highlighted surface, independently of
+// the group margin above it. Keep the ordinary row density unchanged.
+const REPLY_TOP_PAD: f32 = 3.0;
+const REPLY_BOTTOM_PAD: f32 = 5.0;
 /// `--message-group-spacing` at its Comfy default: 1rem above the first message of a group
 /// (the account's "Space between message groups" replaces it, [`MessageDisplay`]).
 const GROUP_SPACING: f32 = 16.0;
-/// `--message-avatar-align-offset`: `(2 * line height - avatar) / 2`.
-const AVATAR_OFFSET: f32 = 2.0;
 /// `.messageAuthorInfo`: font-size 1rem.
 const NAME_SIZE: f32 = 16.0;
 /// `--message-timestamp-font-size`: 0.75rem.
@@ -111,13 +150,6 @@ const ATTACHMENTS_TOP: f32 = 4.0;
 /// `.messageAttachments`-like spacing: 0.25 rem above the embeds, 0.5 rem between them.
 const EMBED_TOP: f32 = 4.0;
 const EMBED_GAP: f32 = 8.0;
-/// `.userTagOffset { margin-inline-start: 0.35rem }`; `.tag { padding: 0 0.35rem;
-/// border-radius: 0.25rem }`, `.tagSm { font-size: 0.625rem; min-height: 0.9375rem }`.
-const TAG_GAP: f32 = 5.6;
-const TAG_PADDING_X: f32 = 5.6;
-const TAG_RADIUS: f32 = 4.0;
-const TAG_SIZE: f32 = 10.0;
-const TAG_HEIGHT: f32 = 15.0;
 /// Where a message's content starts, from the row's left edge: the padding, the avatar
 /// column and the gutter.
 pub const CONTENT_INSET: f32 = PADDING_X + DARK.layout.message_avatar + DARK.layout.message_gutter;
@@ -180,8 +212,8 @@ pub struct RowModel {
     pub highlighted: bool,
     /// What `UserAction::RetrySend` wants for a message that failed: its provisional id.
     pub nonce: String,
-    /// The badge after the author's name: "Community" on a crossposted copy
-    /// (`UserMessage.tsx:527-531`).
+    /// The badge after the author's name ([`user_tag`]): "Community" on a crossposted copy
+    /// (`UserMessage.tsx:527-531`), "BOT" on a bot's message.
     pub tag: Option<&'static str>,
     /// The community tag the author wears (#1530), drawn after their name; not on a
     /// crossposted copy or a system message.
@@ -322,6 +354,8 @@ pub struct RowCtx<'a> {
     pub revealed_spoilers: &'a BTreeSet<usize>,
     /// The spoilered attachments of the channel the user has revealed.
     pub revealed_attachments: &'a HashSet<Snowflake>,
+    /// What the user has picked on the message's poll, if anything.
+    pub poll: Option<&'a poll::Local>,
     /// Whether the text can be selected, and the row's selection (#946).
     pub selection: RowSelection,
 }
@@ -351,6 +385,8 @@ pub enum Message {
     CancelUpload { nonce: String },
     /// A link or a spoiler of the content was clicked.
     RichText(rich_text::Message),
+    /// Something happened on the message's poll or on the card of a poll's result.
+    Poll(poll::Message),
     /// Something of an attachment was clicked: a picture, a spoiler, a download, an audio
     /// card.
     Attachment(attachments::Message),
@@ -371,7 +407,7 @@ pub enum Message {
     Reactions(reactions::Message),
     /// The thread chip under the message was clicked: open the thread in the side panel.
     OpenThread(Snowflake),
-    /// In the inline edit box drawn in place of the text ([`view_editing`]).
+    /// In the inline edit box drawn in place of the text ([`view_tight`]).
     Editor(crate::widgets::composer::Message),
     /// The author's community tag chip was clicked (#1530): its tag card, next to `bounds`.
     OpenTagCard {
@@ -405,7 +441,7 @@ pub(crate) fn author_name(app: &App, guild: Option<Snowflake>, author: &UserPart
 #[must_use]
 pub fn model(record: &MessageRecord, grouped: bool, ctx: &RowCtx<'_>) -> RowModel {
     let message = &record.message;
-    let settings = settings_pages::time_settings(ctx.app);
+    let settings = chat_time_settings(ctx.app);
     let at = message.timestamp.as_offset_date_time();
     let time = format::time(at, ctx.utc_offset, settings);
     // The tooltips: the day separator's date, then the time.
@@ -438,7 +474,11 @@ pub fn model(record: &MessageRecord, grouped: bool, ctx: &RowCtx<'_>) -> RowMode
         mentioned: mentions_me(ctx.app, message),
         highlighted,
         nonce: message.id.to_string(),
-        tag: crosspost_card::is_copy(message).then_some(crosspost_card::COMMUNITY_TAG),
+        tag: if crosspost_card::is_copy(message) {
+            Some(crosspost_card::COMMUNITY_TAG)
+        } else {
+            message.author.bot.then_some(user_tag::BOT)
+        },
         guild_tag: (!crosspost_card::is_copy(message))
             .then(|| {
                 flaxative_core::guild_tags::tag_chip(
@@ -674,7 +714,7 @@ pub fn estimate_height_in(
     display: &MessageDisplay,
 ) -> f32 {
     let scale = display.font_size / DEFAULT_FONT_SIZE;
-    let line = DARK.layout.message_line_height * scale;
+    let line = view_message_line() * scale;
     let message = &record.message;
     // Dense: the time and the name before the text, on its first line.
     let lead = if display.compact {
@@ -713,7 +753,7 @@ pub fn estimate_height_in(
     }
     let is_reply = is_reply(message) && !system;
     if is_reply {
-        height += reply_preview::HEIGHT + reply_preview::SPACING;
+        height += reply_preview::HEIGHT + reply_preview::SPACING + REPLY_TOP_PAD + REPLY_BOTTOM_PAD;
     }
     if let Some(snapshot) = message.message_snapshots.first() {
         // The header, the text, the source button.
@@ -722,17 +762,21 @@ pub fn estimate_height_in(
     if !system && message.content.is_empty() && !display.compact {
         height -= line;
     }
+    height += poll::estimate_height(message);
     height += attachments_estimate(message);
-    let display = embed::Display {
-        render_embeds: true,
-        inline_media: true,
-        suppress: false,
-        now_unix: 0,
-        // A height estimate: the footer's time takes the same lines in any time zone.
-        utc_offset: UtcOffset::UTC,
-        time: flaxative_core::time::TimeSettings::default(),
-    };
-    height += embed::estimate_height(&embed::models(&message.embeds, &display));
+    // A system message draws no embeds: a poll's result carries its numbers in one.
+    if !system {
+        let display = embed::Display {
+            render_embeds: true,
+            inline_media: true,
+            suppress: false,
+            now_unix: 0,
+            // A height estimate: the footer's time takes the same lines in any time zone.
+            utc_offset: UtcOffset::UTC,
+            time: flaxative_core::time::TimeSettings::default(),
+        };
+        height += embed::estimate_height(&embed::models(&message.embeds, &display));
+    }
     if !message.reactions.is_empty() {
         height += reactions::ROW_HEIGHT;
     }
@@ -774,19 +818,27 @@ fn attachments_estimate(message: &ProtoMessage) -> f32 {
     height
 }
 
-/// The padding of a row: the group's spacing (`spacing`) above the first message of a
-/// group, never between the rows of one group.
-fn row_padding(grouped: bool, spacing: f32) -> Padding {
-    Padding {
-        top: if grouped {
-            SPACING_Y
-        } else {
-            spacing + SPACING_Y
-        },
-        right: PADDING_X + ACTION_BAR_OFFSET,
-        bottom: SPACING_Y,
-        left: PADDING_X,
-    }
+/// The padding of a row, the same above and below its content.
+const ROW_PADDING: Padding = Padding {
+    top: SPACING_Y,
+    right: PADDING_X + ACTION_BAR_OFFSET,
+    bottom: SPACING_Y,
+    left: PADDING_X,
+};
+
+/// `row` under the group spacing when it starts a group. The spacing is a margin
+/// (`--message-group-spacing`): what is drawn behind the row (the mention's tint, the hover's)
+/// does not reach into it.
+pub(crate) fn spaced<'a, M: 'a>(app: &App, row: Element<'a, M>, grouped: bool) -> Element<'a, M> {
+    let spacing = if grouped {
+        0.0
+    } else {
+        settings_pages::message_display(app).group_spacing
+    };
+    container(row)
+        .padding(Padding::ZERO.top(spacing))
+        .width(Fill)
+        .into()
 }
 
 /// The reactions row of `message`, when there is one to show.
@@ -812,23 +864,15 @@ fn reactions_row<'a>(message: &ProtoMessage, ctx: &RowCtx<'_>) -> Option<Element
     )
 }
 
-/// Draws the row of `record`.
+/// Draws the row of `record`, under the group spacing when it starts a group.
 pub fn view<'a>(record: &MessageRecord, grouped: bool, ctx: &RowCtx<'_>) -> Element<'a, Message> {
-    view_with(record, grouped, ctx, None)
+    spaced(ctx.app, view_tight(record, grouped, ctx, None), grouped)
 }
 
-/// Draws the row of `record` while it is edited inline: `editor` (the composer's edit box,
-/// Text chat 25) in place of its text; attachments, embeds and the rest stay below it.
-pub fn view_editing<'a>(
-    record: &MessageRecord,
-    grouped: bool,
-    ctx: &RowCtx<'_>,
-    editor: Element<'a, Message>,
-) -> Element<'a, Message> {
-    view_with(record, grouped, ctx, Some(editor))
-}
-
-fn view_with<'a>(
+/// Draws the row of `record` without the group spacing over it ([`spaced`]). While it is
+/// edited inline, `editor` (the composer's edit box, Text chat 25) is in place of its text;
+/// attachments, embeds and the rest stay below it.
+pub(crate) fn view_tight<'a>(
     record: &MessageRecord,
     grouped: bool,
     ctx: &RowCtx<'_>,
@@ -838,12 +882,9 @@ fn view_with<'a>(
     let display = settings_pages::message_display(ctx.app);
     let message = &record.message;
     if let Some(system) = system::model(ctx.app, message, ctx.guild) {
-        return highlighted(
-            system_row(&system, &model, message, ctx, display.group_spacing),
-            &model,
-        );
+        return highlighted(system_row(&system, &model, message, ctx), &model, ctx);
     }
-    let line = DARK.layout.message_line_height * display.font_size / DEFAULT_FONT_SIZE;
+    let line = view_message_line() * display.font_size / DEFAULT_FONT_SIZE;
 
     // The text (or what stands in for it), then the rest under it.
     let mut text_part: Option<Element<'a, Message>> = None;
@@ -888,6 +929,11 @@ fn view_with<'a>(
                 };
                 text_part = Some(rich.map(Message::RichText));
             }
+            if let Some(model) = poll_model(ctx.app, message) {
+                let untouched = poll::Local::default();
+                let local = ctx.poll.unwrap_or(&untouched);
+                rest.push(poll::view(&model, local, ctx).map(Message::Poll));
+            }
             if let Some(attachments) = attachments_part(message, ctx, model.id) {
                 rest.push(attachments);
             }
@@ -909,6 +955,7 @@ fn view_with<'a>(
                     autoplay: embed::autoplay(ctx.app),
                     render: *render,
                     suppress: embed_display.suppress && hovered,
+                    suppress_available: embed_display.suppress,
                     videos: videos(ctx, model.id),
                     spoilers: embed::Spoilers {
                         embeds: &spoilered,
@@ -995,7 +1042,7 @@ fn view_with<'a>(
             body = body.push(author_line(&model, record, ctx));
         }
         body = body.extend(text_part).extend(rest);
-        comfy_row(record, &model, ctx, &display, body)
+        comfy_row(record, &model, ctx, body)
     };
 
     let row = if model.opacity() < 1.0 {
@@ -1018,7 +1065,7 @@ fn view_with<'a>(
     } else {
         row
     };
-    highlighted(row, &model)
+    highlighted(row, &model, ctx)
 }
 
 /// The Comfy row (`.message`): the avatar column (the time in it on hover for a grouped
@@ -1027,13 +1074,12 @@ fn comfy_row<'a>(
     record: &MessageRecord,
     model: &RowModel,
     ctx: &RowCtx<'_>,
-    display: &MessageDisplay,
     body: Column<'a, Message, Theme>,
 ) -> Element<'a, Message> {
     let message = &record.message;
-    let line = DARK.layout.message_line_height;
+    let line = view_message_line();
     let gutter = DARK.layout.message_avatar;
-    let padding = row_padding(model.grouped, display.group_spacing);
+    let padding = ROW_PADDING;
     if model.grouped {
         let base = row![iced::widget::space().width(gutter), body]
             .spacing(DARK.layout.message_gutter)
@@ -1059,10 +1105,8 @@ fn comfy_row<'a>(
     }
     let picture = author_picture(record, model, ctx, gutter);
     let first = row![
-        container(picture).padding(Padding {
-            top: AVATAR_OFFSET,
-            ..Padding::ZERO
-        }),
+        // `--message-avatar-align-offset`: `(2 * line height - avatar) / 2`.
+        container(picture).padding(Padding::ZERO.top((line - gutter / 2.0).max(0.0))),
         body
     ]
     .spacing(DARK.layout.message_gutter)
@@ -1090,11 +1134,11 @@ fn dense_row<'a>(
     display: &MessageDisplay,
     (text_part, rest): (Option<Element<'a, Message>>, Vec<Element<'a, Message>>),
 ) -> Element<'a, Message> {
-    let line = DARK.layout.message_line_height * display.font_size / DEFAULT_FONT_SIZE;
+    let line = view_message_line() * display.font_size / DEFAULT_FONT_SIZE;
     let padding = Padding {
         left: DENSE_PADDING_X,
         right: DENSE_PADDING_X + ACTION_BAR_OFFSET,
-        ..row_padding(model.grouped, display.group_spacing)
+        ..ROW_PADDING
     };
     let time = |shown: bool| {
         text(model.time.clone())
@@ -1147,6 +1191,9 @@ fn dense_row<'a>(
     if let Some(art) = row_role_icon(model, ctx) {
         prefix = prefix.push(role_icon_after(&art, ROLE_ICON_GAP));
     }
+    if let Some(tag) = model.tag {
+        prefix = prefix.push(tag_after(tag, line));
+    }
     let first_line = row![container(prefix).padding(Padding {
         right: DENSE_NAME_GAP,
         ..Padding::ZERO
@@ -1185,7 +1232,8 @@ fn author_picture<'a>(
     let author = record.message.author.id;
     let click = click_target(&record.message);
     author_input(
-        popout::trigger(
+        popout::profile_trigger(
+            (!click.2).then_some(click.1),
             avatar::view_on(
                 avatar_source(model, author, ctx),
                 size,
@@ -1212,7 +1260,11 @@ fn with_reply_line<'a>(
         Some(reply) => Column::new()
             .push(reply_preview::view(&reply, ctx).map(Message::Reply))
             .push(first)
-            .padding(padding)
+            .padding(Padding {
+                top: padding.top + REPLY_TOP_PAD,
+                bottom: padding.bottom + REPLY_BOTTOM_PAD,
+                ..padding
+            })
             .width(Fill)
             .into(),
         None => container(first).padding(padding).width(Fill).into(),
@@ -1258,9 +1310,24 @@ pub fn selectable_blocks(record: &MessageRecord, ctx: &RowCtx<'_>) -> Vec<BlockT
 
 /// `row` on the mention background with its bar (`.messageMentioned`), or on the jump's
 /// (`.messageHighlight`); as it is otherwise.
-fn highlighted<'a>(row: Element<'a, Message>, model: &RowModel) -> Element<'a, Message> {
+fn highlighted<'a>(
+    row: Element<'a, Message>,
+    model: &RowModel,
+    ctx: &RowCtx<'_>,
+) -> Element<'a, Message> {
+    let hovered = model.mentioned && row_hovered(ctx, model.id) && !media::reduced_motion(ctx.app);
     let (background, bar): (Color, fn(&Theme) -> Color) = if model.mentioned {
-        (MENTION_BACKGROUND, |_| MENTION_BAR)
+        (
+            if hovered {
+                Color {
+                    a: 0.14,
+                    ..MENTION_BACKGROUND
+                }
+            } else {
+                MENTION_BACKGROUND
+            },
+            |_| MENTION_BAR,
+        )
     } else if model.highlighted {
         (HIGHLIGHT_BACKGROUND, |theme| {
             theme.colors().brand_primary_light
@@ -1275,13 +1342,29 @@ fn highlighted<'a>(row: Element<'a, Message>, model: &RowModel) -> Element<'a, M
             background: Some(bar(theme).into()),
             ..container::Style::default()
         });
+    let mentioned = model.mentioned;
     stack![
-        container(row)
-            .width(Fill)
-            .style(move |_: &Theme| container::Style {
+        container(row).width(Fill).style(move |theme: &Theme| {
+            let native = container::Style {
                 background: Some(background.into()),
                 ..container::Style::default()
-            }),
+            };
+            if mentioned {
+                let states = if hovered { States::HOVER } else { States::NONE };
+                let mut dressed = skin::dressed(theme, Part::MentionedMessage, states, native);
+                // A transparent glass reset must not erase the semantic tint.
+                match dressed.background {
+                    None => dressed.background = Some(background.into()),
+                    Some(iced::Background::Color(color)) if color.a < background.a => {
+                        dressed.background = Some(skin::over(background, color).into());
+                    }
+                    _ => {}
+                }
+                dressed
+            } else {
+                native
+            }
+        }),
         bar
     ]
     .width(Fill)
@@ -1295,23 +1378,24 @@ fn system_row<'a>(
     model: &RowModel,
     message: &ProtoMessage,
     ctx: &RowCtx<'_>,
-    spacing: f32,
 ) -> Element<'a, Message> {
     let mut body = Column::new()
         .width(Fill)
-        .push(system::content(system, &model.time, &model.full_date).map(Message::System));
+        .push(system::content(system, &model.time, &model.full_date).map(Message::System))
+        .push(poll::result_view(message, ctx).map(|card| card.map(Message::Poll)));
     if let Some(reactions) = reactions_row(message, ctx) {
         body = body.push(reactions);
     }
     let row = row![system::icon(system).map(Message::System), body]
         .spacing(DARK.layout.message_gutter)
-        .padding(row_padding(false, spacing))
+        .padding(ROW_PADDING)
         .width(Fill);
     iced::widget::mouse_area(row)
         .on_enter(Message::Hovered(true))
         .on_exit(Message::Hovered(false))
         .into()
 }
+
 /// The author's name in the colour of their highest coloured role, at `size` on a `line`
 /// high line: it opens their profile, a right press their menu.
 fn name_part<'a>(
@@ -1346,7 +1430,9 @@ fn name_text<'a>(
             color: Some(color.unwrap_or(theme.colors().text_primary)),
         });
     author_input(
-        popout::trigger(name, move |bounds| click_of(click, bounds)),
+        popout::profile_trigger((!click.2).then_some(click.1), name, move |bounds| {
+            click_of(click, bounds)
+        }),
         click,
     )
 }
@@ -1359,31 +1445,30 @@ fn author_line_with_chip<'a>(
     record: &MessageRecord,
     chip: tag_chip::ChipArt,
     role_icon: Option<RoleIconArt>,
+    time_text: String,
 ) -> Element<'a, Message> {
-    let line = DARK.layout.message_line_height;
+    let line = view_message_line();
     let author = crate::widgets::emoji_text::one_line(&model.author).into_owned();
     let color = model.author_color;
     let click = click_target(&record.message);
-    let time_text = model.time.clone();
     let full_date = model.full_date.clone();
-    let crosspost = model.tag;
+    let tag = model.tag;
+    let short_time = model.time.clone();
     let line_row = iced::widget::responsive(move |bounds| {
-        let time_width = measure_text(&time_text, crate::theme::fonts::FONT_SANS, TIME_SIZE).ceil();
-        let tag_width = crosspost.map_or(0.0, |tag| {
-            measure_text(
-                &tag.to_uppercase(),
-                crate::theme::fonts::FONT_SANS_SEMIBOLD,
-                TAG_SIZE,
-            )
-            .ceil()
-                + 2.0 * TAG_PADDING_X
-                + (TAG_GAP - NAME_GAP)
-                + NAME_GAP
-        });
+        let timestamp_font = sans_explicit_regular();
+        let measure_time = |time: &str| measure_text(time, timestamp_font, TIME_SIZE).ceil();
+        let tag_width = tag.map_or(0.0, |tag| user_tag::GAP + user_tag::width(tag));
         let icon_width = role_icon
             .as_ref()
             .map_or(0.0, |_| ROLE_ICON_GAP + ROLE_ICON_SIZE);
-        let room = bounds.width - time_width - NAME_GAP - tag_width - icon_width;
+        let available = bounds.width - NAME_GAP - tag_width - icon_width;
+        let time_width = measure_time(&time_text);
+        // Preserve space for the author on narrow tagged headers.
+        let (time_text, room) = if available - time_width < tag_chip::MIN_NAME_ROOM {
+            (&short_time, available - measure_time(&short_time))
+        } else {
+            (&time_text, available - time_width)
+        };
         let name_width = measure_text(&author, FONT_SANS_MEDIUM, NAME_SIZE).ceil();
         let fit = tag_chip::fit(name_width, tag_chip::width(&chip, ChipSize::Cozy), room);
         let shown = if fit.name_room + 0.5 >= name_width {
@@ -1420,10 +1505,11 @@ fn author_line_with_chip<'a>(
                 }),
             );
         }
-        if let Some(tag) = crosspost {
-            line_row = line_row.push(crosspost_badge(tag));
+        if let Some(tag) = tag {
+            line_row = line_row.push(tag_after(tag, line));
         }
         let time = text(time_text.clone())
+            .font(timestamp_font)
             .size(TIME_SIZE)
             .line_height(LineHeight::Absolute(Pixels(line)))
             .wrapping(text::Wrapping::None)
@@ -1443,34 +1529,11 @@ fn author_line_with_chip<'a>(
     container(line_row).width(Fill).height(line).into()
 }
 
-/// The "Community" badge of a crossposted copy, after its author's name.
-fn crosspost_badge<'a>(tag: &'static str) -> Element<'a, Message> {
-    container(
-        container(
-            text(tag.to_uppercase())
-                .size(TAG_SIZE)
-                .line_height(LineHeight::Absolute(Pixels(TAG_HEIGHT)))
-                .font(crate::theme::fonts::FONT_SANS_SEMIBOLD)
-                .style(|theme: &Theme| text::Style {
-                    color: Some(theme.colors().brand_primary_fill),
-                }),
-        )
-        .padding(Padding {
-            left: TAG_PADDING_X,
-            right: TAG_PADDING_X,
-            ..Padding::ZERO
-        })
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().brand_primary.into()),
-            border: iced::border::rounded(TAG_RADIUS),
-            ..container::Style::default()
-        }),
-    )
-    .padding(Padding {
-        left: TAG_GAP,
-        ..Padding::ZERO
-    })
-    .into()
+/// The badge `tag` ([`RowModel::tag`]) after the author's name, on a line `line` high.
+fn tag_after<'a>(tag: &str, line: f32) -> Element<'a, Message> {
+    container(user_tag::view(tag, line, 1.0))
+        .padding(Padding::ZERO.left(user_tag::GAP))
+        .into()
 }
 
 /// `.messageAuthorInfo`: the name, then the time.
@@ -1479,12 +1542,24 @@ fn author_line<'a>(
     record: &MessageRecord,
     ctx: &RowCtx<'_>,
 ) -> Element<'a, Message> {
+    // Only the cozy header has room for a day. Gutter times stay compact.
+    let time_text = match time::OffsetDateTime::from_unix_timestamp(ctx.now_unix) {
+        Ok(now) if ctx.now_unix != 0 => format::relative_date(
+            record.message.timestamp.as_offset_date_time(),
+            now,
+            ctx.utc_offset,
+            chat_time_settings(ctx.app),
+        ),
+        _ => model.time.clone(),
+    };
     if let Some(chip) = &model.guild_tag {
         let art = tag_chip::art(chip, ChipSize::Cozy, emoji_images(ctx).as_ref());
-        return author_line_with_chip(model, record, art, row_role_icon(model, ctx));
+        return author_line_with_chip(model, record, art, row_role_icon(model, ctx), time_text);
     }
-    let line = DARK.layout.message_line_height;
-    let time = text(model.time.clone())
+    let line = view_message_line();
+    let time = text(time_text)
+        .font(sans_explicit_regular())
+        .wrapping(text::Wrapping::None)
         .size(TIME_SIZE)
         .line_height(LineHeight::Absolute(Pixels(line)))
         .style(|theme: &Theme| text::Style {
@@ -1496,33 +1571,7 @@ fn author_line<'a>(
         line_row = line_row.push(role_icon_after(&art, 0.0));
     }
     if let Some(tag) = model.tag {
-        line_row = line_row.push(
-            container(
-                container(
-                    text(tag.to_uppercase())
-                        .size(TAG_SIZE)
-                        .line_height(LineHeight::Absolute(Pixels(TAG_HEIGHT)))
-                        .font(crate::theme::fonts::FONT_SANS_SEMIBOLD)
-                        .style(|theme: &Theme| text::Style {
-                            color: Some(theme.colors().brand_primary_fill),
-                        }),
-                )
-                .padding(Padding {
-                    left: TAG_PADDING_X,
-                    right: TAG_PADDING_X,
-                    ..Padding::ZERO
-                })
-                .style(|theme: &Theme| container::Style {
-                    background: Some(theme.colors().brand_primary.into()),
-                    border: iced::border::rounded(TAG_RADIUS),
-                    ..container::Style::default()
-                }),
-            )
-            .padding(Padding {
-                left: TAG_GAP - NAME_GAP,
-                ..Padding::ZERO
-            }),
-        );
+        line_row = line_row.push(user_tag::view(tag, line, 1.0));
     }
     line_row
         .push(tooltip_for(time, &model.full_date, Position::Top))
@@ -1531,9 +1580,10 @@ fn author_line<'a>(
         .into()
 }
 
-/// What a row's height depends on besides its message and the width: the display settings
-/// and the time formats (Settings spec §7.1). The message list measures its rows again when
-/// it changes ([`crate::widgets::message_list::MessageList::metrics`]).
+/// What a row's height depends on besides its message and the width: the display settings,
+/// the time formats (Settings spec §7.1), the fonts and the theme's line height. The message
+/// list measures its rows again when it changes
+/// ([`crate::widgets::message_list::MessageList::metrics`]).
 #[must_use]
 pub fn layout_metrics(app: &App) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1544,7 +1594,9 @@ pub fn layout_metrics(app: &App) -> u64 {
         display.group_spacing.to_bits(),
         display.font_size.to_bits(),
         display.show_avatars,
-        settings_pages::time_settings(app),
+        chat_time_settings(app),
+        user_fonts::generation(),
+        view_message_line().to_bits(),
     )
         .hash(&mut hasher);
     hasher.finish()

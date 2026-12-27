@@ -601,10 +601,15 @@ pub const GLOBAL_PROFILE: &str = "Global profile";
 /// The line under the selector in a community scope (`ProfileTypeSelector.tsx:91-98`).
 pub const EDITING_COMMUNITY_PROFILE: &str = "You are editing your per-community profile. This \
      profile will only be visible in this community and will override your global profile.";
-/// The notice without per-community profiles (`MyProfileTab.tsx:902-904`).
-pub const NOT_ENABLED_NOTICE: &str = "Customizing your avatar, banner, accent color, and bio \
-     for individual communities is not enabled on this instance. Community nicknames and \
-     pronouns are available for everyone.";
+/// The notice without per-community profiles (where `MyProfileTab.tsx:902-904` has its own).
+/// Flaxative's wording since the avatar no longer needs them (fluxer PR 4799).
+pub const NOT_ENABLED_NOTICE: &str = "Customizing your banner, accent color, and bio for \
+     individual communities is not enabled on this instance. You can still set a community \
+     nickname, pronouns, and a static avatar.";
+/// Flaxative's own: under the avatar's choices while the form is open but the account may not
+/// set a new avatar ([`community_avatar`](crate::profile_edit::limits::community_avatar)).
+pub const CONFIRM_EMAIL_FOR_COMMUNITY_AVATAR: &str =
+    "Confirm your email to use a custom avatar in this community.";
 /// The section's line with the email not confirmed, in a community scope
 /// (`MyProfileTab.tsx:105-108`).
 pub const CONFIRM_EMAIL_TO_EDIT_COMMUNITY: &str =
@@ -775,13 +780,15 @@ pub fn scope_row(app: &App) -> ScopeRow {
 }
 
 /// What the account may edit in the community `guild_id` (spec §5.3–§5.5): per-community
-/// profiles ([`per_guild_profiles`](crate::profile_edit::limits::per_guild_profiles)), its
-/// own nickname (the member menu's answer, `admin::perms::moderation_caps`: `CHANGE_NICKNAME`
+/// profiles ([`per_guild_profiles`](crate::profile_edit::limits::per_guild_profiles)), a new
+/// avatar ([`community_avatar`](crate::profile_edit::limits::community_avatar)), its own
+/// nickname (the member menu's answer, `admin::perms::moderation_caps`: `CHANGE_NICKNAME`
 /// and not timed out) and the account's profile limits.
 #[must_use]
 pub fn rights(app: &App, guild_id: Snowflake) -> CommunityRights {
     CommunityRights {
         per_guild: crate::profile_edit::limits::per_guild_profiles(&app.session),
+        avatar: crate::profile_edit::limits::community_avatar(&app.session),
         nickname: app
             .session
             .user()

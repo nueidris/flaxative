@@ -23,7 +23,7 @@ use flaxative_core::media_urls::AvatarSource;
 use flaxative_core::voice::MemberVoiceChange;
 use flaxative_core::{ApiRequest, ApiResult, CoreEvent, GuildKey, IdleState};
 use flaxative_platform::NotificationIcon;
-use flaxative_ui::images::{ImageLoader, LoadedImage};
+use flaxative_ui::images::ImageLoader;
 use fluxer_api::{ApiClient, ApiError};
 use fluxer_proto::models::{
     AckBody, EditChannelRequest, GuildCreateRequest, MemberVoicePatch, ReadStatesAckBulk,
@@ -430,7 +430,7 @@ pub async fn notification_icon(
 }
 
 async fn load_icon(loader: &dyn ImageLoader, url: Url) -> Option<NotificationIcon> {
-    let loaded = match tokio::time::timeout(ICON_TIMEOUT, loader.load(url)).await {
+    let loaded = match tokio::time::timeout(ICON_TIMEOUT, loader.load_shared(url)).await {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(error)) => {
             tracing::debug!(?error, "the notification's icon could not be loaded");
@@ -441,12 +441,8 @@ async fn load_icon(loader: &dyn ImageLoader, url: Url) -> Option<NotificationIco
             return None;
         }
     };
-    let still = match loaded {
-        LoadedImage::Still(image) => image,
-        // `format=png` asks for a still; an animation's first frame otherwise.
-        LoadedImage::Animated(frames) => frames.into_iter().next()?.image,
-        LoadedImage::Svg(_) => return None,
-    };
+    // `format=png` asks for a still; an animation's first frame otherwise.
+    let still = loaded.first()?;
     let (width, height) = still.dimensions();
-    NotificationIcon::from_rgba(width, height, still.into_raw())
+    NotificationIcon::from_rgba(width, height, still.as_raw().clone())
 }

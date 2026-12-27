@@ -987,12 +987,10 @@ async fn off_scenario_saves_only_what_the_server_takes() {
     let app = rig.choose(FORKED).await;
     let form = ready(&app);
     assert!(!form.rights.per_guild, "the notice shows");
-    assert!(!form.rights.custom_avatar() && !form.rights.custom_banner());
+    assert!(form.rights.custom_avatar() && !form.rights.custom_banner());
     let before = community_form(&app).draft.clone();
 
-    // "Use custom image" opens nothing; the bio and the colour do not change.
-    rig.page(profile::Message::Mode(ImageSlot::Avatar, AssetMode::Custom))
-        .await;
+    // The banner's "Use custom image" opens nothing; the bio and the colour do not change.
     rig.page(profile::Message::Change(ImageSlot::Banner)).await;
     assert_eq!(rig.screen.profile.source, None, "no source picker");
     rig.page(profile::Message::UploadFile).await;

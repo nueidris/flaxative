@@ -1,0 +1,20 @@
+{
+  "op": 0,
+  "d": {
+    "channel_id": "1554245923565993984",
+    "message_id": "1554250000000000002",
+    "guild_id": "1554245914976059392",
+    "votes": [
+      {
+        "user_id": "1554240000000000002",
+        "answer_id": 1
+      },
+      {
+        "answer_id": 2
+      },
+      {}
+    ]
+  },
+  "s": 72,
+  "t": "MESSAGE_POLL_VOTE_REMOVE_MANY"
+}

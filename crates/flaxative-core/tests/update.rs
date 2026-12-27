@@ -103,6 +103,21 @@ fn started(install: InstallCapability) -> (App, Vec<Effect>) {
     (app, effects)
 }
 
+#[test]
+fn missing_feed_disables_checks_and_keeps_the_releases_link_available() {
+    let (mut app, _) = started(InstallCapability::Manual(ManualReason::Unsupported));
+    assert!(update(&mut app, UpdateEvent::FeedUnavailable).is_empty());
+    assert_eq!(
+        app.machine.update.status,
+        UpdateStatus::Disabled(DisabledReason::NoFeed)
+    );
+    assert!(act(&mut app, UpdateAction::CheckNow).is_empty());
+    assert!(matches!(
+        act(&mut app, UpdateAction::OpenReleases).as_slice(),
+        [Effect::OpenUrl(url)] if url.as_str() == "https://github.com/nueidris/flaxative/releases"
+    ));
+}
+
 fn schedules(effects: &[Effect]) -> Vec<(TimerId, Duration)> {
     effects
         .iter()

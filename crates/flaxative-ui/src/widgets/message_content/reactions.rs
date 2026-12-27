@@ -10,13 +10,14 @@
 //! the add-reaction button (the emoji picker is Text chat 27's). Hidden when "Show emoji
 //! reactions on messages" (`render_reactions`) is off.
 //!
-//! A right click on a custom emoji's pill opens the emoji's menu in the original; nothing yet.
+//! A right click on a custom emoji pill opens the expression menu.
 
 use std::time::Duration;
 
 use flaxative_core::App;
 use flaxative_core::chat::EmojiRef;
 use flaxative_core::chat::reactions::ReactionModel;
+use flaxative_core::theme_css::{Part, States};
 use fluxer_proto::{ReactionEmoji, Snowflake};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
@@ -33,8 +34,10 @@ use crate::Element;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin;
 use crate::theme::tokens::Colors;
 use crate::widgets::emoji::{self, EmojiImages};
+use crate::widgets::panel::moving;
 
 /// `useHoverFloatingTooltip(500)`.
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -230,6 +233,7 @@ pub fn pill_style_in(theme: &Theme, me: bool, hovered: bool, surface: Surface) -
 /// What the user did in the row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    Context(Snowflake, Point),
     /// A pill was clicked: add the user's reaction, or take it back.
     Toggle(ReactionEmoji),
     /// "Click to view all reactions" of a pill's tooltip.
@@ -316,7 +320,7 @@ pub fn view<'a>(
 
 /// `emoji` `size` large from the pictures of the pill's size (the tooltip shows the pill's
 /// picture, `hoveredEmojiUrl`).
-fn emoji_view<'a, M: 'a>(
+pub(crate) fn emoji_view<'a, M: 'a>(
     emoji: &EmojiRef,
     size: f32,
     images: Option<EmojiImages<'_>>,
@@ -414,20 +418,26 @@ fn pill_content<'a, M: Clone + 'a>(
         }),
     ]
     .align_y(Center);
-    button(container(inner).padding(INNER).height(PILL_HEIGHT - 2.0))
+    let button = button(container(inner).padding(INNER).height(PILL_HEIGHT - 2.0))
         .padding(Padding::new(1.0))
         .style(move |theme: &Theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let style = pill_style_in(theme, me, hovered, surface);
-            button::Style {
+            let native = button::Style {
                 background: Some(style.background.into()),
                 text_color: style.text,
                 border: border::rounded(RADIUS).width(1).color(style.border),
                 ..button::Style::default()
-            }
+            };
+            skin::dressed_button(
+                theme,
+                Part::Reaction,
+                skin::row_states(false, hovered),
+                native,
+            )
         })
-        .on_press_maybe(on_press)
-        .into()
+        .on_press_maybe(on_press);
+    moving(Part::Reaction, States::NONE, button)
 }
 
 fn pill<'a>(reaction: &ReactionModel, draw: Draw<'_>) -> Element<'a, Message> {
@@ -440,6 +450,14 @@ fn pill<'a>(reaction: &ReactionModel, draw: Draw<'_>) -> Element<'a, Message> {
         Surface::Message,
         Some(Message::Toggle(emoji.clone())),
     );
+    let button = match emoji.id {
+        Some(id) => crate::screens::main::message_actions::row_input(
+            button,
+            move |position| Message::Context(id, position),
+            None,
+        ),
+        None => button,
+    };
     // The card is open only while the pill counts as hovered: its emoji plays as the pill's.
     let card = tooltip_card(reaction, images, animate);
     IcedElement::new(HoverCard {

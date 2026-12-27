@@ -57,6 +57,33 @@ fn switch(value: &StoredValue) -> Option<bool> {
 
 // --- [appearance] -------------------------------------------------------------------------
 
+/// Device-local application typeface. Existing profiles keep their bundled/CSS default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AppFontKind {
+    #[default]
+    FluxerSans,
+    System,
+}
+
+impl AppFontKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FluxerSans => "fluxer_sans",
+            Self::System => "system",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fluxer_sans" => Some(Self::FluxerSans),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
 /// The `[appearance]` table: this machine's zoom and how the theme is chosen (spec §6.3,
 /// §7.3; the original's `AccountTheme.ts` keeps the same two theme values locally).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +101,8 @@ pub struct AppearanceLocal {
     /// chosen, so a file with the default stays byte for byte what it was before the key
     /// existed.
     pub system_title_bar: Option<bool>,
+    /// The default app face; an explicitly selected CSS face still takes precedence.
+    pub app_font: AppFontKind,
 }
 
 impl Default for AppearanceLocal {
@@ -84,6 +113,7 @@ impl Default for AppearanceLocal {
             theme_sync: true,
             local_theme: Theme::Dark,
             system_title_bar: None,
+            app_font: AppFontKind::default(),
         }
     }
 }
@@ -96,13 +126,15 @@ pub enum AppearanceKey {
     LocalTheme,
     /// `system_title_bar` (#1500), written only once chosen.
     SystemTitleBar,
+    AppFont,
 }
 
-stored_keys!(AppearanceKey, 4, [
+stored_keys!(AppearanceKey, 5, [
     Zoom => "zoom",
     ThemeSync => "theme_sync",
     LocalTheme => "local_theme",
     SystemTitleBar => "system_title_bar",
+    AppFont => "app_font",
 ]);
 
 impl AppearanceLocal {
@@ -125,17 +157,22 @@ impl AppearanceLocal {
             AppearanceKey::SystemTitleBar => {
                 StoredValue::Bool(self.system_title_bar.unwrap_or(false))
             }
+            AppearanceKey::AppFont => StoredValue::Text(self.app_font.as_str().to_owned()),
         }
     }
 
     /// The table as names and values, in the order of [`AppearanceKey::ALL`];
     /// `system_title_bar` only once chosen (while the desktop decides, a file without the key
-    /// reads as that), so a default table is written as before the key existed.
+    /// reads as that), and the default app font is omitted, so an unchanged table remains unchanged.
     #[must_use]
     pub fn stored(&self) -> Vec<(&'static str, StoredValue)> {
         AppearanceKey::ALL
             .into_iter()
-            .filter(|key| *key != AppearanceKey::SystemTitleBar || self.system_title_bar.is_some())
+            .filter(|key| match key {
+                AppearanceKey::SystemTitleBar => self.system_title_bar.is_some(),
+                AppearanceKey::AppFont => self.app_font != AppFontKind::default(),
+                _ => true,
+            })
             .map(|key| (key.as_str(), self.get(key)))
             .collect()
     }
@@ -155,6 +192,11 @@ impl AppearanceLocal {
                 (Some(AppearanceKey::LocalTheme), StoredValue::Text(text)) => {
                     if let Some(theme) = Theme::ALL.into_iter().find(|t| t.as_str() == text) {
                         self.local_theme = theme;
+                    }
+                }
+                (Some(AppearanceKey::AppFont), StoredValue::Text(text)) => {
+                    if let Some(font) = AppFontKind::parse(text) {
+                        self.app_font = font;
                     }
                 }
                 (Some(AppearanceKey::SystemTitleBar), _) => {
@@ -200,6 +242,8 @@ pub struct AccessibilityLocal {
     /// "Show community tags" (#1530): the chips after members' names. On by default; written
     /// only while it is off, as [`show_member_name_styles`](Self::show_member_name_styles).
     pub show_community_tags: bool,
+    /// Desktop Smooth scrolling preference, independent from reduced motion. On by default.
+    pub smooth_scrolling: bool,
 }
 
 impl Default for AccessibilityLocal {
@@ -214,6 +258,7 @@ impl Default for AccessibilityLocal {
             keep_sticker_animation: false,
             show_member_name_styles: true,
             show_community_tags: true,
+            smooth_scrolling: true,
         }
     }
 }
@@ -228,9 +273,10 @@ pub enum AccessibilityKey {
     KeepStickerAnimation,
     ShowMemberNameStyles,
     ShowCommunityTags,
+    SmoothScrolling,
 }
 
-stored_keys!(AccessibilityKey, 7, [
+stored_keys!(AccessibilityKey, 8, [
     SyncReducedMotion => "sync_reduced_motion",
     ReducedMotion => "reduced_motion",
     KeepAnimatedEmoji => "keep_animated_emoji_under_reduced_motion",
@@ -238,6 +284,7 @@ stored_keys!(AccessibilityKey, 7, [
     KeepStickerAnimation => "keep_sticker_animation_under_reduced_motion",
     ShowMemberNameStyles => "show_member_name_styles",
     ShowCommunityTags => "show_community_tags",
+    SmoothScrolling => "smooth_scrolling",
 ]);
 
 impl AccessibilityLocal {
@@ -255,6 +302,7 @@ impl AccessibilityLocal {
             AccessibilityKey::KeepStickerAnimation => self.keep_sticker_animation,
             AccessibilityKey::ShowMemberNameStyles => self.show_member_name_styles,
             AccessibilityKey::ShowCommunityTags => self.show_community_tags,
+            AccessibilityKey::SmoothScrolling => self.smooth_scrolling,
         })
     }
 
@@ -268,6 +316,7 @@ impl AccessibilityLocal {
             .filter(|key| match key {
                 AccessibilityKey::ShowMemberNameStyles => !self.show_member_name_styles,
                 AccessibilityKey::ShowCommunityTags => !self.show_community_tags,
+                AccessibilityKey::SmoothScrolling => !self.smooth_scrolling,
                 _ => true,
             })
             .map(|key| (key.as_str(), self.get(key)))
@@ -288,6 +337,7 @@ impl AccessibilityLocal {
                 AccessibilityKey::KeepStickerAnimation => self.keep_sticker_animation = on,
                 AccessibilityKey::ShowMemberNameStyles => self.show_member_name_styles = on,
                 AccessibilityKey::ShowCommunityTags => self.show_community_tags = on,
+                AccessibilityKey::SmoothScrolling => self.smooth_scrolling = on,
             }
         }
     }
@@ -727,6 +777,10 @@ pub enum LocalChange {
     NarratorVoice(Option<NarratorVoice>),
     /// `[read_aloud] narration` (read aloud).
     Narration(Narration),
+    /// Device-local application typeface.
+    AppFont(AppFontKind),
+    /// Device-local preference, independent from reduced motion.
+    SmoothScrolling(bool),
 }
 
 /// The local tables, borrowed from [`LocalSettings`](crate::LocalSettings).
@@ -764,6 +818,8 @@ impl LocalChange {
             Self::NaturalVoice(on) => tables.read_aloud.natural_voice = on,
             Self::NarratorVoice(voice) => tables.read_aloud.narrator_voice = voice,
             Self::Narration(mode) => tables.read_aloud.narration = mode,
+            Self::AppFont(font) => tables.appearance.app_font = font,
+            Self::SmoothScrolling(on) => tables.accessibility.smooth_scrolling = on,
         }
     }
 }

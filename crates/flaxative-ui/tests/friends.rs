@@ -364,8 +364,19 @@ fn leave_group_switches() {
 
 #[test]
 fn blocked_users_unblock_and_menu() {
-    let app = dailyuse_app();
+    let mut app = dailyuse_app();
+    user(
+        &mut app,
+        UserAction::OpenSettings(Some(flaxative_core::SettingsTab::BlockedUsers)),
+    );
     let model = blocked_users::model(&app);
+    assert_eq!(
+        flaxative_ui::screens::settings::model(&app).panels,
+        [flaxative_ui::screens::settings::Panel::BlockedUsers(
+            model.clone()
+        )],
+        "the working list is the whole standalone page"
+    );
     assert_eq!(model.title, "Blocked users");
     let row = model.rows.first().expect("mallory");
     assert_eq!(row.user, Snowflake(MALLORY));

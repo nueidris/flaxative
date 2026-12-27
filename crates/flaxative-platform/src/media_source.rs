@@ -466,20 +466,32 @@ impl Inner {
                 return;
             }
         }
-        let inner = Arc::clone(this);
+        let fetch = ReadAhead {
+            inner: Arc::clone(this),
+            index,
+        };
         this.handle.spawn(async move {
-            let result =
-                fetch_block(inner.client.clone(), inner.url.clone(), index, inner.len).await;
-            let mut blocks = inner.blocks();
-            blocks.in_flight.remove(&index);
-            match result {
-                Ok(bytes) => blocks.insert(index, bytes),
+            let inner = &fetch.inner;
+            match fetch_block(inner.client.clone(), inner.url.clone(), index, inner.len).await {
+                Ok(bytes) => inner.blocks().insert(index, bytes),
                 // The reader fetches it again when it gets there, and reports the error then.
                 Err(error) => tracing::debug!(%error, index, "a media read-ahead failed"),
             }
-            drop(blocks);
-            inner.fetched.notify_all();
         });
+    }
+}
+
+/// A block marked in flight by [`Inner::prefetch`]. The mark goes with this, also when the
+/// runtime ends and drops the task: a reader waiting for the block would never wake otherwise.
+struct ReadAhead {
+    inner: Arc<Inner>,
+    index: u64,
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.inner.blocks().in_flight.remove(&self.index);
+        self.inner.fetched.notify_all();
     }
 }
 

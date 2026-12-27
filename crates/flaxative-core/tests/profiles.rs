@@ -69,7 +69,7 @@ fn fetches(effects: &[Effect]) -> Vec<(flaxative_core::EffectId, Snowflake, Opti
         .filter_map(|effect| match effect {
             Effect::Api {
                 id,
-                req: ApiRequest::FetchProfile { user_id, guild_id },
+                req: ApiRequest::FetchCachedProfile { user_id, guild_id },
             } => Some((*id, *user_id, *guild_id)),
             _ => None,
         })
@@ -93,8 +93,193 @@ fn answer(
     }))
 }
 
+fn cached_answer(
+    app: &mut App,
+    id: flaxative_core::EffectId,
+    user_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    profile: UserProfileResponse,
+) -> Vec<Effect> {
+    app.apply(CoreEvent::Api(ApiResult::CachedProfile {
+        id,
+        user_id,
+        guild_id,
+        profile: Box::new(profile),
+    }))
+}
+
+fn named_profile(name: &str) -> UserProfileResponse {
+    let mut profile = fixture_profile();
+    profile.user.global_name = Some(name.to_owned());
+    if let Some(member) = &mut profile.guild_member {
+        member.nick = Some(name.to_owned());
+    }
+    profile
+}
+
 #[test]
-fn opening_fetches_once_and_shows_the_skeleton_meanwhile() {
+fn retired_cache_reply_cannot_hydrate_any_store_or_replace_a_fresh_request() {
+    let mut app = app();
+    let key = ProfileKey {
+        user_id: ADA,
+        guild_id: Some(GUILD),
+    };
+    let old = fetches(&open(&mut app, ADA, Some(GUILD)))[0].0;
+    let effects = app.apply(CoreEvent::Gateway(GatewayEvent::GuildMemberUpdate {
+        guild_id: GUILD,
+        member: member(ADA, "updated"),
+    }));
+    let fresh = fetches(&effects);
+    assert_eq!(fresh.len(), 1);
+    let fresh = fresh[0].0;
+    assert_ne!(old, fresh);
+
+    // Force a gap so a stale reply would be able to hydrate a member if allowed
+    // past the central gate (the real hydrator only fills missing records).
+    app.guilds.by_id.get_mut(&GUILD).unwrap().members.remove(&ADA);
+    let before = app.users.get(ADA).cloned();
+    assert!(cached_answer(&mut app, old, ADA, Some(GUILD), named_profile("old")).is_empty());
+    assert!(cached_answer(&mut app, fresh, ADA, None, named_profile("wrong context")).is_empty());
+    assert_eq!(app.users.get(ADA), before.as_ref());
+    assert!(!app.guilds.by_id[&GUILD].members.contains_key(&ADA));
+    assert!(app.profiles.is_fetching(key));
+    assert!(matches!(app.profiles.entry(key), Some(ProfileEntry::Loading)));
+
+    let effects = cached_answer(&mut app, fresh, ADA, Some(GUILD), named_profile("fresh"));
+    assert!(!app.profiles.is_fetching(key));
+    assert!(matches!(app.profiles.entry(key), Some(ProfileEntry::Loaded(profile))
+        if profile.user.global_name.as_deref() == Some("fresh")));
+    assert_eq!(app.users.get(ADA).unwrap().global_name.as_deref(), Some("fresh"));
+    assert_eq!(app.guilds.by_id[&GUILD].members[&ADA].nick.as_deref(), Some("fresh"));
+    let expiry = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Schedule { id, after } if *after == std::time::Duration::from_secs(60) => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("current profile expiry");
+
+    // An old duplicate must not overwrite the new data nor renew its expiry.
+    assert!(cached_answer(&mut app, old, ADA, Some(GUILD), named_profile("old")).is_empty());
+    assert_eq!(app.users.get(ADA).unwrap().global_name.as_deref(), Some("fresh"));
+
+    // A shown, loaded profile survives an invalidation while its replacement loads;
+    // the previous expiry timer must not remove it.
+    let effects = app.apply(CoreEvent::Gateway(GatewayEvent::GuildMemberUpdate {
+        guild_id: GUILD,
+        member: member(ADA, "changed again"),
+    }));
+    let next = fetches(&effects);
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].0, fresh);
+    app.apply(CoreEvent::Timer(expiry));
+    assert!(matches!(app.profiles.entry(key), Some(ProfileEntry::Loaded(profile))
+        if profile.user.global_name.as_deref() == Some("fresh")));
+    assert!(app.profiles.is_fetching(key));
+}
+
+#[test]
+fn hidden_cache_requests_retire_on_member_or_guild_invalidation() {
+    let key = ProfileKey {
+        user_id: ADA,
+        guild_id: Some(GUILD),
+    };
+    for event in [
+        GatewayEvent::GuildMemberUpdate {
+            guild_id: GUILD,
+            member: member(ADA, "new"),
+        },
+        GatewayEvent::GuildDelete {
+            id: GUILD,
+            unavailable: false,
+        },
+    ] {
+        let mut app = app();
+        let effects = app.apply(CoreEvent::User(UserAction::FetchProfile {
+            user_id: ADA,
+            guild_id: Some(GUILD),
+        }));
+        let id = fetches(&effects)[0].0;
+        let effects = app.apply(CoreEvent::Gateway(event));
+        assert!(fetches(&effects).is_empty(), "no visible profile to refresh");
+        assert!(!app.profiles.is_fetching(key));
+        assert!(app.profiles.entry(key).is_none());
+        let before = app.users.get(ADA).cloned();
+        assert!(cached_answer(&mut app, id, ADA, Some(GUILD), named_profile("old")).is_empty());
+        assert_eq!(app.users.get(ADA), before.as_ref());
+        assert!(app.profiles.entry(key).is_none());
+    }
+}
+
+#[test]
+fn own_user_update_retires_hidden_cache_request() {
+    let mut app = app();
+    let key = ProfileKey {
+        user_id: CHARLIE,
+        guild_id: None,
+    };
+    let effects = app.apply(CoreEvent::User(UserAction::FetchProfile {
+        user_id: CHARLIE,
+        guild_id: None,
+    }));
+    let old = fetches(&effects)[0].0;
+    let user = app.session.user().cloned().expect("logged in");
+    let effects = app.apply(CoreEvent::Gateway(GatewayEvent::UserUpdate(Box::new(user))));
+    assert!(fetches(&effects).is_empty());
+    assert!(!app.profiles.is_fetching(key));
+    assert!(app.profiles.entry(key).is_none());
+    let before = app.users.get(CHARLIE).cloned();
+    let mut stale = named_profile("stale own user");
+    stale.user.id = CHARLIE;
+    stale.guild_member = None;
+    stale.guild_member_profile = None;
+    assert!(cached_answer(&mut app, old, CHARLIE, None, stale).is_empty());
+    assert_eq!(app.users.get(CHARLIE), before.as_ref());
+}
+
+#[test]
+fn ready_reopen_and_logout_reject_retired_cache_replies() {
+    let mut app = app();
+    let key = ProfileKey {
+        user_id: ADA,
+        guild_id: Some(GUILD),
+    };
+    let old = fetches(&open(&mut app, ADA, Some(GUILD)))[0].0;
+    app.apply(CoreEvent::Gateway(dispatch(READY)));
+    assert!(!app.profiles.is_fetching(key));
+    let before = app.users.get(ADA).cloned();
+    assert!(cached_answer(&mut app, old, ADA, Some(GUILD), named_profile("old")).is_empty());
+    assert_eq!(app.users.get(ADA), before.as_ref());
+
+    app.apply(CoreEvent::User(UserAction::CloseProfile));
+    let fresh = fetches(&open(&mut app, ADA, Some(GUILD)))[0].0;
+    assert_ne!(old, fresh);
+    app.apply(CoreEvent::User(UserAction::Logout));
+    let after_logout = app.users.get(ADA).cloned();
+    assert!(cached_answer(&mut app, fresh, ADA, Some(GUILD), named_profile("old")).is_empty());
+    assert_eq!(app.users.get(ADA), after_logout.as_ref());
+    assert!(app.profiles.entry(key).is_none());
+}
+
+#[test]
+fn direct_profile_result_preserves_existing_hydration_without_a_cache_ticket() {
+    let mut app = app();
+    let key = ProfileKey {
+        user_id: ADA,
+        guild_id: Some(GUILD),
+    };
+    app.guilds.by_id.get_mut(&GUILD).unwrap().members.remove(&ADA);
+    // Moderation and community editing still return the original uncorrelated result.
+    answer(&mut app, ADA, Some(GUILD), named_profile("direct"));
+    assert_eq!(app.users.get(ADA).unwrap().global_name.as_deref(), Some("direct"));
+    assert_eq!(app.guilds.by_id[&GUILD].members[&ADA].nick.as_deref(), Some("direct"));
+    assert!(matches!(app.profiles.entry(key), Some(ProfileEntry::Loaded(_))));
+}
+
+#[test]
+fn opening_fetches_once_and_marks_the_profile_loading() {
     let mut app = app();
     let effects = open(&mut app, ADA, Some(GUILD));
     assert_eq!(fetches(&effects).len(), 1);
@@ -498,6 +683,30 @@ fn resting_on_a_trigger_preloads_the_profile() {
     assert_eq!(fetches(&app.apply(CoreEvent::Timer(second)))[0].1, CHARLIE);
 }
 
+#[test]
+fn repeated_enter_keeps_the_deadline_and_a_click_supersedes_pending_preload() {
+    let mut app = app();
+    let timer = schedules(&hover(&mut app, ADA, true))[0].0;
+    assert!(schedules(&hover(&mut app, ADA, true)).is_empty());
+    assert_eq!(fetches(&app.apply(CoreEvent::Timer(timer)))[0].1, ADA);
+
+    let pending = schedules(&hover(&mut app, RELAY, true))[0].0;
+    assert_eq!(fetches(&open(&mut app, CHARLIE, None))[0].1, CHARLIE);
+    assert!(fetches(&app.apply(CoreEvent::Timer(pending))).is_empty());
+}
+
+#[test]
+fn pending_profile_hover_does_not_cross_sessions() {
+    let mut app = app();
+    let timer = schedules(&hover(&mut app, ADA, true))[0].0;
+    app.apply(CoreEvent::Gateway(dispatch(READY)));
+    assert!(fetches(&app.apply(CoreEvent::Timer(timer))).is_empty());
+
+    let timer = schedules(&hover(&mut app, ADA, true))[0].0;
+    app.apply(CoreEvent::User(UserAction::Logout));
+    assert!(fetches(&app.apply(CoreEvent::Timer(timer))).is_empty());
+}
+
 /// A member of [`GUILD`] as a `GUILD_MEMBER_UPDATE` carries it.
 fn member(user_id: Snowflake, nick: &str) -> Box<fluxer_proto::GuildMember> {
     Box::new(
@@ -560,14 +769,27 @@ fn profiles_forget_on_member_update() {
         guild_id: GUILD,
         member: member(RELAY, "relay"),
     }));
-    assert_eq!(fetches(&effects).len(), 1);
-    assert_eq!(fetches(&effects)[0].1, RELAY);
-    assert_eq!(fetches(&effects)[0].2, Some(GUILD));
-    // It keeps showing what it had until the answer comes, and asks only once.
+    let first = fetches(&effects);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1, RELAY);
+    assert_eq!(first[0].2, Some(GUILD));
+    // Keep the visible data while loading. A *new* member update invalidates
+    // the outstanding response, so it requests again with a distinct ticket.
     assert!(loaded(&app, key(RELAY, Some(GUILD))));
     let effects = app.apply(CoreEvent::Gateway(GatewayEvent::GuildMemberUpdate {
         guild_id: GUILD,
         member: member(RELAY, "relay again"),
     }));
-    assert!(fetches(&effects).is_empty());
+    let next = fetches(&effects);
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].0, first[0].0);
+    assert_eq!((next[0].1, next[0].2), (RELAY, Some(GUILD)));
+    assert!(loaded(&app, key(RELAY, Some(GUILD))));
+    assert!(cached_answer(
+        &mut app, first[0].0, RELAY, Some(GUILD), named_profile("retired")
+    ).is_empty());
+    assert!(app.profiles.is_fetching(key(RELAY, Some(GUILD))));
+    cached_answer(&mut app, next[0].0, RELAY, Some(GUILD), named_profile("fresh"));
+    assert!(matches!(app.profiles.entry(key(RELAY, Some(GUILD))),
+        Some(ProfileEntry::Loaded(profile)) if profile.user.global_name.as_deref() == Some("fresh")));
 }

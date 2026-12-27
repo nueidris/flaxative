@@ -109,13 +109,13 @@ impl Reason {
     #[must_use]
     pub const fn sentence(self) -> &'static str {
         match self {
-            Self::Forbidden => "Game detection is turned off for this run of Flaxative.",
+            Self::Forbidden => crate::product_text!("Game detection is turned off for this run of ", "."),
             Self::Off => "Game detection is turned off by the --no-games option.",
             Self::Sandboxed => {
-                "Flaxative runs in a sandbox (Flatpak or Snap) and cannot see the programs you \
-                 run."
+                crate::product_text!("", " runs in a sandbox (Flatpak or Snap) and cannot see the programs you \
+                 run.")
             }
-            Self::NoProc => "This system does not let Flaxative see the programs you run.",
+            Self::NoProc => crate::product_text!("This system does not let ", " see the programs you run."),
             Self::Unsupported => "Game detection is not available on this system.",
             Self::Failed => {
                 "Game detection stopped after an error. Turn it off and on again to retry."

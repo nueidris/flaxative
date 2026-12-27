@@ -56,6 +56,9 @@ use serde_json::Value;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server may take to acknowledge a heartbeat before the connection counts as dead.
 const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a RESUME may go without RESUMED or a replayed dispatch before its session is given
+/// up. Heartbeats do not cover this: the server may acknowledge them and never resume.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(20);
 /// First heartbeat after this fraction of the interval (`GatewaySocket.ts`, `firstHeartbeatDelay`).
 const FIRST_HEARTBEAT_NUMERATOR: u64 = 8;
 const FIRST_HEARTBEAT_DENOMINATOR: u64 = 10;
@@ -163,6 +166,8 @@ pub enum Output {
 enum HeartbeatDue {
     /// On the tick scheduled at HELLO (the machine has not seen the clock on this socket yet).
     NextTick,
+    /// This long after the tick asked for at HELLO, which only reads the clock.
+    AfterNextTick(Duration),
     /// At this instant.
     At(Instant),
 }
@@ -189,6 +194,9 @@ pub struct GatewayMachine {
     session_id: Option<String>,
     last_seq: Option<u64>,
     heartbeat: Option<Heartbeat>,
+    /// When to give up on the RESUME sent. `None` outside [`GatewayState::Resuming`], and there
+    /// until the next tick starts the wait (again, after a replayed dispatch).
+    resume_deadline: Option<Instant>,
     /// Reconnects since the session last worked (READY or RESUMED); the backoff exponent.
     reconnect_attempts: u32,
     /// `d` of the last op 3 handed to the machine, exactly as sent: carried by `IDENTIFY`
@@ -214,6 +222,7 @@ impl GatewayMachine {
             session_id: None,
             last_seq: None,
             heartbeat: None,
+            resume_deadline: None,
             reconnect_attempts: 0,
             presence: None,
             rng: SplitMix64(seed),
@@ -260,6 +269,7 @@ impl GatewayMachine {
         match input {
             Input::SocketOpen => {
                 self.heartbeat = None;
+                self.resume_deadline = None;
                 self.set_state(GatewayState::Connecting, &mut out);
                 out.push(Output::ScheduleTick(HELLO_TIMEOUT));
             }
@@ -400,13 +410,19 @@ impl GatewayMachine {
 
         let base = interval_ms * FIRST_HEARTBEAT_NUMERATOR / FIRST_HEARTBEAT_DENOMINATOR;
         let max_jitter = FIRST_HEARTBEAT_MAX_JITTER_MS.min(interval_ms / 20);
-        let first = base + self.rng.uniform(0, max_jitter);
+        let first = Duration::from_millis(base + self.rng.uniform(0, max_jitter));
+        // A resume has a second deadline to keep, so it needs the clock now.
+        let (due, tick) = if self.state == GatewayState::Resuming {
+            (HeartbeatDue::AfterNextTick(first), Duration::ZERO)
+        } else {
+            (HeartbeatDue::NextTick, first)
+        };
         self.heartbeat = Some(Heartbeat {
             interval: Duration::from_millis(interval_ms),
-            due: HeartbeatDue::NextTick,
+            due,
             ack_deadline: None,
         });
-        out.push(Output::ScheduleTick(Duration::from_millis(first)));
+        out.push(Output::ScheduleTick(tick));
     }
 
     fn on_dispatch(&mut self, frame: Envelope, out: &mut Vec<Output>) {
@@ -414,6 +430,8 @@ impl GatewayMachine {
             tracing::debug!("ignoring dispatch before HELLO");
             return;
         }
+        // The replay is under way (or RESUMED ends it).
+        self.resume_deadline = None;
         // The sequence number advances even if the payload turns out to be unusable: a later
         // RESUME must not ask for the same bad frame again.
         if let Some(seq) = frame.s {
@@ -505,27 +523,34 @@ impl GatewayMachine {
             self.reconnect(after, out);
             return;
         }
-        let due = match heartbeat.due {
-            HeartbeatDue::NextTick => true,
-            HeartbeatDue::At(at) => now >= at,
-        };
+        if self.state == GatewayState::Resuming {
+            let deadline = *self.resume_deadline.get_or_insert(now + RESUME_TIMEOUT);
+            if now >= deadline {
+                tracing::warn!("RESUME not answered in time; starting a new session");
+                self.clear_session();
+                let after = self.backoff();
+                self.reconnect(after, out);
+                return;
+            }
+        }
         let mut next = match heartbeat.due {
             HeartbeatDue::NextTick => now,
+            HeartbeatDue::AfterNextTick(delay) => now + delay,
             HeartbeatDue::At(at) => at,
         };
-        if due {
+        if now >= next {
             out.push(Output::Send(Envelope::heartbeat(self.last_seq)));
             next = now + heartbeat.interval;
-            heartbeat.due = HeartbeatDue::At(next);
             // An older unanswered heartbeat keeps its (earlier) deadline.
             heartbeat
                 .ack_deadline
                 .get_or_insert(now + HEARTBEAT_ACK_TIMEOUT);
         }
-        let wake = match heartbeat.ack_deadline {
-            Some(deadline) => deadline.min(next),
-            None => next,
-        };
+        heartbeat.due = HeartbeatDue::At(next);
+        let wake = [heartbeat.ack_deadline, self.resume_deadline]
+            .into_iter()
+            .flatten()
+            .fold(next, Instant::min);
         self.heartbeat = Some(heartbeat);
         out.push(Output::ScheduleTick(wake.saturating_duration_since(now)));
     }
@@ -533,6 +558,7 @@ impl GatewayMachine {
     /// Gives up on the current socket and asks for a new one.
     fn reconnect(&mut self, after: Duration, out: &mut Vec<Output>) {
         self.heartbeat = None;
+        self.resume_deadline = None;
         self.set_state(GatewayState::Reconnecting, out);
         out.push(Output::Reconnect {
             resume: self.session_id.is_some() && self.last_seq.is_some(),

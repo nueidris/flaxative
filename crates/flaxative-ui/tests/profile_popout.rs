@@ -19,6 +19,7 @@ macro_rules! assert_actions {
 }
 
 mod common;
+mod headless;
 use common::{ADA, GUILD, app_with_history, dispatch};
 
 const MEMBER_LIST: &str = include_str!("../../../fixtures/gateway/guild_member_list_update.json");
@@ -79,6 +80,85 @@ fn it_opens_right_of_the_target_and_flips_left_at_the_edge() {
     // Taller than the window: pinned to the top padding.
     let tall = Size::new(profile_popout::WIDTH, 900.0);
     assert_eq!(place(author, tall, WINDOW).y, pad);
+}
+
+#[test]
+fn cold_profile_paints_gateway_membership_then_fills_in_the_profile() {
+    let mut app = app();
+    let mut local = Local::default();
+    open(
+        &mut app,
+        &mut local,
+        ADA,
+        Rectangle::new(Point::ORIGIN, Size::new(248.0, 40.0)),
+    );
+    let model = profile::popout(&app).unwrap();
+    assert_eq!(model.load, profile::ProfileLoad::Loading);
+    let profile::MemberSince::Guild { joined, .. } = &model.member_since else {
+        panic!("expected a hydrated guild member");
+    };
+    assert!(model.bio.is_none());
+    let cold = card_texts(&app, &local);
+    assert!(cold.contains(&model.display_name));
+    assert!(cold.contains(joined));
+    assert!(cold.iter().any(|line| line == "Loading profile…"));
+
+    answer(&mut app, ADA, PROFILE);
+    let warm = profile::popout(&app).unwrap();
+    assert_eq!(warm.load, profile::ProfileLoad::Loaded);
+    assert!(warm.bio.is_some());
+    let texts = card_texts(&app, &local);
+    assert!(texts.iter().all(|line| line != "Loading profile…"));
+}
+
+fn card_texts(app: &App, local: &Local) -> Vec<String> {
+    let model = profile::popout(app).unwrap();
+    let mut harness = headless::Harness::new();
+    let mut frame = harness.frame(profile_popout::card(&model, app, &local.media));
+    harness.texts(&mut frame)
+}
+
+#[test]
+fn late_guild_answer_does_not_fill_a_global_card_for_the_same_user() {
+    let mut app = app();
+    let mut local = Local::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(248.0, 40.0));
+    open(&mut app, &mut local, ADA, bounds);
+    for action in main::update(
+        &mut local,
+        main::Message::OpenProfile {
+            user_id: Snowflake(ADA),
+            guild_id: None,
+            bounds,
+        },
+        &app,
+    ) {
+        app.apply(CoreEvent::User(action));
+    }
+    answer(&mut app, ADA, PROFILE);
+    let model = profile::popout(&app).unwrap();
+    assert_eq!(model.guild_id, None);
+    assert_eq!(model.load, profile::ProfileLoad::Loading);
+    assert!(model.bio.is_none());
+    assert!(model.roles.is_empty());
+    let texts = card_texts(&app, &local);
+    assert!(texts.iter().any(|line| line == "Loading profile…"));
+    assert!(texts.iter().all(|line| line != "Member since"));
+}
+
+#[test]
+fn switching_profile_ignores_a_late_answer_for_the_previous_user() {
+    let mut app = app();
+    let mut local = Local::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(248.0, 40.0));
+    open(&mut app, &mut local, ADA, bounds);
+    open(&mut app, &mut local, common::CHARLIE, bounds);
+    let current = |app: &App| profile::popout(app).unwrap().user_id;
+    assert_eq!(current(&app), Snowflake(common::CHARLIE));
+    answer(&mut app, ADA, PROFILE);
+    assert_eq!(current(&app), Snowflake(common::CHARLIE));
+    answer(&mut app, common::CHARLIE, CHARLIE_PROFILE);
+    assert_eq!(current(&app), Snowflake(common::CHARLIE));
 }
 
 #[test]

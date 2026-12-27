@@ -6,6 +6,17 @@ The release side of the auto-update (`docs/superpowers/specs/2026-11-13-fluxer-n
 §3.2–§3.5): it turns the packages one release run built into the update manifest the client
 reads, and moves the channel feeds of the fixed Forgejo release `update-feed`.
 
+**Aurora has no approved release channel and publishes nothing yet.** Every job in the
+inherited release, preview and promote workflows is disabled, as is CI's release dispatch.
+The feed-swap, mirror and promote scripts refuse real execution before credentials,
+dependencies or network commands. Offline packaging, manifest construction and explicitly
+enabled dry runs remain available. The mirror defaults to the fork's repository
+`nueidris/flaxative` for simulation and refuses any real run. The inherited upstream design,
+identifiers and historical examples below are retained only as attribution and fixture
+context, not Aurora deployment instructions. Do **not** create an upstream tag/release,
+configure upstream credentials, or dispatch a workflow through `tools/fj.sh` (that
+general-purpose script remains unchanged).
+
 - `manifest.jq` builds the schema-1 manifest of one release from the two asset fragments
   `cargo xtask package` writes next to each package (`dist/<package>.asset.json`:
   `{"platform","kind","name","sha256","size"}`, plus the `velopack` object of the Windows
@@ -106,8 +117,9 @@ starts it.
 
 ## The GitHub mirror
 
-Every release is also copied to the GitHub Releases of the public repository
-[chdao/flaxative](https://github.com/chdao/flaxative), by `github-mirror.sh`. It is only a copy:
+Historically the upstream project also copied each release to the GitHub Releases of
+[chdao/flaxative](https://github.com/chdao/flaxative), by `github-mirror.sh`. Aurora does not
+perform that copy. In the inherited design it was only a copy:
 the Forgejo releases, the update feeds and the updater neither read nor wait for it, and a
 mirror failure never fails or rolls back anything on Forgejo (the workflow step logs a warning
 and exits 0).
@@ -131,27 +143,14 @@ and exits 0).
   Forgejo (`…/src/commit/<sha>`) and its `.tar.gz` archive, the corresponding source the AGPL
   asks for. Publishing again is idempotent: an existing release gets its notes updated and its
   three assets replaced, and a stable one is never turned back into a prerelease.
-- **The secret.** A fine-grained GitHub personal access token with access to the repository
-  chdao/flaxative only and the permission **Contents: Read and write** (releases and tags),
-  stored as the Forgejo Actions secret **`GH_RELEASE_TOKEN`** of charles/fluxer-native
-  (Settings → Actions → Secrets). Until it exists, both workflows log "GitHub mirror: skipped,
-  the Actions secret GH_RELEASE_TOKEN is not set" and go on. When the token expires, the step
-  warns on every run; renew it under the same name. It reaches curl only through a mode-600
-  header file (`-H @file`), never a command line, and the script switches tracing off.
+- **Historical credentials.** Upstream used a fine-grained GitHub personal access token stored
+  in its own Forgejo Actions secret. Do not configure an upstream token for Aurora. No
+  real release channel or publishing credentials have been approved for this fork.
 
-By hand (needs `GH_RELEASE_TOKEN`; `mirror` and `promote` also read the Forgejo release with
-`GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_TOKEN`):
-
-```sh
-tools/release/github-mirror.sh publish <version> <dir with the 3 assets> <notes.md> <commit> <true|false>
-tools/release/github-mirror.sh mirror  <version> <true|false>   # from the Forgejo release
-tools/release/github-mirror.sh promote <version>
-tools/release/github-mirror.sh prune   <keep>
-```
-
-`GITHUB_REPOSITORY_MIRROR` names another repository (default `chdao/flaxative`; set but empty,
-the script refuses to run). `GH_MIRROR_DRY_RUN=1` makes no request and prints every call it
-would make (method, URL, JSON payload or uploaded file); `GH_MIRROR_DRY_RUN_DIR` then supplies
+For offline simulation only, set `GH_MIRROR_DRY_RUN=1` before any mirror command. The default
+repository is `nueidris/flaxative`; an explicit synthetic repository can be used for fixtures,
+and an empty `GITHUB_REPOSITORY_MIRROR` is rejected. Dry runs make no request and print
+the hypothetical method, URL, payload or uploaded file. `GH_MIRROR_DRY_RUN_DIR` then supplies
 what it reads (`github/tags/<tag>.json`, `github/releases.<page>.json`,
 `forgejo/<tag>.json`, `forgejo/<tag>/<asset>`; the script's header has the details).
 `xtask/tests/github_mirror.rs` runs it that way: creating a prerelease and uploading the three
@@ -166,25 +165,10 @@ checks both workflow steps (skipped without the secret, a warning on failure, al
 
 ### Promoting a release to stable
 
-Stable is a label on a release that already exists, applied by hand by Charles; no CI run moves
-it. Pick a published `native-<version>` release (any CI build; it must have `latest.json`, so
-nothing from before the auto-update), then dispatch:
-
-```sh
-tools/fj.sh POST /repos/charles/fluxer-native/actions/workflows/promote-stable.yaml/dispatches \
-  '{"ref":"main","inputs":{"version":"2026.1113.412","force":"false"}}'
-```
-
-or "Run workflow" on the Actions page (workflow `promote-stable`). The job checks out the
-default branch, builds xtask and runs `promote-stable.sh`; nothing is rebuilt. The first
-promotion creates `stable.json` and `releases.stable.json` on `update-feed`; until then the
-stable feed 404s and the client shows the channel as "Stable (no release yet)".
-
-**Rolling back.** Without `force`, a promotion to a version that is not newer than the one stable
-serves fails with "stable already serves <v>; dispatch with force=true to move it back", and
-nothing changes. To move stable back to an older release, dispatch the same with
-`"force":"true"`. Clients never downgrade (spec §4.3): a rollback only stops further installs of
-the bad version; users who already have it stay on it until stable moves past it.
+The inherited upstream design applied a stable label to an existing release by manual
+workflow dispatch. Aurora's promote workflow and live promote script are disabled: no
+stable, nightly or preview feed is authorized, and there is no operational rollback path
+until one is approved. The offline fixture below exercises the inherited behavior.
 
 To try a promotion without the server, point `PROMOTE_DRY_RUN` at a directory holding
 `native-<version>/` (its plain files are the assets, `.draft` marks a draft, `.body` is the body;
@@ -196,14 +180,15 @@ PROMOTE_DRY_RUN=/tmp/promote GITHUB_SERVER_URL=https://git.forked.io \
   GITHUB_REPOSITORY=charles/fluxer-native tools/release/promote-stable.sh 2026.1113.412
 ```
 
-It runs `cargo xtask check-manifest`, or the binary in `XTASK_BIN` when set (the workflow builds it
-once). Against the server it needs `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_TOKEN`,
-handled as in `feed-swap.sh` (a mode-600 header file; not even a `bash -x` trace shows it).
+It runs `cargo xtask check-manifest`, or the binary in `XTASK_BIN` when set. The server URL
+and repository in this offline example are simply inherited fixture metadata; no network
+request or credential is needed by the dry run. Real promotion is refused.
 
 ### Building a manifest and swapping a feed by hand
 
-Normally only `release.yaml` runs these. To build a manifest by hand from the fragments of a
-local `cargo xtask package` run:
+In the inherited workflow, only `release.yaml` ran these automatically. For an offline
+manifest-construction fixture, use the local package asset fragments (the old names and
+server URL below are historical example metadata, not approved Aurora release targets):
 
 ```sh
 jq -n -f tools/release/manifest.jq \
@@ -223,9 +208,8 @@ FEED_DRY_RUN=/tmp/update-feed tools/release/feed-swap.sh nightly latest.json \
   --velopack dist/releases.nightly.json dist
 ```
 
-Against the server it needs `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and a token with write
-access to releases in `GITHUB_TOKEN` (the workflow's own). The token is written to a mode-600
-header file curl reads; it is never on a command line or in the output.
+Real server-side feed swaps are refused. Do not configure release credentials or treat
+the simulated manifest as an approved Aurora feed.
 
 Tests: `xtask/tests/release_manifest.rs` (fixtures in `xtask/tests/fixtures/release/`) runs
 `manifest.jq` and checks its output with the client's own `fluxer_proto::update::parse_manifest`,
@@ -246,8 +230,9 @@ token never shows up, even traced with `bash -x`. It also checks that `promote-s
 
 ## What it depends on
 
-`bash`, coreutils (`sha256sum`, `wc`, `find`, `mktemp`), `jq` (1.6 or newer) and, against the
-server, `curl` (7.55 or newer, for `-H @file`). `github-mirror.sh` uses the GitHub REST API (`api.github.com`:
+Offline fixtures require `bash`, coreutils (`sha256sum`, `wc`, `find`, `mktemp`) and
+`jq` (1.6 or newer). The disabled inherited network implementation used `curl` (7.55 or
+newer, for `-H @file`) and the GitHub REST API (`api.github.com`:
 `GET/POST/PATCH /repos/{repo}/releases[/{id}|/tags/{tag}]`, `DELETE /releases/{id}`,
 `DELETE /releases/assets/{id}`, `DELETE /git/refs/tags/{tag}`; `uploads.github.com` for the
 assets). The Forgejo API: `GET/POST /releases`,

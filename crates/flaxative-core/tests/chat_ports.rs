@@ -152,6 +152,8 @@ fn every_chat_action() -> Vec<UserAction> {
         UserAction::SaveEdit(TEXT),
         UserAction::CancelEdit(TEXT),
         UserAction::ConfirmEveryone(true),
+        UserAction::ConfirmAuthToken,
+        UserAction::ConfirmReplyMention,
         UserAction::AddFiles {
             channel_id: TEXT,
             files: vec![file("/home/someone/holiday.png")],
@@ -277,6 +279,10 @@ fn every_chat_action() -> Vec<UserAction> {
             channel_id: TEXT,
             message_id: MESSAGE,
         },
+        UserAction::RefreshBookmark {
+            channel_id: TEXT,
+            message_id: MESSAGE,
+        },
         UserAction::Forward {
             channel_id: TEXT,
             message_id: MESSAGE,
@@ -366,6 +372,8 @@ fn stubs_emit_nothing() {
                 | UserAction::SaveEdit(_)
                 | UserAction::CancelEdit(_)
                 | UserAction::ConfirmEveryone(_)
+                | UserAction::ConfirmAuthToken
+                | UserAction::ConfirmReplyMention
                 | UserAction::PickEmoji {
                     target: PickTarget::Composer { .. },
                     ..
@@ -404,6 +412,7 @@ fn stubs_emit_nothing() {
                 | UserAction::OpenPins(_)
                 | UserAction::OpenInbox(_)
                 | UserAction::ToggleBookmark { .. }
+                | UserAction::RefreshBookmark { .. }
         )
     };
     // Filled in by Text chat 14 (tests/chat_expressions.rs).
@@ -588,6 +597,10 @@ fn limits_default_and_instance_override() {
             max_memes: 50,
             max_group_dm_recipients: 50,
             max_voice_message_duration: 1200,
+            max_poll_question: 300,
+            max_poll_answers: 10,
+            max_poll_answer: 55,
+            max_poll_hours: 768,
         }
     );
     assert_eq!(ChatLimits::default(), limits(&app));
@@ -606,6 +619,7 @@ fn limits_default_and_instance_override() {
                     "max_message_length": 3000,
                     "max_attachment_file_size": 104_857_600,
                     "max_bookmarks": 75,
+                    "max_poll_answers": 5,
                 }},
                 {"id": "premium", "filters": {"traits": ["premium"]}, "overrides": {
                     "max_message_length": 4000,
@@ -620,6 +634,8 @@ fn limits_default_and_instance_override() {
     assert_eq!(resolved.max_attachment_size, 104_857_600);
     assert_eq!(resolved.max_bookmarks, 75);
     assert_eq!(resolved.max_attachments, 10);
+    assert_eq!(resolved.max_poll_answers, 5);
+    assert_eq!(resolved.max_poll_question, 300);
 }
 
 fn attachment_message() -> Message {

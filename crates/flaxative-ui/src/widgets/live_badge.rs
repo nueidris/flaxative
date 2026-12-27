@@ -3,6 +3,7 @@
 //! a voice participant's state icons in the sidebar ([`LiveBadgeTone::Default`]) and in a
 //! stream tile's HUD ([`LiveBadgeTone::VoiceTile`]), with the tooltip "Screen sharing".
 
+use flaxative_core::theme_css::Part;
 use iced::widget::tooltip::Position;
 use iced::widget::{container, text};
 use iced::{Color, Padding, Pixels, border};
@@ -12,6 +13,7 @@ use crate::screens::main::call::VOICE_HUD_BORDER;
 use crate::theme::Theme;
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::palette;
+use crate::theme::skin::surface;
 use crate::widgets::tooltip::tooltip_for;
 
 /// `.liveBadge { background-color: rgb(220 38 38) }`.
@@ -60,27 +62,29 @@ pub fn live_badge<'a, Message: 'a>(tone: LiveBadgeTone) -> Element<'a, Message> 
         .line_height(Pixels(LABEL_SIZE))
         .font(FONT_SANS_SEMIBOLD);
     let badge = match tone {
-        LiveBadgeTone::Default => container(label).padding(PADDING).style(|_theme: &Theme| {
-            container::Style {
-                background: Some(COLOR.into()),
-                // `.liveBadge { color: white }`
-                text_color: Some(Color::WHITE),
-                // `border-radius: 624.9375rem`: a pill.
-                border: border::rounded((LABEL_SIZE + PADDING.top + PADDING.bottom) / 2.0),
-                ..container::Style::default()
-            }
-        }),
+        LiveBadgeTone::Default => {
+            container(label)
+                .padding(PADDING)
+                .style(surface(Part::LiveBadge, |_: &Theme| container::Style {
+                    background: Some(COLOR.into()),
+                    // `.liveBadge { color: white }`
+                    text_color: Some(Color::WHITE),
+                    // `border-radius: 624.9375rem`: a pill.
+                    border: border::rounded((LABEL_SIZE + PADDING.top + PADDING.bottom) / 2.0),
+                    ..container::Style::default()
+                }))
+        }
         LiveBadgeTone::VoiceTile => container(label)
             .padding(VOICE_TILE_PADDING)
             .center_y(VOICE_TILE_HEIGHT)
-            .style(|_theme: &Theme| container::Style {
+            .style(surface(Part::LiveBadge, |_: &Theme| container::Style {
                 background: Some(COLOR.into()),
                 text_color: Some(Color::WHITE),
                 border: border::rounded(VOICE_TILE_RADIUS)
                     .width(VOICE_TILE_BORDER)
                     .color(VOICE_HUD_BORDER),
                 ..container::Style::default()
-            }),
+            })),
     };
     tooltip_for(badge, TOOLTIP, Position::Top).into()
 }

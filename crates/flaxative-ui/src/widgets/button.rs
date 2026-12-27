@@ -28,19 +28,30 @@ const PADDING: Padding = Padding {
     left: 12.0,
 };
 
-fn labelled<'a, Message: 'a>(label: &str) -> Button<'a, Message, Theme> {
-    button(
-        text(label.to_owned())
-            .size(LABEL_SIZE)
-            .line_height(iced::Pixels(LABEL_LINE_HEIGHT))
-            .font(FONT_SANS_SEMIBOLD)
-            .width(Length::Fill)
-            .align_x(Center)
-            .align_y(Center),
-    )
-    .height(HEIGHT)
-    .width(MIN_WIDTH)
-    .padding(PADDING)
+fn label<'a>(label: &str) -> iced::widget::Text<'a, Theme> {
+    text(label.to_owned())
+        .size(LABEL_SIZE)
+        .line_height(iced::Pixels(LABEL_LINE_HEIGHT))
+        .font(FONT_SANS_SEMIBOLD)
+        .align_x(Center)
+        .align_y(Center)
+}
+
+fn labelled<'a, Message: 'a>(name: &str) -> Button<'a, Message, Theme> {
+    button(label(name).width(Length::Fill))
+        .height(HEIGHT)
+        .width(MIN_WIDTH)
+        .padding(PADDING)
+}
+
+/// A form action whose full label determines its width. Use in a wrapping group at narrow
+/// widths rather than breaking a long label inside the default fixed 72 px button.
+pub fn secondary_fit<'a, Message: 'a>(name: &str) -> Button<'a, Message, Theme> {
+    button(label(name).wrapping(iced::widget::text::Wrapping::None))
+        .height(HEIGHT)
+        .padding(PADDING)
+        .clip(true)
+        .style(palette::button::secondary)
 }
 
 /// The brand-coloured button of a form's main action.

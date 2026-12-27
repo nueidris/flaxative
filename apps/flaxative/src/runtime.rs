@@ -1338,6 +1338,15 @@ async fn run(setup: Setup) {
     let exclusive = instance_listener.is_some() || token_store.is_some();
     // Voice messages record into the cache directory (sub-project 15).
     let voice_notes_cache = paths.cache_dir.clone();
+    // Fixture runs must never read or create the signed-in user's local sound database.
+    let custom_notification_sounds = if devserver.is_none() {
+        flaxative_platform::CustomNotificationSounds::open(&paths)
+            .map(Arc::new)
+            .map_err(|error| tracing::warn!(%error, "custom notification sounds are unavailable"))
+            .ok()
+    } else {
+        None
+    };
     let persistence = if token_store.is_some() {
         PersistenceKind::Disk(paths, token_store, exclusive)
     } else if devserver.is_some() && devserver_session {
@@ -1572,7 +1581,12 @@ async fn run(setup: Setup) {
         .into_iter()
         .chain(config.task.map(InstanceMessage::Task))
         .collect();
-    let voice = VoiceRuntime::start(voice, Arc::clone(&sink), bus.clone());
+    let voice = VoiceRuntime::start(
+        voice,
+        Arc::clone(&sink),
+        bus.clone(),
+        custom_notification_sounds,
+    );
     // The fake cameras, shared by the camera and the share's capture devices, so that a
     // device open as one is busy to the other as a real one is.
     let fake_cameras = fake_cameras();
@@ -1808,6 +1822,7 @@ async fn run(setup: Setup) {
             break;
         }
     }
+    let mut quit_timing = QuitTiming::begin("runtime");
     // From here on a quit signal is the user insisting (#1558): the supervisor's own listener
     // when it handed it over (it has heard every signal since the first), else one made now.
     let mut signals = quit_signals
@@ -1819,22 +1834,35 @@ async fn run(setup: Setup) {
     // goes out with the account's link and has the gateway's closing time to land; else the
     // code dies on the server after its 5 minutes.
     executor.withdraw_browser_sign_ins();
+    quit_timing.phase("withdraw_browser_sign_in");
     // The camera is closed first, before anything below can wait (the shortcuts, the install
     // on quit, the gateway, local storage): Camera spec §13.2.
     executor.machine.camera.shutdown();
+    quit_timing.phase("camera");
     // So is a capture device streamed or previewed, and the line input of its sound
     // (Capture card spec §8.2).
     executor.machine.capture.shutdown();
+    quit_timing.phase("capture");
     executor.machine.voice.shutdown_line_input();
+    quit_timing.phase("line_input");
+    // The video players' decoders close on a thread of their own while the rest shuts down;
+    // `main` waits for what is left of that (`wait_for_gpu_threads`).
+    executor.machine.media.shutdown();
+    quit_timing.phase("media_players_stop");
     // The overlay's window goes (at most 1 s).
     executor.machine.overlay.shutdown();
+    quit_timing.phase("overlay");
     // The games thread ends (at most 1 s).
     executor.machine.games.shutdown();
+    quit_timing.phase("games");
     executor.machine.streamer.shutdown();
+    quit_timing.phase("streamer");
     // Later launches now wait for this one to end; the tray icon goes; global shortcuts let
     // go of the input.
     executor.machine.shell.begin_shutdown();
+    quit_timing.phase("tray_and_instance_busy");
     executor.machine.shortcuts.shutdown().await;
+    quit_timing.phase("shortcuts");
     // The room is left, its peer connections closed, before the runtime can end under the
     // leave (a crash otherwise: `VoiceRuntime::shutdown`). A quit signal meanwhile is the
     // user insisting (#1558): the process ends now, as below.
@@ -1842,6 +1870,7 @@ async fn run(setup: Setup) {
         () = executor.machine.voice.shutdown() => {}
         signal = signals.next() => end_on_signal(signal).await,
     }
+    quit_timing.phase("voice_leave");
 
     // Quitting: a ready update installs now when the user wants that (update §4.5).
     if executor.machine.exit_for_update.is_none() {
@@ -1858,8 +1887,10 @@ async fn run(setup: Setup) {
             )
             .await;
     }
+    quit_timing.phase("install_on_quit_decision");
     // Whatever the updater still downloads is not waited for (#744 W1).
     executor.machine.update.cancel_download();
+    quit_timing.phase("cancel_update_download");
     exit_on_signal(signals);
 
     // Shutdown: close the gateway session, let queued writes land.
@@ -1892,11 +1923,13 @@ async fn run(setup: Setup) {
     if let Some(task) = keep_awake_task {
         task.abort();
     }
+    quit_timing.phase("background_task_abort");
     // Every link's gateway session closes; their queues to local storage go with them.
     let closing: Vec<_> = links.into_values().filter_map(AccountLink::stop).collect();
     for closed in closing {
         let _ = closed.await;
     }
+    quit_timing.phase("gateway_closes");
     drop(persist_tx);
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, persist_task)
         .await
@@ -1904,10 +1937,12 @@ async fn run(setup: Setup) {
     {
         tracing::warn!("local storage is still busy; not waiting for it");
     }
+    quit_timing.phase("flush_storage");
     // A worker still busy past the wait writes nothing more from here on: once the locks
     // are released, the settings file is the next process's, which may already have consumed
     // `[rejoin_voice]` from it (#1269). Every write the worker had finished is on disk.
     hand_over_storage(storage_gate).await;
+    quit_timing.phase("storage_handover");
     let restart = asked == Some(StopAsked::Restart);
     // Then the install, once everything is written (update §4.5, §5); a restart asked for
     // relaunches with it.
@@ -1941,7 +1976,81 @@ async fn run(setup: Setup) {
             shell.relaunch();
         }
     }
+    quit_timing.phase("install_unlock_or_relaunch");
+    quit_timing.phase("runtime_return");
     // `devserver` is dropped here, after everything that talks to it has stopped.
+}
+
+/// Opt-in shutdown phase timing, using monotonic time. Static labels and durations only.
+/// Enable for a single diagnostic run with `FLAXATIVE_TRACE_QUIT=1`.
+/// The normal shutdown sequence, deadlines and ownership are unchanged.
+pub struct QuitTiming {
+    scope: &'static str,
+    times: Option<(std::time::Instant, std::time::Instant)>,
+}
+
+static SHELL_QUIT_REQUESTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn quit_timing_enabled() -> bool {
+    std::env::var_os("FLAXATIVE_TRACE_QUIT").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn record_shell_quit_request() {
+    if quit_timing_enabled() && SHELL_QUIT_REQUESTED.set(std::time::Instant::now()).is_ok() {
+        tracing::info!(target: "flaxative::quit_timing", phase = "shell_quit_requested", "quit timing");
+    }
+}
+
+impl QuitTiming {
+    fn at(scope: &'static str, enabled: bool, now: std::time::Instant) -> Self {
+        Self { scope, times: enabled.then_some((now, now)) }
+    }
+
+    /// Begins an independent cleanup scope. No logging when disabled.
+    pub fn begin(scope: &'static str) -> Self {
+        let timing = Self::at(scope, quit_timing_enabled(), std::time::Instant::now());
+        if timing.times.is_some() {
+            tracing::info!(target: "flaxative::quit_timing", scope, phase = "begin", "quit timing");
+        }
+        timing
+    }
+
+    /// Begins the main thread's cleanup immediately after the window loop returns.
+    pub fn after_window() -> Self {
+        let timing = Self::begin("main_after_window");
+        if let Some((window, _)) = timing.times
+            && let Some(request) = SHELL_QUIT_REQUESTED.get()
+        {
+            tracing::info!(target: "flaxative::quit_timing", request_to_window_ms = %window.saturating_duration_since(*request).as_millis(), "quit timing");
+        }
+        timing
+    }
+
+    fn sample_at(&mut self, now: std::time::Instant) -> Option<(Duration, Duration)> {
+        let (start, last) = self.times.as_mut()?;
+        let since_last = now.saturating_duration_since(*last);
+        let total = now.saturating_duration_since(*start);
+        *last = now;
+        Some((since_last, total))
+    }
+
+    /// Marks the phase's completion and cumulative time in this scope.
+    pub fn phase(&mut self, phase: &'static str) {
+        if let Some((elapsed, total)) = self.sample_at(std::time::Instant::now()) {
+            tracing::info!(target: "flaxative::quit_timing", scope = self.scope, phase, elapsed_ms = %elapsed.as_millis(), total_ms = %total.as_millis(), "quit timing");
+        }
+    }
+
+    /// Final monotonic total before main returns (the process exits just afterward).
+    pub fn ready_to_exit(&mut self) {
+        self.phase("ready_to_exit");
+        if let Some((window, _)) = self.times {
+            let requested = SHELL_QUIT_REQUESTED.get().copied();
+            let origin = requested.unwrap_or(window);
+            let basis = if requested.is_some() { "shell_request" } else { "window_return" };
+            tracing::info!(target: "flaxative::quit_timing", basis, total_to_main_return_ms = %origin.elapsed().as_millis(), "quit timing total");
+        }
+    }
 }
 
 /// Ends at the next Ctrl-C, SIGTERM or SIGHUP: the session asks the client to end (the user
@@ -2139,17 +2248,20 @@ impl Drop for GpuThreadRunning {
 /// those drivers' destructors on the main thread, and running them under such a thread
 /// crashes the process (#1367, #1389). Logs what is still running; returns whether nothing is.
 pub fn wait_for_gpu_threads(limit: Duration) -> bool {
+    let mut quit_timing = QuitTiming::begin("gpu_wait");
     let deadline = std::time::Instant::now() + limit;
     let warm_up = flaxative_voice::wait_for_webrtc_warm_up(limit);
     if !warm_up {
         tracing::warn!("exiting while the WebRTC warm-up still runs");
     }
+    quit_timing.phase("webrtc_warmup");
     let players = flaxative_media_playback::wait_for_players(
         deadline.saturating_duration_since(std::time::Instant::now()),
     );
     if !players {
         tracing::warn!("exiting while a video player's thread still runs");
     }
+    quit_timing.phase("media_players");
     let own = {
         let running = GPU_THREADS_RUNNING
             .lock()
@@ -2163,6 +2275,7 @@ pub fn wait_for_gpu_threads(limit: Duration) -> bool {
     if !own {
         tracing::warn!("exiting while the voice diagnostics still probe the GPU");
     }
+    quit_timing.phase("voice_diagnostics");
     warm_up && players && own
 }
 
@@ -2840,6 +2953,7 @@ impl Executor {
     /// after this batch (a restart wins over a quit asked in the same batch).
     fn stop(&mut self, asked: StopAsked) {
         if self.stop_asked.is_none() {
+            record_shell_quit_request();
             self.machine.desktop.window(WindowCommand::Quit);
         }
         if self.stop_asked != Some(StopAsked::Restart) {
@@ -3102,6 +3216,13 @@ pub(crate) async fn perform(
             ApiResult::LoggedOut
         }
         ApiRequest::Me => ApiResult::Me(Box::new(retry_get(GET_BACKOFF, || client.me()).await?)),
+        ApiRequest::FetchExperimentAssignments { owner_id } => {
+            ApiResult::ExperimentAssignments {
+                request_id: id,
+                owner_id,
+                response: Box::new(retry_get(GET_BACKOFF, || client.experiment_assignments()).await?),
+            }
+        }
         ApiRequest::FetchMessages {
             channel_id,
             before,
@@ -3413,19 +3534,30 @@ pub(crate) async fn perform(
                 }
             }
         },
-        ApiRequest::FetchProfile { user_id, guild_id } => {
+        request @ (ApiRequest::FetchProfile { user_id, guild_id }
+        | ApiRequest::FetchCachedProfile { user_id, guild_id }) => {
             // The web app always asks for the mutuals (`UserProfileCommands.tsx:37-43`).
             let query = UserProfileQuery {
                 guild_id,
                 with_mutual_friends: true,
                 with_mutual_guilds: true,
             };
-            ApiResult::Profile {
-                user_id,
-                guild_id,
-                profile: Box::new(
-                    retry_get(GET_BACKOFF, || client.user_profile(user_id, &query)).await?,
-                ),
+            let profile = Box::new(
+                retry_get(GET_BACKOFF, || client.user_profile(user_id, &query)).await?,
+            );
+            if matches!(request, ApiRequest::FetchCachedProfile { .. }) {
+                ApiResult::CachedProfile {
+                    id,
+                    user_id,
+                    guild_id,
+                    profile,
+                }
+            } else {
+                ApiResult::Profile {
+                    user_id,
+                    guild_id,
+                    profile,
+                }
             }
         }
         ApiRequest::OpenDm { recipient_id } => {
@@ -3565,6 +3697,70 @@ pub(crate) async fn perform(
         },
         // The answer names its request, so a superseded search's is dropped (#353).
         ApiRequest::SearchMessages(search) => return perform_search(client, id, &search).await,
+        ApiRequest::FetchSavedState {
+            channel_id,
+            message_id,
+        } => ApiResult::SavedState {
+            id,
+            message_id,
+            saved: retry_get(GET_BACKOFF, || client.saved_state(channel_id, message_id))
+                .await?
+                .saved,
+        },
+        ApiRequest::Favorites(request) => {
+            use flaxative_core::chat::favorites::{Reply, Request, Source};
+            let reply = match *request {
+                Request::Check => Reply::Ready(client.favorites_ready().await?.ready),
+                Request::List { messages, cursor } => {
+                    Reply::Page(client.favorites_page(messages, cursor).await?)
+                }
+                Request::Search {
+                    messages,
+                    query,
+                    cursor,
+                } => Reply::Search(
+                    client
+                        .search_favorites(messages, &query, cursor.as_deref())
+                        .await?,
+                ),
+                Request::Add(Source::Link(url)) => Reply::Item(client.favorite_link(&url).await?),
+                Request::ArchiveCreate(metadata) => {
+                    let (item, created) = client.create_favorite_archive_item(&metadata).await?;
+                    Reply::ArchiveCreated(item, created)
+                }
+                Request::ArchiveRestore {
+                    id,
+                    name,
+                    mime,
+                    bytes,
+                } => {
+                    let (item, stored) = client
+                        .restore_favorite_file(id, &name, &mime, Arc::unwrap_or_clone(bytes))
+                        .await?;
+                    Reply::ArchiveRestored(item, stored)
+                }
+                Request::Add(Source::File { name, mime, bytes }) => Reply::Item(
+                    client
+                        .favorite_upload(&name, &mime, bytes.as_slice().to_vec())
+                        .await?,
+                ),
+                Request::Edit { id, name, tags } => {
+                    Reply::Item(client.edit_favorite(id, &name, &tags).await?)
+                }
+                Request::Delete(id) => {
+                    client.delete_favorite(id).await?;
+                    Reply::Deleted
+                }
+            };
+            ApiResult::Favorites {
+                id,
+                reply: Box::new(reply),
+            }
+        }
+        ApiRequest::FetchSavedMessages { limit, before } => ApiResult::SavedMessages {
+            id,
+            items: retry_get(GET_BACKOFF, || client.saved_messages(limit, before)).await?,
+        },
         req => return perform_chat(client, req).await,
     })
 }
@@ -3727,6 +3923,50 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
                 message_id,
             }
         }
+        ApiRequest::FetchMessage {
+            channel_id,
+            message_id,
+        } => ApiResult::Edited(Box::new(
+            retry_get(GET_BACKOFF, || client.message(channel_id, message_id)).await?,
+        )),
+        ApiRequest::VotePoll {
+            channel_id,
+            message_id,
+            answers,
+        } => {
+            client
+                .vote_poll(channel_id, message_id, answers.clone())
+                .await?;
+            ApiResult::PollVoted {
+                channel_id,
+                message_id,
+                answers,
+            }
+        }
+        ApiRequest::EndPoll {
+            channel_id,
+            message_id,
+        } => ApiResult::Edited(Box::new(client.end_poll(channel_id, message_id).await?)),
+        ApiRequest::FetchPollVoters {
+            channel_id,
+            message_id,
+            answer,
+            after,
+            limit,
+        } => {
+            let page = retry_get(GET_BACKOFF, || {
+                client.poll_voters(channel_id, message_id, answer, after, limit)
+            })
+            .await?;
+            ApiResult::PollVoters {
+                channel_id,
+                message_id,
+                answer,
+                after,
+                limit,
+                page,
+            }
+        }
         ApiRequest::FetchReactionUsers {
             channel_id,
             message_id,
@@ -3782,16 +4022,20 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
             ApiResult::PinsAcked { channel_id }
         }
         // Answered in `perform`, which names the request's effect (#353).
-        ApiRequest::SearchMessages(_) => return Err(not_a_chat_request()),
-        ApiRequest::FetchSavedMessages { limit, before } => ApiResult::SavedMessages {
-            before,
-            items: retry_get(GET_BACKOFF, || client.saved_messages(limit, before)).await?,
-        },
+        ApiRequest::SearchMessages(_)
+        | ApiRequest::FetchSavedState { .. }
+        | ApiRequest::Favorites(..)
+        | ApiRequest::FetchSavedMessages { .. } => return Err(not_a_chat_request()),
         ApiRequest::SaveMessage {
             channel_id,
             message_id,
         } => {
-            client.save_message(channel_id, message_id).await?;
+            // The route is chosen before the write: a failed save is never sent to the other one.
+            if matches!(client.favorites_ready().await, Ok(state) if state.ready) {
+                client.favorite_message(channel_id, message_id).await?;
+            } else {
+                client.save_message(channel_id, message_id).await?;
+            }
             ApiResult::Saved {
                 message_id,
                 saved: true,
@@ -4057,6 +4301,7 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
         | ApiRequest::FetchMedia { .. }
         | ApiRequest::FetchMessages { .. }
         | ApiRequest::FetchProfile { .. }
+        | ApiRequest::FetchCachedProfile { .. }
         | ApiRequest::FetchStreamPreview { .. }
         | ApiRequest::Login { .. }
         | ApiRequest::LoginTotp { .. }
@@ -4129,6 +4374,9 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
         | ApiRequest::UpdateOwnMemberProfile { .. }
         | ApiRequest::AddMemberRole { .. }
         | ApiRequest::RemoveMemberRole { .. }
+        | ApiRequest::AddOwnMemberRole { .. }
+        | ApiRequest::RemoveOwnMemberRole { .. }
+        | ApiRequest::UpdateSelfAssignableRoleSections { .. }
         | ApiRequest::KickMember { .. }
         | ApiRequest::BanMember { .. }
         | ApiRequest::FetchBans { .. }
@@ -4142,6 +4390,7 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
         // The user settings' requests: Settings plan Task 14 wires them.
         | ApiRequest::WriteUserSettings { .. }
         | ApiRequest::FetchUserSettings
+        | ApiRequest::FetchExperimentAssignments { .. }
         | ApiRequest::ChangePassword { .. }
         | ApiRequest::FetchRecoveryKitStatus
         | ApiRequest::CreateRecoveryKit { .. }
@@ -4748,39 +4997,59 @@ pub(crate) fn persist_op_name(op: &PersistOp) -> &'static str {
 /// once it is closed.
 #[derive(Default)]
 struct StorageGate {
-    handed_over: std::sync::Mutex<bool>,
+    handed_over: std::sync::atomic::AtomicBool,
+    writes: std::sync::Mutex<()>,
 }
 
 impl StorageGate {
-    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
-        self.handed_over
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Runs `write` unless the storage was handed over, holding the gate meanwhile.
+    /// Runs `write` unless handover has started, holding the gate meanwhile.
     fn write<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
-        let handed_over = self.lock();
-        if *handed_over {
+        use std::sync::atomic::Ordering;
+
+        if self.handed_over.load(Ordering::Acquire) {
             return None;
         }
+
+        let _writes = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Handover may have started while this writer waited for the mutex.
+        if self.handed_over.load(Ordering::Acquire) {
+            return None;
+        }
+
         Some(write())
     }
 
     fn is_handed_over(&self) -> bool {
-        *self.lock()
+        self.handed_over
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Closes the gate, once a write in progress is done. Blocking.
+    /// Synchronously refuses new writers.
+    fn close_admission(&self) {
+        self.handed_over
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Waits for a write already in progress to leave the critical section.
     fn hand_over(&self) {
-        *self.lock() = true;
+        self.close_admission();
+        drop(
+            self.writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 }
 
 /// Closes `gate` before the locks are released ([`StorageGate`]). A settings write in progress
-/// (an atomic write of a small file) is waited for, at most [`SHUTDOWN_TIMEOUT`]; past that
-/// the file system itself hangs, and the gate is closed as soon as that write returns.
+/// is waited for, at most [`SHUTDOWN_TIMEOUT`]; past that the file system itself may still be
+/// blocked, but no queued or later write can start.
 async fn hand_over_storage(gate: Arc<StorageGate>) {
+    gate.close_admission();
     let closing = tokio::task::spawn_blocking(move || gate.hand_over());
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, closing)
         .await
@@ -5639,6 +5908,16 @@ mod tests {
 
     use crate::account_link::{same_token, timer_event};
 
+    #[test]
+    fn quit_timing_is_opt_in_and_reports_phase_and_total_durations() {
+        let now = std::time::Instant::now();
+        let mut disabled = QuitTiming::at("test", false, now);
+        assert_eq!(disabled.sample_at(now + Duration::from_secs(5)), None);
+        let mut enabled = QuitTiming::at("test", true, now);
+        assert_eq!(enabled.sample_at(now + Duration::from_millis(15)), Some((Duration::from_millis(15), Duration::from_millis(15))));
+        assert_eq!(enabled.sample_at(now + Duration::from_millis(42)), Some((Duration::from_millis(27), Duration::from_millis(42))));
+    }
+
     /// #754: a shutdown a signal ends exits as a shell reports a process the signal killed.
     #[test]
     fn quit_signals_exit_with_128_plus_their_number() {
@@ -6255,6 +6534,44 @@ mod tests {
             results += 1;
         }
         assert_eq!(results, 2);
+    }
+
+    #[test]
+    fn a_writer_waiting_at_handover_is_refused() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let gate = Arc::new(StorageGate::default());
+        let held = gate.writes.lock().expect("hold storage gate");
+        let ready = Arc::new(Barrier::new(2));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let (attempted_tx, attempted_rx) = mpsc::channel();
+
+        let writer = {
+            let gate = Arc::clone(&gate);
+            let ready = Arc::clone(&ready);
+            let wrote = Arc::clone(&wrote);
+            std::thread::spawn(move || {
+                ready.wait();
+                attempted_tx.send(()).expect("signal lock attempt");
+                gate.write(|| wrote.store(true, Ordering::SeqCst))
+            })
+        };
+
+        ready.wait();
+        attempted_rx.recv().expect("writer reached lock attempt");
+
+        gate.close_admission();
+        // A caller after admission is closed does not block on the held mutex.
+        assert_eq!(gate.write(|| "late writer"), None);
+        drop(held);
+
+        assert_eq!(writer.join().expect("writer thread"), None);
+        assert!(!wrote.load(Ordering::SeqCst));
+        assert!(gate.is_handed_over());
     }
 
     #[test]

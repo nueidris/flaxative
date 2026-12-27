@@ -33,19 +33,19 @@ const READY: &str = include_str!("../../../fixtures/gateway/ready.json");
 
 /// The original's strings (`SystemShortcutsSection.tsx`, `SystemShortcutRowHint.tsx`), with
 /// `{productName}` as Flaxative.
-const NOT_SET_UP: &str = "Flaxative can ask your desktop to run its shortcuts while Flaxative is not focused. Your desktop asks you to confirm and lets you pick the keys.";
+const NOT_SET_UP: &str = "Aurora can ask your desktop to run its shortcuts while Aurora is not focused. Your desktop asks you to confirm and lets you pick the keys.";
 const WAITING: &str = "Waiting for your desktop…";
-const BOUND: &str = "Your desktop runs these shortcuts even while Flaxative is not focused.";
+const BOUND: &str = "Your desktop runs these shortcuts even while Aurora is not focused.";
 const KDE_INSTRUCTIONS: &str =
-    "To change the keys, go to System Settings > Keyboard > Shortcuts > Flaxative.";
+    "To change the keys, go to System Settings > Keyboard > Shortcuts > Aurora.";
 const DECLINED: &str = "Your desktop didn't set up system-wide shortcuts.";
-const UNSUPPORTED: &str = "This desktop doesn't offer system-wide shortcuts. Shortcuts still work while Flaxative is focused.";
+const UNSUPPORTED: &str = "This desktop doesn't offer system-wide shortcuts. Shortcuts still work while Aurora is focused.";
 const ERROR: &str = "System-wide shortcuts could not be set up.";
 const RECONNECTING: &str = "Reconnecting to your desktop…";
-const HYPRLAND_BOUND: &str = "Flaxative registered its shortcuts with Hyprland. Bind them in your Hyprland config to use them while Flaxative is not focused.";
+const HYPRLAND_BOUND: &str = "Aurora registered its shortcuts with Hyprland. Bind them in your Hyprland config to use them while Aurora is not focused.";
 const DIRECT_INPUT: &str = "Use direct input device access";
 const PTT_NOT_SET_UP: &str =
-    "Push-to-talk only works while Flaxative is focused until you set up system-wide shortcuts.";
+    "Push-to-talk only works while Aurora is focused until you set up system-wide shortcuts.";
 
 /// Logged in as charlie with the local settings (portal consent `consent`) loaded, Settings
 /// → `tab` open.
@@ -155,7 +155,11 @@ fn kinds(app: &App) -> Vec<&'static str> {
             Panel::Keybinds(_) => "custom",
             Panel::SystemShortcuts(_) => "system",
             Panel::DefaultShortcuts(_) => "defaults",
-            Panel::Placeholder { .. } => "placeholder",
+            Panel::Placeholder {
+                section: Some(settings::keybinds::MISSING_CONTROLS),
+                ..
+            } => "missing-controls",
+            Panel::Placeholder { .. } => "unexpected-placeholder",
             _ => "other",
         })
         .collect()
@@ -201,7 +205,7 @@ fn push_to_talk(app: &mut App) {
 fn nothing_before_the_environment_is_known() {
     let app = logged_in(PortalConsent::Unset, SettingsTab::Keybinds);
     assert_eq!(system_shortcuts::model(&app), None);
-    assert_eq!(kinds(&app), ["custom", "defaults", "placeholder"]);
+    assert_eq!(kinds(&app), ["custom", "defaults", "missing-controls"]);
 }
 
 #[test]
@@ -212,7 +216,10 @@ fn not_set_up_offers_set_up() {
         SettingsTab::Keybinds,
     );
     // Between the custom list and the defaults, as `KeybindsTab.tsx`.
-    assert_eq!(kinds(&app), ["custom", "system", "defaults", "placeholder"]);
+    assert_eq!(
+        kinds(&app),
+        ["custom", "system", "defaults", "missing-controls"]
+    );
     let panel = section(&app);
     let portal = panel.portal.expect("the portal's part");
     assert_eq!(portal.style, PanelStyle::Alert);
@@ -287,7 +294,7 @@ fn bound_kde_lists_the_triggers_and_hints_the_rows() {
             continue;
         }
         let hint = hint.expect("a hint");
-        assert_eq!(hint.focused, "Works while Flaxative is focused");
+        assert_eq!(hint.focused, "Works while Aurora is focused");
         let expected = if row.action == ShortcutAction::PushToTalk {
             "System-wide: F8"
         } else {
@@ -466,7 +473,7 @@ fn direct_input_switch_is_the_setting() {
     assert_eq!(switch.label, DIRECT_INPUT);
     assert_eq!(
         switch.description,
-        "Lets Flaxative read your keyboard directly. Your system already allows this."
+        "Lets Aurora read your keyboard directly. Your system already allows this."
     );
     assert!(!switch.on);
     act(
@@ -525,7 +532,7 @@ fn ptt_notice_under_push_to_talk() {
     let hint = details.hint.expect("the hint under the key");
     assert_eq!(
         hint.focused,
-        "This key works while Flaxative is focused. Your desktop sets the system-wide key, under Shortcuts > System-wide shortcuts."
+        "This key works while Aurora is focused. Your desktop sets the system-wide key, under Shortcuts > System-wide shortcuts."
     );
     assert_eq!(hint.trigger, None, "not bound yet");
 
@@ -572,7 +579,7 @@ fn ptt_notice_unassigned_offers_the_dialog_and_hyprland_its_line() {
     let notice = ptt_details(&app).notice.expect("the notice");
     assert_eq!(
         notice.text,
-        "Push-to-talk has no system-wide key yet. To set one, go to System Settings > Keyboard > Shortcuts > Flaxative."
+        "Push-to-talk has no system-wide key yet. To set one, go to System Settings > Keyboard > Shortcuts > Aurora."
     );
     assert_eq!(notice.buttons, [PanelButton::ChangeInSystemSettings]);
 
@@ -582,7 +589,7 @@ fn ptt_notice_unassigned_offers_the_dialog_and_hyprland_its_line() {
     assert!(
         notice
             .text
-            .starts_with("Push-to-talk works outside Flaxative only after")
+            .starts_with("Push-to-talk works outside Aurora only after")
     );
     let lines = notice.hyprland.expect("the push-to-talk line");
     assert_eq!(

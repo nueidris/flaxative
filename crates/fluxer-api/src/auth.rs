@@ -245,7 +245,7 @@ fn handoff_path_code(code: &str) -> Result<String> {
 }
 
 /// A transport error without the URL it was sent to (reqwest's `Display` names it).
-fn without_url(error: ApiError) -> ApiError {
+pub(crate) fn without_url(error: ApiError) -> ApiError {
     match error {
         ApiError::Transport(error) => ApiError::Transport(error.without_url()),
         other => other,

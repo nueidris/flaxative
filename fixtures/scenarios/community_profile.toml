@@ -15,10 +15,12 @@
 extends = "profile"
 
 [community_profile]
-# `feature_per_guild_profiles` (default 0): avatars, banners, bios and accent colours per
-# community. Discovery's limit document says the same.
+# `feature_per_guild_profiles` (default 0): banners, bios and accent colours per community.
+# Discovery's limit document says the same.
 per_guild_profiles = true
+# drops_avatar = true                 # an older instance: without them, no avatar either
 # account_tier = "unverified"         # "verified", "unverified" or "unclaimed"
+# interaction_tier_enforced = true    # discovery's `features.interaction_tier`
 # account_limited = true              # the account's messaging is paused
 
 [[community_profile.guild]]

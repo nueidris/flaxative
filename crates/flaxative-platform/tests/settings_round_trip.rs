@@ -46,6 +46,7 @@ fn differences(a: &LocalSettings, b: &LocalSettings) -> Vec<String> {
         installation_id,
         sidebar_width,
         window,
+        desktop_tabs,
         notifications_enabled,
         status_api,
         voice,
@@ -98,6 +99,7 @@ fn differences(a: &LocalSettings, b: &LocalSettings) -> Vec<String> {
     field!("installation_id", *installation_id, b.installation_id);
     field!("sidebar_width", *sidebar_width, b.sidebar_width);
     field!("window", *window, b.window);
+    field!("desktop_tabs", **desktop_tabs, *b.desktop_tabs);
     field!(
         "notifications_enabled",
         *notifications_enabled,

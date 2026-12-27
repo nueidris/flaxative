@@ -129,12 +129,8 @@ pub fn over<'a, M: Clone + 'a>(
         let layer = stack![
             opaque(
                 mouse_area(
-                    container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                        container::Style {
-                            background: Some(modal::BACKDROP.into()),
-                            ..container::Style::default()
-                        }
-                    })
+                    container(space().width(Fill).height(Fill))
+                        .style(crate::widgets::modal::backdrop_style)
                 )
                 .on_press(close.clone())
             ),

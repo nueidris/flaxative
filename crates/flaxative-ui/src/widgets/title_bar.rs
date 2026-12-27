@@ -53,6 +53,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use flaxative_core::selectors::UpdateButtonModel;
+use flaxative_core::theme_css::Part;
 use fluxer_proto::Snowflake;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{self, Widget};
@@ -72,7 +73,7 @@ use crate::screens::main::status_popout::ellipsize_in;
 use crate::screens::main::update_button::{self, Spin};
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
-use crate::theme::{Theme, palette};
+use crate::theme::{Theme, palette, skin};
 use crate::widgets::inline_flow::measure_text;
 use crate::widgets::tooltip::{shown_keys, tooltip_for, tooltip_with_keybind};
 use crate::widgets::window_corners;
@@ -585,10 +586,12 @@ pub fn view<'a>(bar: Bar<'a>, maximized: bool) -> Element<'a, Message> {
     container(laid)
         .width(Fill)
         .height(HEIGHT)
-        .style(|theme: &Theme| container::Style {
-            background: Some(palette::title_bar(theme).into()),
-            ..container::Style::default()
-        })
+        .style(skin::surface(Part::TitleBar, |theme: &Theme| {
+            container::Style {
+                background: Some(palette::title_bar(theme).into()),
+                ..container::Style::default()
+            }
+        }))
         .into()
 }
 

@@ -857,7 +857,7 @@ fn visibility_says_why() {
     // The verdict's reason.
     assert_eq!(
         visibility(focused, false, false, true, false),
-        (false, "Flaxative focused")
+        (false, "Aurora focused")
     );
     assert_eq!(
         visibility(

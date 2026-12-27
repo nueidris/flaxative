@@ -8,6 +8,7 @@ use secrecy::SecretString;
 use url::Url;
 
 use crate::client::AccountKey;
+use crate::desktop_tabs::DesktopTabAction;
 use crate::event::CoreEvent;
 use crate::machine::settings::{AccountLocal, AccountsStored, MachineSettings};
 
@@ -34,6 +35,8 @@ pub enum ClientEvent {
 /// sign one out, remove one, move one in the rail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientAction {
+    /// Change the native window's machine-wide channel-tab strip.
+    DesktopTab(DesktopTabAction),
     /// Show this account.
     BringToFront(AccountKey),
     /// Start adding an account; the instance field is prefilled with `instance`.

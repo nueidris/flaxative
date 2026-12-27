@@ -844,7 +844,7 @@ fn open_bookmarks(screen: &mut Screen, message: Message) {
     }))
     .expect("bookmark");
     screen.apply(CoreEvent::Api(ApiResult::SavedMessages {
-        before: None,
+        id: screen.app.chat.inbox.loading.expect("a request"),
         items: vec![saved],
     }));
 }

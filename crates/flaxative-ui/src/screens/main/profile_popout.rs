@@ -24,19 +24,22 @@
 //! length ([`name_size`], #218). The bio draws its lists and reveals a spoiler on a click
 //! (#218); with MANAGE_ROLES the roles are added and removed here (#217). Left out: the hover
 //! icons (note, the community profile), the voice card's participants, preview and join
-//! button, the slide-in (iced has no opacity for a whole card) and the skeleton's shimmer.
+//! button, whole-card opacity and the skeleton's shimmer.
 
 use flaxative_core::App;
 use flaxative_core::selectors::profile::{
     LOCAL_TIME_TITLE, LocalTime, MemberSince, PRODUCT_NAME, ProfileAction, ProfileBadgeView,
     ProfileConnection, ProfileLoad, ProfilePopout, ProfileRole, VoiceActivity,
 };
+use flaxative_core::theme_css::Part;
 use fluxer_proto::{Snowflake, UserStatus};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Space, column, container, image, mouse_area, row, space, stack, svg, text,
 };
-use iced::{Center, Color, ContentFit, Fill, Length, Padding, Pixels, Rectangle, border};
+use iced::{
+    Border, Center, Color, ContentFit, Fill, Length, Padding, Pixels, Rectangle, Size, border,
+};
 
 use super::media::{self, Animate};
 use crate::Element;
@@ -44,8 +47,12 @@ use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
 use crate::theme::palette;
+use crate::theme::skin::{inside, keep_corners, surface, view_border};
 use crate::widgets::game_icon::{self, GameIconSize, GameIconSlot};
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::inline_flow::measure_text;
+use crate::widgets::panel::{boxed, framed};
+use crate::widgets::round_image::picture_corners;
 use crate::widgets::tag_chip::{self, ChipSize};
 use crate::widgets::{avatar, popout, rich_text, tooltip};
 
@@ -228,7 +235,7 @@ pub fn sections(model: &ProfilePopout) -> Vec<Section> {
         // Also without roles for whoever may manage them (#217).
         (
             Section::Roles,
-            !model.roles.is_empty() || model.can_manage_roles,
+            !model.roles.is_empty() || model.can_manage_roles || model.can_self_assign_roles,
         ),
         (Section::Connections, !model.connections.is_empty()),
     ];
@@ -376,6 +383,7 @@ pub fn over<'a, M: Clone + 'a>(
     media: &media::State,
     revealed: &std::collections::BTreeSet<usize>,
     wrap: impl Fn(Message) -> M + 'a,
+    switch: impl Fn(Snowflake, Rectangle) -> M + 'a,
 ) -> Element<'a, M> {
     let anchor = Rectangle {
         x: model.anchor.x,
@@ -385,7 +393,14 @@ pub fn over<'a, M: Clone + 'a>(
     };
     let close = wrap(Message::Close);
     let card = card_with(model, app, media, &Pictures::default(), revealed);
-    popout::view(base, card.map(wrap), anchor, close)
+    popout::profile(
+        base,
+        card.map(wrap),
+        anchor,
+        close,
+        switch,
+        (!media::reduced_motion(app)).then_some(model.user_id),
+    )
 }
 
 /// Pictures drawn in place of the model's avatar and banner: Settings → Profile's preview
@@ -418,31 +433,105 @@ pub fn card_with<'a>(
     revealed: &std::collections::BTreeSet<usize>,
 ) -> Element<'a, Message> {
     let accent = rgb(model.accent);
-    let body: Element<'a, Message> = if model.load == ProfileLoad::Loading {
-        skeleton(accent)
+    // A REST cache miss need not hide gateway data. Use the same scoped sections
+    // (including streamer masks) as the warm card, leaving unknown users on the skeleton.
+    let loading = model.load == ProfileLoad::Loading;
+    let known = app.users.get(model.user_id).is_some()
+        || matches!(&model.member_since, MemberSince::Guild { .. });
+    let body: Element<'a, Message> = if loading && !known {
+        skeleton(
+            header(model, app, media, pictures, accent),
+            names(model, None),
+        )
     } else {
         column![
             header(model, app, media, pictures, accent),
             content(model, app, media, revealed)
         ]
-        .push(footer(model))
+        .push(if loading {
+            Some(
+                container(date_text("Loading profile…"))
+                    .padding(FOOTER_PADDING)
+                    .into(),
+            )
+        } else {
+            footer(model)
+        })
         .spacing(CARD_GAP)
         .into()
     };
+    let line = frame().width;
     container(body)
         .width(WIDTH)
         .padding(Padding {
-            top: BORDER,
-            right: BORDER,
-            bottom: BORDER + CARD_BOTTOM,
-            left: BORDER,
+            top: line,
+            right: line,
+            bottom: line + CARD_BOTTOM,
+            left: line,
         })
-        .style(move |theme: &Theme| container::Style {
-            background: Some(theme.colors().background_primary.into()),
-            border: border::rounded(RADIUS).width(BORDER).color(accent),
-            ..container::Style::default()
+        .style(surface(Part::ProfileCard, move |theme: &Theme| {
+            container::Style {
+                background: Some(theme.colors().background_primary.into()),
+                border: border::rounded(RADIUS).width(BORDER).color(accent),
+                ..container::Style::default()
+            }
+        }))
+        .on_glass(Part::ProfileCard, RADIUS)
+}
+
+/// The line around the card, but for its colour.
+fn frame() -> Border {
+    view_border(Part::ProfileCard, border::rounded(RADIUS).width(BORDER))
+}
+
+/// The banner of a profile, `size` large, at the top of a card with the line `frame`:
+/// `picture` over the accent colour. The picture takes the corners a theme gives the card.
+pub(super) fn banner<'a, M: 'a>(
+    picture: Option<image::Handle>,
+    accent: Color,
+    frame: Border,
+    size: Size,
+) -> Element<'a, M> {
+    // `border-radius: calc(radius - border) calc(radius - border) 0 0`.
+    let corners = inside(frame).bottom(0.0);
+    let themed = crate::theme::view_theme().skin().is_some();
+    let picture = picture.map(|handle| {
+        let crop = themed
+            .then(|| centre_crop(&handle, size.width / size.height))
+            .flatten();
+        let picture = image(handle)
+            .content_fit(ContentFit::Cover)
+            .width(Fill)
+            .height(Fill);
+        match crop {
+            Some(region) => picture.crop(region).border_radius(picture_corners(corners)),
+            None => picture,
+        }
+    });
+    container(picture)
+        .width(Fill)
+        .height(size.height)
+        .clip(true)
+        .style(move |_: &Theme| {
+            keep_corners();
+            container::Style {
+                background: Some(accent.into()),
+                border: border::rounded(corners),
+                ..container::Style::default()
+            }
         })
         .into()
+}
+
+/// The part of the picture of `handle` that a box of `aspect` covered by it shows. `None` when
+/// the size of the picture is not known.
+fn centre_crop(handle: &image::Handle, aspect: f32) -> Option<Rectangle<u32>> {
+    let mut region = super::sidebar::top_centre_crop(handle, aspect)?;
+    let image::Handle::Rgba { height, .. } = handle else {
+        return None;
+    };
+    region.y = height.saturating_sub(region.height) / 2;
+    Some(region)
 }
 
 /// The banner with the avatar over its lower edge.
@@ -459,22 +548,9 @@ fn header<'a>(
             .as_ref()
             .and_then(|banner| media.image(banner, media::profile_banner_animates(app, media)))
     });
-    let banner_fill = container(picture.map(|handle| {
-        image(handle)
-            .content_fit(ContentFit::Cover)
-            .width(Fill)
-            .height(Fill)
-    }))
-    .width(Fill)
-    .height(BANNER_HEIGHT)
-    .clip(true)
-    .style(move |_: &Theme| container::Style {
-        background: Some(accent.into()),
-        // `border-radius: calc(0.375rem - border) calc(0.375rem - border) 0 0`.
-        border: border::rounded(border::top(RADIUS - BORDER)),
-        ..container::Style::default()
-    });
-    let banner = mouse_area(banner_fill)
+    let frame = frame();
+    let size = Size::new(WIDTH - 2.0 * frame.width, BANNER_HEIGHT);
+    let banner = mouse_area(banner(picture, accent, frame, size))
         .on_enter(Message::BannerHovered(true))
         .on_exit(Message::BannerHovered(false))
         .interaction(iced::mouse::Interaction::Idle);
@@ -485,18 +561,23 @@ fn header<'a>(
     );
     let presence = (!matches!(model.status, UserStatus::Offline | UserStatus::Invisible))
         .then(|| model.status.clone());
-    let ring = container(avatar::view_on(
+    let ring = container(avatar::view_part(
+        Part::ProfileCardAvatarImage,
         source,
         AVATAR,
         presence,
         crate::theme::view_color(|colors| colors.background_primary),
+        1.0,
     ))
     .padding(AVATAR_RING)
-    .style(|theme: &Theme| container::Style {
-        background: Some(theme.colors().background_primary.into()),
-        border: border::rounded(AVATAR / 2.0 + AVATAR_RING),
-        ..container::Style::default()
-    });
+    .style(surface(Part::ProfileCardAvatar, |theme: &Theme| {
+        let corner = avatar::corner_of(theme, Part::ProfileCardAvatarImage, AVATAR);
+        container::Style {
+            background: Some(theme.colors().background_primary.into()),
+            border: border::rounded(corner + AVATAR_RING),
+            ..container::Style::default()
+        }
+    }));
     let ring = mouse_area(ring)
         .on_press(Message::ViewFullProfile)
         .interaction(iced::mouse::Interaction::Pointer);
@@ -639,7 +720,11 @@ fn content<'a>(
                 .as_ref()
                 .map_or_else(|| Space::new().into(), local_time),
             Section::MemberSince => member_since(&model.member_since, media),
-            Section::Roles => roles(&model.roles, managed_by_viewer(model)),
+            Section::Roles => roles(
+                &model.roles,
+                managed_by_viewer(model),
+                self_assignable_by_viewer(model),
+            ),
             Section::Connections => connections_compact(&model.connections),
         })
         .collect();
@@ -659,14 +744,15 @@ fn custom_status<'a>(
     let Some(status) = &model.custom_status else {
         return Space::new().into();
     };
-    super::status_popout::line_view_sized(
+    let line = super::status_popout::line_view_sized(
         status,
         super::status_popout::images(media, super::status_popout::endpoints(app)),
         12.0,
         16.0,
         crate::theme::fonts::FONT_SANS,
         |theme: &Theme| theme.colors().text_primary_muted,
-    )
+    );
+    framed(Part::ProfileCardStatus, line)
 }
 
 /// The bio cut to three lines, and "View full profile" under it when it is cut
@@ -681,7 +767,7 @@ fn bio_section<'a>(
         column![bio_view(bio, app, Some(media), Some(BIO_LINES), revealed)].spacing(8);
     if bio_overflows(
         bio,
-        WIDTH - 2.0 * BORDER - CONTENT_PADDING.left - CONTENT_PADDING.right,
+        WIDTH - 2.0 * frame().width - CONTENT_PADDING.left - CONTENT_PADDING.right,
     ) {
         section = section.push(
             mouse_area(
@@ -742,6 +828,24 @@ pub(crate) fn voice_activity<'a>(
 /// One voice activity card: "In voice", or "Streaming" in `--status-danger` with the LIVE
 /// badge while the user streams (`VoiceActivityCard.tsx:222-236`).
 pub(crate) fn voice_card<'a>(activity: &VoiceActivity, streaming: bool) -> Element<'a, Message> {
+    voice_card_with(
+        activity,
+        streaming,
+        Message::Voice {
+            guild_id: activity.guild_id,
+            channel_id: activity.channel_id,
+        },
+        None,
+    )
+}
+
+/// Shared card styling and context row for profiles and the Friends sidebar.
+pub(crate) fn voice_card_with<'a, M: Clone + 'a>(
+    activity: &VoiceActivity,
+    streaming: bool,
+    open: M,
+    details: Option<Element<'a, M>>,
+) -> Element<'a, M> {
     let muted = |value: String| {
         text(value)
             .size(13.0)
@@ -768,12 +872,9 @@ pub(crate) fn voice_card<'a>(activity: &VoiceActivity, streaming: bool) -> Eleme
         .push(icon(IconName::SpeakerHigh, 16.0))
         .push(muted(activity.channel_name.clone()));
     let context = mouse_area(container(context).clip(true))
-        .on_press(Message::Voice {
-            guild_id: activity.guild_id,
-            channel_id: activity.channel_id,
-        })
+        .on_press(open)
         .interaction(iced::mouse::Interaction::Pointer);
-    let label: Element<'a, Message> = if streaming {
+    let label: Element<'a, M> = if streaming {
         row![
             text("STREAMING")
                 .size(12.0)
@@ -797,7 +898,7 @@ pub(crate) fn voice_card<'a>(activity: &VoiceActivity, streaming: bool) -> Eleme
             })
             .into()
     };
-    container(column![label, context].spacing(4))
+    container(column![label, context].push(details).spacing(4))
         .width(Fill)
         .padding([12.0, 14.0])
         .style(voice_card_style)
@@ -1040,18 +1141,19 @@ fn names<'a>(model: &ProfilePopout, chip: Option<tag_chip::ChipArt>) -> Element<
     let tag = mouse_area(tag)
         .on_press(Message::ViewFullProfile)
         .interaction(iced::mouse::Interaction::Pointer);
-    let mut block = column![first, tag];
+    let mut block = column![first, tag].width(Fill);
     if let Some(pronouns) = &model.pronouns {
+        let pronouns = text(pronouns.clone())
+            .size(PRONOUNS_SIZE)
+            .style(|theme: &Theme| text::Style {
+                color: Some(theme.colors().text_tertiary),
+            });
         block = block.push(column![
             space().height(4),
-            text(pronouns.clone())
-                .size(PRONOUNS_SIZE)
-                .style(|theme: &Theme| text::Style {
-                    color: Some(theme.colors().text_tertiary),
-                })
+            boxed(Part::ProfileCardPronouns, pronouns)
         ]);
     }
-    block.into()
+    boxed(Part::ProfileCardInfo, block)
 }
 
 /// The emoji images a bio wants (still: a bio's custom emoji do not play), #295.
@@ -1175,7 +1277,7 @@ pub(crate) fn member_since<'a>(since: &MemberSince, media: &media::State) -> Ele
                 Some(handle) => image(handle)
                     .width(DATE_ICON)
                     .height(DATE_ICON)
-                    .border_radius(DATE_ICON / 2.0)
+                    .border_radius(crate::theme::view_corner(DATE_ICON / 2.0))
                     .into(),
                 None => container(
                     text(super::acronym(guild_name))
@@ -1213,6 +1315,15 @@ pub fn managed_by_viewer(model: &ProfilePopout) -> Option<(Snowflake, Snowflake)
         .map(|guild_id| (guild_id, model.user_id))
 }
 
+/// The signed-in member may choose from configured sections in their own profile.
+#[must_use]
+pub fn self_assignable_by_viewer(model: &ProfilePopout) -> Option<(Snowflake, Snowflake)> {
+    model
+        .guild_id
+        .filter(|_| model.can_self_assign_roles)
+        .map(|guild_id| (guild_id, model.user_id))
+}
+
 /// `.assignRoleButtonIcon`: a 1 rem plus.
 const ADD_ROLE_ICON: f32 = 16.0;
 /// `.roleRemoveIconContainer`: 0.625 rem.
@@ -1225,6 +1336,7 @@ const REMOVE_ROLE_ICON: f32 = 10.0;
 pub(crate) fn roles<'a>(
     roles: &[ProfileRole],
     manage: Option<(Snowflake, Snowflake)>,
+    self_assignable: Option<(Snowflake, Snowflake)>,
 ) -> Element<'a, Message> {
     // `.rolesEmpty`: 0.75rem, italic, light, `--text-tertiary` (#217).
     let body: Element<'a, Message> = if roles.is_empty() {
@@ -1262,7 +1374,8 @@ pub(crate) fn roles<'a>(
         .into()
     };
     // `.rolesHeader`: the title and the button at either end.
-    let header: Element<'a, Message> = match manage {
+    let add = manage.or(self_assignable);
+    let header: Element<'a, Message> = match add {
         Some((guild_id, user_id)) => row![
             section_title("Roles"),
             space::horizontal(),
@@ -1481,9 +1594,11 @@ fn footer<'a>(model: &ProfilePopout) -> Option<Element<'a, Message>> {
     Some(container(button).padding(FOOTER_PADDING).width(Fill).into())
 }
 
-/// `UserProfileLoadingSkeleton variant="popout"`: the banner, the avatar's place and bars
-/// where the name, the sections and the button go, until the profile arrives.
-fn skeleton<'a>(accent: Color) -> Element<'a, Message> {
+/// Keep the known identity visible during a cold profile request.
+fn skeleton<'a>(
+    header: Element<'a, Message>,
+    identity: Element<'a, Message>,
+) -> Element<'a, Message> {
     let block = |width: Length, height: f32, alt: bool| -> Element<'a, Message> {
         container(Space::new())
             .width(width)
@@ -1502,37 +1617,8 @@ fn skeleton<'a>(accent: Color) -> Element<'a, Message> {
             })
             .into()
     };
-    let banner = container(Space::new())
-        .width(Fill)
-        .height(BANNER_HEIGHT)
-        .style(move |_: &Theme| container::Style {
-            background: Some(accent.into()),
-            border: border::rounded(border::top(RADIUS - BORDER)),
-            ..container::Style::default()
-        });
-    let avatar_disc = container(block(Length::Fixed(AVATAR), AVATAR, true))
-        .padding(AVATAR_RING)
-        .style(|theme: &Theme| container::Style {
-            background: Some(theme.colors().background_primary.into()),
-            border: border::rounded(AVATAR / 2.0 + AVATAR_RING),
-            ..container::Style::default()
-        });
-    let header = stack![
-        column![
-            banner,
-            space().height(HEADER_HEIGHT + AVATAR_OVERHANG - BANNER_HEIGHT)
-        ]
-        .width(Fill),
-        column![
-            space().height(AVATAR_TOP),
-            row![space().width(AVATAR_LEFT), avatar_disc]
-        ]
-    ]
-    .width(Fill)
-    .height(HEADER_HEIGHT + AVATAR_OVERHANG);
     let lines = column![
-        block(Length::Fixed(160.0), 20.0, true),
-        block(Length::Fixed(110.0), 14.0, false),
+        identity,
         space().height(8),
         block(Length::Fixed(90.0), 14.0, true),
         block(Fill, 40.0, false),

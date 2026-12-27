@@ -359,6 +359,12 @@ impl From<Vec<u8>> for SoundBytes {
     }
 }
 
+impl From<SoundBytes> for Arc<[u8]> {
+    fn from(bytes: SoundBytes) -> Self {
+        bytes.0
+    }
+}
+
 impl AsRef<[u8]> for SoundBytes {
     fn as_ref(&self) -> &[u8] {
         &self.0

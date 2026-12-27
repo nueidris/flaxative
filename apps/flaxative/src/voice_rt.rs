@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use flaxative_audio::{AudioHost, CpalHost, Frame, NullControl, NullHost};
+use flaxative_platform::CustomNotificationSounds;
 use flaxative_core::voice::{
     AudioCommand, MovingFrom, TrackSource, VoiceCommand, VoiceConnection, VoiceEvent,
 };
@@ -145,11 +146,16 @@ pub(crate) struct VoiceRuntime {
 impl VoiceRuntime {
     /// Starts both; their events go to `sink`, the watched streams' frames to `bus`. Must be
     /// called inside a tokio runtime.
-    pub(crate) fn start(backend: VoiceBackend, sink: Sink, bus: FrameBus) -> Self {
+    pub(crate) fn start(
+        backend: VoiceBackend,
+        sink: Sink,
+        bus: FrameBus,
+        custom_sounds: Option<Arc<CustomNotificationSounds>>,
+    ) -> Self {
         let VoiceBackend { spawn, host, pace } = backend;
         let (events_tx, mut events_rx) = mpsc::channel(VOICE_EVENTS);
         let voice = Arc::new(spawn(events_tx));
-        let audio = AudioRuntime::start(host, pace, Arc::clone(&sink));
+        let audio = AudioRuntime::start(host, pace, Arc::clone(&sink), custom_sounds);
         let video = VideoRouting::new(bus);
 
         let forward = {

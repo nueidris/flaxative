@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 
 use flaxative_core::chat::{SearchScope, SortBy, SortOrder};
 use flaxative_core::selectors::{SearchResultsState, search_results};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, MessageRecord, messages::MessageState};
 use fluxer_proto::{ChannelType, Message as ProtoMessage, Snowflake};
 use iced::widget::text::Wrapping;
@@ -30,10 +31,12 @@ use crate::screens::main::channel_name;
 use crate::screens::main::{media, message_actions, messages};
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
 use crate::widgets::message_row::{self, RowCtx};
+use crate::widgets::panel::panel;
 use crate::widgets::tooltip::tooltip_for;
 
 /// `.container { width: 26.25rem }`.
@@ -400,37 +403,42 @@ pub(crate) fn message_preview<'a, M: 'a>(
             .unwrap_or(&NO_SPOILERS),
         revealed_attachments: view.map_or(&*NO_REVEALED, messages::State::revealed_attachments),
         selection: crate::widgets::text_selection::RowSelection::Off,
+        poll: view.and_then(|view| view.poll(message.id)),
     };
     message_row::view(&record, false, &row_ctx).map(row)
 }
 
 /// A card around a message preview with `actions` at its top-right corner while the card
-/// is hovered (`.previewCard` / `.messageItem` and `.actionButtons`).
+/// is hovered (`.previewCard` / `.messageItem` and `.actionButtons`). A `result` of the search
+/// is filled.
 pub(crate) fn card<'a, M: 'a>(
     preview: Element<'a, M>,
     actions: Element<'a, M>,
-    filled: bool,
+    result: bool,
     radius: f32,
 ) -> Element<'a, M> {
-    let base = container(preview)
-        .width(Fill)
-        .padding(Padding {
-            top: 8.0,
-            bottom: 8.0,
-            ..Padding::ZERO
-        })
-        .style(move |theme: &Theme| {
-            let colors = theme.colors();
-            container::Style {
-                background: filled.then(|| colors.background_secondary_lighter.into()),
-                border: Border {
-                    color: colors.background_header_secondary,
-                    width: 1.0,
-                    radius: radius.into(),
-                },
-                ..container::Style::default()
-            }
-        });
+    let style = move |theme: &Theme| {
+        let colors = theme.colors();
+        container::Style {
+            background: result.then(|| colors.background_secondary_lighter.into()),
+            border: Border {
+                color: colors.background_header_secondary,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..container::Style::default()
+        }
+    };
+    let base = container(preview).width(Fill).padding(Padding {
+        top: 8.0,
+        bottom: 8.0,
+        ..Padding::ZERO
+    });
+    let base = if result {
+        panel(Part::SearchMessage, style, base)
+    } else {
+        base.style(style).into()
+    };
     // `.actionButtons { top: 0.75rem; inset-inline-end: 0.75rem }`.
     let actions = container(actions)
         .width(Fill)
@@ -566,13 +574,13 @@ pub fn view<'a>(model: &PanelModel, state: &State, ctx: CardCtx<'_>) -> Element<
         } => results_list(groups, *page, pages, state.jump, ctx),
     };
 
-    let panel = column![header, hairline(), body].width(Fill).height(Fill);
-    let panel: Element<'a, Message> = match state
+    let content = column![header, hairline(), body].width(Fill).height(Fill);
+    let content: Element<'a, Message> = match state
         .menu
         .filter(|menu| model.show_menus && *menu != Menu::BarScope)
     {
         Some(menu) => stack![
-            panel,
+            content,
             mouse_area(space().width(Fill).height(Fill)).on_press(Message::CloseMenu),
             container(menu_view(menu, model.sort, model.scope, ctx.app))
                 .width(Fill)
@@ -584,26 +592,37 @@ pub fn view<'a>(model: &PanelModel, state: &State, ctx: CardCtx<'_>) -> Element<
                 }),
         ]
         .into(),
-        None => panel.into(),
+        None => content.into(),
     };
     // `border-inline-start: 1px solid var(--background-modifier-hover)`.
-    row![
+    let skin = crate::theme::view_theme().skin();
+    let outlined = skin
+        .as_ref()
+        .is_some_and(|skin| skin.outlines(Part::SearchPanel));
+    let edge = (!outlined).then(|| {
         container(space().width(1.0).height(Fill)).style(|theme: &Theme| container::Style {
             background: Some(theme.colors().background_modifier_hover.into()),
             ..container::Style::default()
-        }),
-        container(panel)
-            .width(Fill)
-            .height(Fill)
-            .style(|theme: &Theme| container::Style {
-                background: Some(theme.colors().background_secondary.into()),
-                text_color: Some(theme.colors().text_primary),
-                ..container::Style::default()
-            }),
-    ]
-    .width(WIDTH)
-    .height(Fill)
-    .into()
+        })
+    });
+    let results = panel(
+        Part::SearchPanel,
+        |theme: &Theme| container::Style {
+            background: Some(theme.colors().background_secondary.into()),
+            text_color: Some(theme.colors().text_primary),
+            ..container::Style::default()
+        },
+        container(content).width(Fill).height(Fill).style(surface(
+            Part::SearchResults,
+            palette::container::transparent,
+        )),
+    );
+    row![]
+        .push(edge)
+        .push(results)
+        .width(skin.map_or(WIDTH, |skin| skin.width(Part::SearchPanel, WIDTH)))
+        .height(Fill)
+        .into()
 }
 
 fn centred<'a>(content: Element<'a, Message>) -> Element<'a, Message> {

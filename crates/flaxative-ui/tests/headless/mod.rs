@@ -325,6 +325,27 @@ impl Harness {
         event: &Event,
         clipboard: &mut dyn clipboard::Clipboard,
     ) -> Vec<Message> {
+        self.event_status_with_clipboard(frame, at, event, clipboard)
+            .0
+    }
+
+    /// Delivers an event and also returns redraw requested / event captured.
+    pub fn event_status<Message>(
+        &mut self,
+        frame: &mut Frame<'_, Message>,
+        at: Point,
+        event: &Event,
+    ) -> (Vec<Message>, bool, bool) {
+        self.event_status_with_clipboard(frame, at, event, &mut clipboard::Null)
+    }
+
+    fn event_status_with_clipboard<Message>(
+        &mut self,
+        frame: &mut Frame<'_, Message>,
+        at: Point,
+        event: &Event,
+        clipboard: &mut dyn clipboard::Clipboard,
+    ) -> (Vec<Message>, bool, bool) {
         let mut published = Vec::new();
         let mut shell = Shell::new(&mut published);
         frame.element.as_widget_mut().update(
@@ -337,7 +358,9 @@ impl Harness {
             &mut shell,
             &Rectangle::with_size(self.size),
         );
-        published
+        let redraw = !matches!(shell.redraw_request(), iced::window::RedrawRequest::Wait);
+        let captured = shell.is_event_captured();
+        (published, redraw, captured)
     }
 
     /// The pointer's look with the cursor at `at`.

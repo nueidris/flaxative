@@ -19,6 +19,7 @@ use flaxative_core::{ApiResult, App, CoreEvent, Effect, SettingsTab, UserAction}
 use flaxative_ui::screens::settings::{
     self, Message, Outcome, Panel, State, data_request, privacy,
 };
+use flaxative_ui::widgets::settings_shell::PAGE_ID;
 use fluxer_proto::models::UserSettingsPatch;
 use fluxer_proto::models::data_requests::{Harvest, HarvestDownload};
 use fluxer_proto::{GatewayEvent, ProfilePrivacy, Timestamp};
@@ -117,6 +118,19 @@ fn texts(app: &App, state: &State) -> Vec<String> {
     let mut harness = harness();
     let mut frame = harness.frame(settings::view_with(app, state));
     harness.texts(&mut frame)
+}
+
+/// Settings section labels can also be drawn by the sidebar; use only the page for row order.
+fn page_texts(app: &App, state: &State) -> Vec<String> {
+    let mut harness = harness();
+    let mut frame = harness.frame(settings::view_with(app, state));
+    let page = harness.containers(&mut frame, PAGE_ID)[0];
+    harness
+        .placed(&mut frame)
+        .into_iter()
+        .filter(|(_, bounds)| bounds.center().x >= page.x)
+        .map(|(text, _)| text)
+        .collect()
 }
 
 fn has(texts: &[String], wanted: &str) -> bool {
@@ -258,7 +272,7 @@ fn sections_in_the_originals_order_with_game_activity_in_place() {
         ]
     );
     // The section titles as drawn, top to bottom (`PrivacySafetyTabInline.tsx`).
-    let shown = texts(&app, &State::default());
+    let shown = page_texts(&app, &State::default());
     let order: Vec<usize> = [
         privacy::PROFILE_PRIVACY,
         privacy::FRIENDS_AND_DIRECT_MESSAGES,
@@ -446,7 +460,7 @@ fn custom_switches_only_for_the_custom_choice() {
         "a write is shown at once"
     );
     assert!(!calls.custom_switches);
-    let shown = texts(&app, &state);
+    let shown = page_texts(&app, &state);
     let calls_at = position(&shown, privacy::INCOMING_CALLS);
     let groups_at = position(&shown, privacy::GROUP_CHATS);
     let section = &shown[calls_at..groups_at];
@@ -471,7 +485,7 @@ fn custom_switches_only_for_the_custom_choice() {
     assert_eq!(calls.choice, Permission::Custom);
     assert!(calls.custom_switches);
     assert!(!calls.silent, "a new choice turns the silent call off");
-    let shown = texts(&app, &state);
+    let shown = page_texts(&app, &state);
     let calls_at = position(&shown, privacy::INCOMING_CALLS);
     let groups_at = position(&shown, privacy::GROUP_CHATS);
     let section = &shown[calls_at..groups_at];
@@ -484,7 +498,7 @@ fn custom_switches_only_for_the_custom_choice() {
         &mut state,
         p(privacy::Message::Callers(Permission::Nobody)),
     );
-    let shown = texts(&app, &state);
+    let shown = page_texts(&app, &state);
     let calls_at = position(&shown, privacy::INCOMING_CALLS);
     let groups_at = position(&shown, privacy::GROUP_CHATS);
     let section = &shown[calls_at..groups_at];
@@ -497,7 +511,7 @@ fn custom_switches_only_for_the_custom_choice() {
         &mut state,
         p(privacy::Message::GroupInvites(Permission::Custom)),
     );
-    let shown = texts(&app, &state);
+    let shown = page_texts(&app, &state);
     let groups_at = position(&shown, privacy::GROUP_CHATS);
     let after = &shown[groups_at..position(&shown, privacy::ACTIVITY_SHARING)];
     assert!(after.iter().any(|t| t == privacy::FRIENDS_OF_FRIENDS));

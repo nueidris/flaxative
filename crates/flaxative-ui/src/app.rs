@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flaxative_core::settings::local::AppFontKind;
 use flaxative_core::shell::window::{Launch, opens_at_start, start_placement};
 use flaxative_core::shell::{ShellAction, WindowPlacement};
+use flaxative_core::theme_css::Part;
 use flaxative_core::{
     AccountKey, App, Auth, ClientAction, ClientEvent, ClientSnapshot, CoreEvent, UserAction,
     WindowCommand, WindowSettings,
@@ -31,7 +33,7 @@ use fluxer_proto::Timestamp;
 use iced::futures::Stream;
 use iced::keyboard::{self, key};
 use iced::theme::Mode;
-use iced::widget::operation;
+use iced::widget::{container, operation};
 use iced::{Size, Subscription, Task, window};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
@@ -49,16 +51,13 @@ use crate::screens::{entity_settings, login, main, settings, startup, storage_no
 use crate::shell::{Host, Lifecycle, LifecycleEvent, WindowHost, WindowOp, WindowSystem, announce};
 use crate::theme::fonts::{self, FONT_SANS};
 use crate::theme::{Theme, set_main_window_theme, set_view_theme};
-use crate::widgets::composer;
+use crate::user_theme::{CustomTheme, Surroundings, UserTheme};
 use crate::widgets::title_bar::{self, Chrome};
 use crate::widgets::video_player::{self, Players};
+use crate::widgets::{composer, wallpaper};
 
-/// The product name the window title ends with ([`window_title`]).
-#[cfg(not(feature = "preview"))]
-pub const TITLE: &str = "Flaxative";
-/// The product name the window title ends with ([`window_title`]): the Preview build's.
-#[cfg(feature = "preview")]
-pub const TITLE: &str = "Flaxative Preview";
+/// The shared product display name for this build.
+pub use flaxative_core::APP_DISPLAY_NAME as TITLE;
 /// Between what is open and the product in the window title.
 const TITLE_SEPARATOR: &str = " \u{2014} ";
 /// The application id the window carries on Linux: the Wayland `app_id` and the X11
@@ -139,6 +138,12 @@ pub struct Local {
     /// What belongs to the account shown: kept aside per account while it is not
     /// ([`AccountUi`], multi-instance plan Task 19).
     pub account: AccountUi,
+    /// Independent message-list view state for tabs currently participating in split view.
+    pub split_messages: HashMap<u64, main::messages::State>,
+    /// The location tab whose compact action menu is open.
+    pub desktop_tab_menu: Option<(u64, iced::Point)>,
+    /// The location-tab group whose compact action menu is open.
+    pub desktop_tab_group_menu: Option<(u64, iced::Point)>,
     /// What is typed into the login screen.
     pub login: login::Form,
     /// The signed-out account whose "Remove this account" asks for a confirm over its login
@@ -261,6 +266,9 @@ pub struct Services {
     pub round_corners: bool,
     /// Called once, when the window draws its first frame (`--time-startup`, #96).
     pub first_frame: Option<FirstFrameCall>,
+    /// The user's own CSS theme and where it is kept; without it, Settings → Themes offers
+    /// none.
+    pub custom_theme: Option<CustomTheme>,
 }
 
 impl Services {
@@ -285,6 +293,7 @@ impl Services {
             reduced_motion: None,
             round_corners: false,
             first_frame: None,
+            custom_theme: None,
         }
     }
 }
@@ -326,6 +335,7 @@ pub fn run(
         reduced_motion,
         round_corners,
         first_frame,
+        custom_theme,
     } = services;
     let first_frame = FirstFrame::new(first_frame);
     let named = version.clone();
@@ -363,6 +373,7 @@ pub fn run(
                     version: named.clone(),
                     version_line: version_line.clone(),
                     first_frame: first_frame.clone(),
+                    custom_theme: custom_theme.clone(),
                 },
             )
         },
@@ -500,6 +511,7 @@ pub fn placement_settings(placement: WindowPlacement, scale: f32) -> window::Set
         min_size: Some(MIN_WINDOW_SIZE),
         maximized: placement.maximized,
         exit_on_close_request: false,
+        icon: app_window_icon(),
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {
             application_id: APP_ID.to_owned(),
@@ -507,6 +519,18 @@ pub fn placement_settings(placement: WindowPlacement, scale: f32) -> window::Set
         },
         ..window::Settings::default()
     }
+}
+
+/// The selected packaged app icon, used by the OS window/title/taskbar; a corrupt
+/// embedded image falls back to the OS default rather than preventing startup.
+fn app_window_icon() -> Option<window::Icon> {
+    const ICON: &[u8] = include_bytes!(
+        "../../../packaging/linux/icons/hicolor/256x256/apps/flaxative.png"
+    );
+    let rgba = ::image::load_from_memory_with_format(ICON, ::image::ImageFormat::Png)
+        .ok()?.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), width, height).ok()
 }
 
 /// `settings` with the title bar #1500 gives the window: the system's decorations when
@@ -711,6 +735,8 @@ pub fn bar<'a>(
 /// user puts its prompt over whichever of them is open; the transfer modal and, over
 /// everything, the identity check come last.
 pub fn view<'a>(app: &'a App, local: &'a Local) -> Element<'a, UiMessage> {
+    crate::widgets::round_image::set_view_scale(main::media::banner_scale(app, &local.media));
+    iced::widget::scrollable::wheel::set_smooth_wheel(main::media::smooth_scrolling(app));
     view_account(app, &RailModel::solo(app), local)
 }
 
@@ -732,6 +758,8 @@ pub fn view<'a>(app: &'a App, local: &'a Local) -> Element<'a, UiMessage> {
 /// answer goes to that account, which stays where it is in the rail (plan Task 30).
 pub fn view_client<'a>(snapshot: &'a ClientSnapshot, local: &'a Local) -> Element<'a, UiMessage> {
     let (shown, app) = snapshot.shown();
+    crate::widgets::round_image::set_view_scale(main::media::banner_scale(app, &local.media));
+    iced::widget::scrollable::wheel::set_smooth_wheel(main::media::smooth_scrolling(app));
     let screen = if snapshot.adding.is_some() && !snapshot.accounts.is_empty() {
         main::add_account::view(app, local, &rail_model(snapshot))
     } else if let Some(state) = main::account_state::state(snapshot) {
@@ -748,13 +776,385 @@ pub fn view_client<'a>(snapshot: &'a ClientSnapshot, local: &'a Local) -> Elemen
             &rail_model(snapshot),
             local,
             main::voice_panel::elsewhere(snapshot),
+            split_pane(snapshot, local),
         )
     };
     // The ring of the account shown while it is not listed yet (the one being added) is
     // its own, as on one account.
+    let screen = desktop_tabs_view(snapshot, local, screen);
     let ringing = main::calls::incoming::client_model(snapshot)
         .or_else(|| main::calls::incoming::model(app).map(|incoming| (shown, incoming)));
     over_screen(app, local, screen, ringing, shown)
+}
+
+/// Builds the right conversation surface for a valid, same-account tab pair.
+fn split_pane<'a>(
+    snapshot: &'a ClientSnapshot,
+    local: &'a Local,
+) -> Option<(
+    u16,
+    flaxative_core::desktop_tabs::DesktopTabSide,
+    Element<'a, main::Message>,
+)> {
+    let tabs = &snapshot.machine.settings.as_ref()?.desktop_tabs;
+    if !tabs.enabled {
+        return None;
+    }
+    let split = tabs.split?;
+    if tabs.active != Some(split.left) {
+        return None;
+    }
+    let left = tabs.tabs.iter().find(|tab| tab.id == split.left)?;
+    let right = tabs.tabs.iter().find(|tab| tab.id == split.right)?;
+    if left.account != right.account {
+        return None;
+    }
+    let (_, app) = snapshot.accounts.iter().find(|(key, _)| *key == right.account)?;
+    let channel = app.channels.by_id.get(&right.channel)?;
+    if !matches!(
+        channel.r#type,
+        fluxer_proto::ChannelType::GuildText
+            | fluxer_proto::ChannelType::GuildAnnouncement
+            | fluxer_proto::ChannelType::AnnouncementThread
+            | fluxer_proto::ChannelType::PublicThread
+            | fluxer_proto::ChannelType::PrivateThread
+            | fluxer_proto::ChannelType::Dm
+            | fluxer_proto::ChannelType::GroupDm
+            | fluxer_proto::ChannelType::DmPersonalNotes
+    ) {
+        return None;
+    }
+    let right_state = local.split_messages.get(&right.id)?;
+    let conversation = main::messages::view_channel_with_list_id(
+        app,
+        right_state,
+        Some(&local.media),
+        right.channel,
+        &main::composer::options(app, right.channel),
+        "desktop-split-right-composer",
+        "desktop-split-right-message-list",
+    )
+    .map(|message| main::Message::SplitMessages {
+        tab_id: right.id,
+        message,
+    });
+    let action = |value| main::Message::SplitAction(value);
+    let controls = iced::widget::row![
+        iced::widget::text(format!("Split · #{}", channel.name.as_deref().unwrap_or("conversation"))).size(14),
+        iced::widget::Space::new().width(iced::Length::Fill),
+        iced::widget::button(iced::widget::text("Swap"))
+            .on_press(action(flaxative_core::desktop_tabs::DesktopTabAction::ReverseSplit)),
+        iced::widget::button(iced::widget::text("Focus left"))
+            .on_press(action(flaxative_core::desktop_tabs::DesktopTabAction::FocusSplit(
+                flaxative_core::desktop_tabs::DesktopTabSide::Left,
+            ))),
+        iced::widget::button(iced::widget::text("Focus right"))
+            .on_press(action(flaxative_core::desktop_tabs::DesktopTabAction::FocusSplit(
+                flaxative_core::desktop_tabs::DesktopTabSide::Right,
+            ))),
+        iced::widget::button(iced::widget::text("Exit split"))
+            .on_press(action(flaxative_core::desktop_tabs::DesktopTabAction::ExitSplit)),
+    ]
+    .spacing(4)
+    .padding([5, 8]);
+    let pane = iced::widget::column![controls, conversation]
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .into();
+    Some((split.ratio, tabs.split_focus, pane))
+}
+
+/// The machine-wide channel location strip. It wraps the existing single account view, so
+/// each tab reuses that account's composer, unread state, and permissions.
+fn desktop_tabs_view<'a>(
+    snapshot: &'a ClientSnapshot,
+    local: &'a Local,
+    screen: Element<'a, UiMessage>,
+) -> Element<'a, UiMessage> {
+    let (_, shown) = snapshot.shown();
+    if window_fullscreen(shown, local) {
+        return screen;
+    }
+    let Some(settings) = snapshot.machine.settings.as_ref() else {
+        return screen;
+    };
+    let tabs = &settings.desktop_tabs;
+    // Stable and migrated installs do not reserve a row until the user opts in.
+    if !tabs.enabled {
+        return screen;
+    }
+    let mut items: Vec<Element<'a, UiMessage>> = Vec::new();
+    items.push(
+        iced::widget::button(iced::widget::text("＋ New tab").size(13))
+            .on_press(UiMessage::DesktopTabNew)
+            .padding([5, 9])
+            .style(crate::theme::palette::button::secondary)
+            .into(),
+    );
+    items.push(
+        iced::widget::button(iced::widget::text("Group +").size(13))
+            .on_press(UiMessage::Client(ClientAction::DesktopTab(
+                flaxative_core::desktop_tabs::DesktopTabAction::CreateGroup,
+            )))
+            .padding([5, 9])
+            .style(crate::theme::palette::button::secondary)
+            .into(),
+    );
+    let mut previous_group = None;
+    for tab in &tabs.tabs {
+        if tab.group != previous_group {
+            if let Some(group) = tab.group.and_then(|id| tabs.groups.iter().find(|group| group.id == id)) {
+                let chevron = if group.collapsed { "▸" } else { "▾" };
+                items.push(
+                    iced::widget::button(iced::widget::text(format!("{chevron} {}", group.name)).size(13))
+                        .on_press(UiMessage::Client(ClientAction::DesktopTab(
+                            flaxative_core::desktop_tabs::DesktopTabAction::ToggleGroup(group.id),
+                        )))
+                        .padding([5, 8])
+                        .style(crate::theme::palette::button::secondary)
+                        .into(),
+                );
+                items.push(
+                    crate::widgets::popout::trigger(
+                        iced::widget::button(iced::widget::text("⋯").size(16))
+                            .padding([4, 7])
+                            .style(crate::theme::palette::button::secondary),
+                        move |bounds| UiMessage::DesktopTabGroupMenu(Some((group.id,
+                            iced::Point::new(bounds.x + bounds.width, bounds.y + bounds.height)))),
+                    ),
+                );
+            }
+        }
+        previous_group = tab.group;
+        if tab.group.is_some_and(|id| tabs.groups.iter().any(|group| group.id == id && group.collapsed)) {
+            continue;
+        }
+        let Some((_, app)) = snapshot.accounts.iter().find(|(key, _)| *key == tab.account) else {
+            continue;
+        };
+        let channel = app.channels.by_id.get(&tab.channel);
+        let channel_name = channel
+            .map(flaxative_core::channels::name_or_type_label)
+            .unwrap_or_else(|| tab.channel.to_string());
+        let unread = flaxative_core::read_state::unread(app, tab.channel);
+        let mentions = flaxative_core::read_state::mention_count(app, tab.channel);
+        let marker = if mentions > 0 { format!(" · {mentions}") } else if unread { " · •".to_owned() } else { String::new() };
+        let active = tabs.active == Some(tab.id);
+        let label = format!("{} a{} · {}{}", if tab.pinned { "◆ " } else { "" }, tab.account.get(), channel_name, marker);
+        let icon = desktop_tab_icon(app, tab.channel, local);
+        items.push(
+            iced::widget::button(iced::widget::row![icon, iced::widget::text(label).size(13)]
+                .spacing(6)
+                .align_y(iced::Center))
+                .on_press(UiMessage::Client(ClientAction::DesktopTab(
+                    flaxative_core::desktop_tabs::DesktopTabAction::Select(tab.id),
+                )))
+                .padding([5, 9])
+                .style(if active { crate::theme::palette::button::primary } else { crate::theme::palette::button::secondary })
+                .into(),
+        );
+        items.push(
+            crate::widgets::popout::trigger(
+                iced::widget::button(iced::widget::text("⋯").size(16))
+                    .padding([4, 7])
+                    .style(crate::theme::palette::button::secondary),
+                move |bounds| UiMessage::DesktopTabMenu(Some((tab.id,
+                    iced::Point::new(bounds.x + bounds.width, bounds.y + bounds.height)))),
+            ),
+        );
+    }
+    let strip = iced::widget::scrollable(iced::widget::Row::with_children(items).spacing(4).padding([4, 8]))
+        .direction(iced::widget::scrollable::Direction::Horizontal(
+            iced::widget::scrollable::Scrollbar::new(),
+        ));
+    let mut base: Element<'a, UiMessage> = iced::widget::column![strip, screen].spacing(0).into();
+    if let Some((id, point)) = local.desktop_tab_menu
+        && let Some((index, tab)) = tabs.tabs.iter().enumerate().find(|(_, tab)| tab.id == id)
+    {
+        use flaxative_core::desktop_tabs::DesktopTabAction as Action;
+        use crate::widgets::context_menu::{self, Item, Menu};
+        let mut menu_items = vec![
+            Item::Action {
+                label: if tab.pinned { "Unpin tab" } else { "Pin tab" }.to_owned(),
+                on_press: UiMessage::DesktopTabMenuAction(Action::TogglePin(id)),
+                danger: false, hint: None, disabled: false, icon: None,
+            },
+            Item::Action {
+                label: "Split to the right".to_owned(),
+                on_press: UiMessage::DesktopTabMenuAction(Action::OpenSplit { left: tabs.active.unwrap_or(id), right: id }),
+                danger: false, hint: None, disabled: tabs.active == Some(id), icon: None,
+            },
+            Item::Action {
+                label: "Move left".to_owned(),
+                on_press: UiMessage::DesktopTabMenuAction(Action::Move { id, right: false }),
+                danger: false, hint: None, disabled: index == 0, icon: None,
+            },
+            Item::Action {
+                label: "Move right".to_owned(),
+                on_press: UiMessage::DesktopTabMenuAction(Action::Move { id, right: true }),
+                danger: false, hint: None, disabled: index + 1 == tabs.tabs.len(), icon: None,
+            },
+            Item::Action {
+                label: "Close tab".to_owned(),
+                on_press: UiMessage::DesktopTabMenuAction(Action::Close(id)),
+                danger: true, hint: None, disabled: tabs.tabs.len() <= 1 || tab.pinned, icon: None,
+            },
+        ];
+        if tabs.active == Some(id) {
+            if tab.group.is_some() {
+                menu_items.push(Item::Action {
+                    label: "Remove from group".to_owned(),
+                    on_press: UiMessage::DesktopTabMenuAction(Action::AssignActive(None)),
+                    danger: false, hint: None, disabled: false, icon: None,
+                });
+            }
+            for group in &tabs.groups {
+                menu_items.push(Item::Action {
+                    label: format!("Move to {}", group.name),
+                    on_press: UiMessage::DesktopTabMenuAction(Action::AssignActive(Some(group.id))),
+                    danger: false, hint: None, disabled: tab.group == Some(group.id), icon: None,
+                });
+            }
+        }
+        // Keep the menu near the tab row without reserving space for its actions.
+        let anchor = context_menu::top_right_anchor(point, &menu_items);
+        base = context_menu::view(base, Menu {
+            items: menu_items,
+            anchor,
+            open_submenu: None,
+            on_submenu: Box::new(|_| UiMessage::DesktopTabMenu(None)),
+            on_close: UiMessage::DesktopTabMenu(None),
+        });
+    }
+    if let Some((id, point)) = local.desktop_tab_group_menu
+        && tabs.groups.iter().any(|group| group.id == id)
+    {
+        use flaxative_core::desktop_tabs::DesktopTabAction as Action;
+        use crate::widgets::context_menu::{self, Item, Menu};
+        let can_close = tabs.can_close_group(id);
+        let menu_items = vec![
+                Item::Action {
+                    label: "Ungroup tabs".to_owned(),
+                    on_press: UiMessage::DesktopTabGroupMenuAction(Action::Ungroup(id)),
+                    danger: false, hint: None, disabled: false, icon: None,
+                },
+                Item::Action {
+                    label: "Close group".to_owned(),
+                    on_press: UiMessage::DesktopTabGroupMenuAction(Action::CloseGroup(id)),
+                    danger: true, hint: None, disabled: !can_close, icon: None,
+                },
+        ];
+        let anchor = context_menu::top_right_anchor(point, &menu_items);
+        base = context_menu::view(base, Menu {
+            items: menu_items,
+            anchor,
+            open_submenu: None,
+            on_submenu: Box::new(|_| UiMessage::DesktopTabGroupMenu(None)),
+            on_close: UiMessage::DesktopTabGroupMenu(None),
+        });
+    }
+    base
+}
+
+/// A desktop tab uses the same permission check, source URL and cached image as the sidebar.
+/// Missing, deleted or inaccessible locations need no independent image fetch.
+fn desktop_tab_icon_source(
+    app: &App,
+    channel_id: fluxer_proto::Snowflake,
+) -> Option<flaxative_core::AvatarSource> {
+    use flaxative_core::{Avatar, AvatarSource, selectors::DmAvatar};
+    if !matches!(app.session.auth, Auth::LoggedIn { .. }) {
+        return None;
+    }
+    let channel = app.channels.by_id.get(&channel_id)?;
+    if !flaxative_core::selectors::sidebar::can_view(app, channel) {
+        return None;
+    }
+    if let Some(guild_id) = channel.guild_id {
+        let guild = app.guilds.by_id.get(&guild_id)?;
+        return flaxative_core::guild_icon(
+            app.session.endpoints.as_ref()?,
+            guild_id,
+            guild.guild.icon.as_deref(),
+        )
+        .map(|icon| AvatarSource::Url(icon.still));
+    }
+    let row = flaxative_core::selectors::sidebar::dm_row(app, channel_id)?;
+    match row.avatar {
+        DmAvatar::User(avatar) => Some(avatar.still()),
+        DmAvatar::GroupIcon(image) => Some(AvatarSource::Url(image.still)),
+        DmAvatar::Cluster(members) => members
+            .iter()
+            .find(|avatar| matches!(avatar, Avatar::Remote(_)))
+            .or_else(|| members.first())
+            .map(Avatar::still),
+    }
+}
+
+fn desktop_tab_icon_url(app: &App, channel_id: fluxer_proto::Snowflake) -> Option<url::Url> {
+    match desktop_tab_icon_source(app, channel_id)? {
+        flaxative_core::AvatarSource::Url(url) => Some(url),
+        flaxative_core::AvatarSource::Default(_) => None,
+    }
+}
+
+fn desktop_tab_icon<'a>(
+    app: &App,
+    channel_id: fluxer_proto::Snowflake,
+    local: &'a Local,
+) -> Element<'a, UiMessage> {
+    let channel = app.channels.by_id.get(&channel_id);
+    let handle = match desktop_tab_icon_source(app, channel_id) {
+        Some(flaxative_core::AvatarSource::Url(url)) => local.media.images.get(&url).cloned(),
+        Some(flaxative_core::AvatarSource::Default(index)) =>
+            Some(crate::widgets::avatar::default_avatar(index)),
+        None => None,
+    };
+    if let Some(handle) = handle {
+        return iced::widget::container(iced::widget::image(handle).width(18).height(18))
+            .width(18)
+            .height(18)
+            .clip(true)
+            .style(|theme: &Theme| iced::widget::container::Style {
+                border: iced::border::rounded(4.0)
+                    .width(1.0)
+                    .color(theme.colors().background_modifier_accent),
+                ..iced::widget::container::Style::default()
+            })
+            .into();
+    }
+    let fallback = channel
+        .filter(|channel| matches!(app.session.auth, Auth::LoggedIn { .. })
+            && flaxative_core::selectors::sidebar::can_view(app, channel))
+        .and_then(|channel| channel.guild_id.and_then(|id| app.guilds.by_id.get(&id)))
+        .and_then(|guild| guild.guild.name.chars().next())
+        .map(|initial| initial.to_uppercase().to_string())
+        .unwrap_or_else(|| "●".to_owned());
+    iced::widget::container(iced::widget::text(fallback).size(13))
+        .width(18)
+        .height(18)
+        .center(iced::Fill)
+        .style(|theme: &Theme| iced::widget::container::Style {
+            background: Some(theme.colors().background_modifier_accent.into()),
+            border: iced::border::rounded(4.0),
+            ..iced::widget::container::Style::default()
+        })
+        .into()
+}
+
+/// The banner's media requests and the split must use the same sidebar geometry.
+fn main_model(app: &App, local: &Local, theme: Theme) -> main::MainModel {
+    let mut model = main::model_with(app, &local.member_list);
+    if let Some(skin) = theme.skin().filter(|skin| skin.sizes_sidebar()) {
+        let manual = local
+            .settings
+            .custom_theme
+            .as_ref()
+            .and_then(|theme| theme.sidebar_width);
+        let sidebar = &mut model.sidebar;
+        sidebar.width = skin.sidebar_width(sidebar.dms.is_some(), sidebar.width, manual);
+    }
+    model
 }
 
 /// [`view`] with the guild rail `rail`.
@@ -763,7 +1163,7 @@ fn view_account<'a>(app: &'a App, rail: &RailModel, local: &'a Local) -> Element
     over_screen(
         app,
         local,
-        screen(app, None, rail, local, None),
+        screen(app, None, rail, local, None, None),
         ringing,
         AccountKey::FIRST,
     )
@@ -817,6 +1217,11 @@ fn screen<'a>(
     rail: &RailModel,
     local: &'a Local,
     call_elsewhere: Option<main::voice_panel::VoicePanelModel>,
+    split: Option<(
+        u16,
+        flaxative_core::desktop_tabs::DesktopTabSide,
+        Element<'a, main::Message>,
+    )>,
 ) -> Element<'a, UiMessage> {
     // A saved login is being checked, or the client is not connected yet: never the login
     // form, the start-up screen until connected (#1320).
@@ -829,27 +1234,12 @@ fn screen<'a>(
         .map(UiMessage::Startup);
     }
     match &app.session.auth {
-        // The menus' toast ("Profile updated" among them) shows over the settings too
-        // (Profile plan, Task 7); the main screen draws it in its own layers.
-        Auth::LoggedIn { .. } if app.ui.settings.is_some() => {
-            // Settings → Profile's preview card needs the store and the images for the
-            // view's whole life (Profile plan, Task 9).
-            let screen = settings::view_client_local(
-                app,
-                client,
-                &local.settings,
-                &local.media,
-                Some(&local.fonts),
-            )
-            .map(UiMessage::Settings);
-            match local.account.menus.toast(local.account.messages.now_unix) {
-                Some(toast) => main::forum::toast_over(screen, toast),
-                None => screen,
-            }
-        }
         // Community settings take the whole window (Server administration 23), under the
         // menus' toast ("Community updated", "Roles updated", #1551).
-        Auth::LoggedIn { .. } if let Some(model) = entity_settings::guild::model(app) => {
+        Auth::LoggedIn { .. }
+            if app.ui.settings.is_none()
+                && let Some(model) = entity_settings::guild::model(app) =>
+        {
             let screen = entity_settings::guild::view(
                 app,
                 &model,
@@ -865,7 +1255,10 @@ fn screen<'a>(
         // Channel and category settings take the whole window (Server administration 29).
         // Its Invites tab's "Create invite" opens the invite modal over it (Server
         // administration 30).
-        Auth::LoggedIn { .. } if let Some(model) = entity_settings::channel::model(app) => {
+        Auth::LoggedIn { .. }
+            if app.ui.settings.is_none()
+                && let Some(model) = entity_settings::channel::model(app) =>
+        {
             let screen = entity_settings::channel::view_with(
                 app,
                 &model,
@@ -891,20 +1284,38 @@ fn screen<'a>(
             }
         }
         // A press anywhere, the release and Ctrl+C are the text selection's too (#946).
-        Auth::LoggedIn { .. } => crate::widgets::text_selection::root(
-            main::view(
-                &main::MainModel {
-                    call_elsewhere,
-                    ..main::model_with(app, &local.member_list)
-                },
-                rail,
-                local,
-                app,
-            ),
-            main::text_selection_active(local),
-            main::Message::TextSelection,
-        )
-        .map(UiMessage::Main),
+        Auth::LoggedIn { .. } => {
+            let mut model = main_model(app, local, crate::theme::view_theme());
+            model.call_elsewhere = call_elsewhere;
+            let base = crate::widgets::text_selection::root(
+                main::view_with_split(&model, rail, local, app, split),
+                main::text_selection_active(local),
+                main::Message::TextSelection,
+            )
+            .map(UiMessage::Main);
+            let settings_open = app.ui.settings.is_some();
+            let layer = settings_open.then(|| {
+                settings::view_client_local(
+                    app,
+                    client,
+                    &local.settings,
+                    &local.media,
+                    Some(&local.fonts),
+                )
+                .map(UiMessage::Settings)
+            });
+            let screen = crate::widgets::settings_shell::over_screen(base, layer);
+            // The main view draws its own toast; repeat it over the settings only while open.
+            match local
+                .account
+                .menus
+                .toast(local.account.messages.now_unix)
+                .filter(|_| settings_open)
+            {
+                Some(toast) => main::forum::toast_over(screen, toast),
+                None => screen,
+            }
+        }
         Auth::LoggedOut { .. }
         | Auth::Discovering
         | Auth::LoggingIn
@@ -1093,6 +1504,8 @@ struct Handed {
     version_line: String,
     /// [`Services::first_frame`].
     first_frame: FirstFrame,
+    /// [`Services::custom_theme`].
+    custom_theme: Option<CustomTheme>,
 }
 
 /// What [`Services::first_frame`] holds.
@@ -1439,7 +1852,7 @@ fn toast_due(at: &ToastAt) -> impl Stream<Item = UiMessage> + use<> {
 /// `work` run on a short-lived thread of its own, its answer awaited: what must not run on
 /// the UI thread (a picture's decode, UI review finding 9). `None` when no thread could be
 /// started.
-async fn off_thread<T: Send + 'static>(
+pub(crate) async fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
     let (sender, receiver) = iced::futures::channel::oneshot::channel();
@@ -1456,7 +1869,7 @@ async fn off_thread<T: Send + 'static>(
 
 /// Resolves once `after` has passed, on a short-lived thread as [`toast_due`]'s (the settings
 /// search's mark, #1252).
-async fn later(after: std::time::Duration) {
+pub(crate) async fn later(after: std::time::Duration) {
     let (sender, receiver) = iced::futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("settings-later".to_owned())
@@ -1669,6 +2082,8 @@ struct Shell {
     /// Whether the store was last told the window is visible (`UserAction::WindowVisible`;
     /// the store starts with a visible one). Hidden or minimised is not visible (#420).
     visible_told: bool,
+    /// Whether the store was last told that the window wears the user's CSS theme.
+    theme_told: bool,
     /// Told when the window opens and before it closes.
     host: Host,
     /// The window operations performed, kept only for [`TestDaemon`].
@@ -1677,8 +2092,14 @@ struct Shell {
     system: Option<Mode>,
     /// Where the reports come from ([`Services::system_scheme`]); `None`: iced's own.
     schemes: Option<Schemes>,
-    /// What the windows draw with: [`app_theme`] of the store and [`Self::system`].
+    /// What the windows draw with: [`app_theme`] of the store and [`Self::system`], under the
+    /// user's own CSS theme.
     theme: Theme,
+    user_theme: Option<UserTheme>,
+    /// Font choice applied when the optional custom-theme service is unavailable.
+    font_without_theme: AppFontKind,
+    /// The window's size in logical pixels, as last reported.
+    window_size: Size,
     /// Where the reduced-motion setting is read from ([`Services::reduced_motion`]).
     motion: Option<watch::Receiver<Option<bool>>>,
     /// Whether the desktop is a tiling window manager ([`Handed::tiling`]).
@@ -1736,6 +2157,7 @@ impl Shell {
             version,
             version_line,
             first_frame,
+            custom_theme,
         } = handed;
         // `borrow` does not mark the value as seen: a snapshot published between here and
         // the start of the subscription is delivered by it.
@@ -1753,6 +2175,18 @@ impl Shell {
             startup_quote: random_seed(),
             ..Local::default()
         };
+        match files.custom_notification_sounds() {
+            Ok(sounds) => {
+                local.settings.custom_notification_sounds = sounds
+                    .into_iter()
+                    .map(|sound| (sound.sound, sound.file_name))
+                    .collect();
+            }
+            Err(_) => {
+                local.settings.custom_notification_sound_error =
+                    Some("Custom sound storage could not be loaded.".into());
+            }
+        }
         local.account.messages.now_unix = now_unix();
         local.account.messages.sync(&app);
         local.account.threads.sync(&app, &local.account.messages);
@@ -1766,9 +2200,21 @@ impl Shell {
         // A reader's value at boot is its first report.
         let reported = scheme.as_ref().and_then(|source| *source.borrow());
         let theme = app_theme(appearance_app(&client), reported);
-        set_main_window_theme(theme);
         // The reduced-motion setting, read at start (Settings plan Task 19).
         main::media::set_system_reduced_motion(read_reduced_motion(motion.as_ref()));
+        // Until the first window says its own.
+        let window_size = window_settings(None).size;
+        let user_theme = custom_theme.map(|custom| {
+            let over = Surroundings {
+                base: theme,
+                reduced_motion: main::media::reduced_motion(appearance_app(&client)),
+                viewport: window_size,
+                app_font: flaxative_core::selectors::settings_pages::app_font(appearance_app(
+                    &client,
+                )),
+            };
+            UserTheme::new(custom, over)
+        });
         // What "Use the system title bar" shows while the user has not chosen (#1500).
         title_bar::set_tiling_desktop(tiling);
         let mut shell = Self {
@@ -1792,11 +2238,15 @@ impl Shell {
             escape_guild: false,
             lifecycle,
             visible_told: true,
+            theme_told: false,
             host,
             recorded: record.then(Vec::new),
             system: reported,
             schemes: scheme.map(Schemes),
             theme,
+            user_theme,
+            font_without_theme: AppFontKind::default(),
+            window_size,
             motion,
             tiling,
             gesture: title_bar::Gesture::default(),
@@ -1820,7 +2270,9 @@ impl Shell {
         let reduced = shell.send(CoreEvent::User(UserAction::SystemReducedMotion(
             main::media::system_reduced_motion(),
         )));
-        (shell, Task::batch([window, focus, load, scheme, reduced]))
+        let theme = shell.refresh_theme();
+        let tasks = [window, focus, load, scheme, reduced, theme];
+        (shell, Task::batch(tasks))
     }
 
     /// Takes the client `client` as the one to draw. When it shows another account than
@@ -1860,6 +2312,52 @@ impl Shell {
         self.parked.retain(|key, _| has_account(&client, *key));
         self.client = client;
         self.app = app;
+        self.sync_split_messages();
+    }
+
+    fn sync_split_messages(&mut self) {
+        let pair = self
+            .client
+            .machine
+            .settings
+            .as_ref()
+            .filter(|settings| settings.desktop_tabs.enabled)
+            .and_then(|settings| settings.desktop_tabs.split)
+            .map(|split| (split.left, split.right));
+        let Some((_left, right)) = pair else {
+            let live_tabs: std::collections::HashSet<u64> = self
+                .client
+                .machine
+                .settings
+                .as_ref()
+                .map(|settings| settings.desktop_tabs.tabs.iter().map(|tab| tab.id).collect())
+                .unwrap_or_default();
+            self.local.split_messages.retain(|id, _| live_tabs.contains(id));
+            return;
+        };
+        let tabs = self
+            .client
+            .machine
+            .settings
+            .as_ref()
+            .map(|settings| settings.desktop_tabs.tabs.clone())
+            .unwrap_or_default();
+        let right_tab = tabs.iter().find(|tab| tab.id == right);
+        if let Some(tab) = right_tab {
+            self.local.split_messages.entry(right).or_default();
+            if let Some(app) = self
+                .client
+                .accounts
+                .iter()
+                .find(|(key, _)| *key == tab.account)
+                .map(|(_, app)| app)
+                && let Some(state) = self.local.split_messages.get_mut(&right)
+            {
+                state.sync_to(app, Some(tab.channel));
+            }
+        }
+        let live_tabs: std::collections::HashSet<u64> = tabs.iter().map(|tab| tab.id).collect();
+        self.local.split_messages.retain(|id, _| live_tabs.contains(id));
     }
 
     /// The account the window's appearance follows: the first in rail order (multi-instance
@@ -1874,11 +2372,29 @@ impl Shell {
     }
 
     fn update(&mut self, message: UiMessage) -> Task<UiMessage> {
+        // The renderer reads the bus on redraw. This pure wake needs no model, theme, image,
+        // camera, or preview invalidation.
+        if matches!(message, UiMessage::WallpaperFrame) {
+            return Task::none();
+        }
         // A task's answer is for the account shown when the task started.
         if let UiMessage::ForAccount(key, message) = message {
             return match *message {
                 UiMessage::Core(event) => self.send_client(ClientEvent::Account(key, event)),
                 message if key == self.shown => self.update(message),
+                // Discard a background picker result and release only its original pending slot.
+                UiMessage::Main(main::Message::Inbox(main::inbox::Message::Favorites(action))) => {
+                    use flaxative_core::chat::favorites::Action;
+                    let Action::ArchivePicked(_, ticket, _) = *action else {
+                        return Task::none();
+                    };
+                    self.send_client(ClientEvent::Account(
+                        key,
+                        CoreEvent::User(UserAction::Favorites(Box::new(Action::CancelArchive(
+                            ticket,
+                        )))),
+                    ))
+                }
                 _ => Task::none(),
             };
         }
@@ -1892,32 +2408,56 @@ impl Shell {
             UiMessage::Images(crate::images::Message::Loaded { url, result: Err(_) })
                 if url.path().contains("/game-icons/")
         );
+        // DM hover only changes one animated avatar. Keep the normal channel
+        // dwell actions, but skip the whole-window image and camera scans.
+        let dm_hover = match &message {
+            UiMessage::Main(main::Message::Hover(target) | main::Message::Unhover(target))
+                if matches!(
+                    target,
+                    main::media::Hovered::Dm(_) | main::media::Hovered::RailDm(_)
+                ) && matches!(
+                    self.local.media.hovered,
+                    None | Some(main::media::Hovered::Dm(_) | main::media::Hovered::RailDm(_))
+                ) =>
+            {
+                Some(self.local.media.hovered)
+            }
+            _ => None,
+        };
+        let main_scan = match &message {
+            UiMessage::Main(event) => Some(main::media::requires_scan(
+                self.local.media.hovered,
+                event,
+            )),
+            _ => None,
+        };
         let images_may_change = game_picture_failed
-            || matches!(
-                message,
-                UiMessage::Snapshot(_)
-                | UiMessage::Main(_)
-                | UiMessage::Window(_)
-                | UiMessage::ImagesDue
-                | UiMessage::BannerDwell
-                // A flag's raster arrived: whether it waves, and the next jobs.
-                | UiMessage::FlagRastered(_)
-                // The "Name style" card's picks (its preview plays the banner picked) and
-                // tiles in view.
-                | UiMessage::Settings(settings::Message::Profile(
-                    settings::profile::Message::NameStyle(_)
-                ))
-                // The Banners tab's pictures, and the one under the pointer (member
-                // cosmetics plan Task 31).
-                | UiMessage::GuildSettings(entity_settings::guild::Message::Banners(_))
-                // Banners are decoded for the monitor's scale factor.
-                | UiMessage::WindowLifecycle(LifecycleEvent::Window(
-                    _,
-                    window::Event::Rescaled(_)
-                ))
-            );
+            || main_scan.unwrap_or_else(|| {
+                matches!(
+                    message,
+                    UiMessage::Snapshot(_)
+                        | UiMessage::Window(_)
+                        | UiMessage::ImagesDue
+                        | UiMessage::BannerDwell
+                        // A flag's raster arrived: whether it waves, and the next jobs.
+                        | UiMessage::FlagRastered(_)
+                        // The "Name style" card's picks (its preview plays the banner picked) and
+                        // tiles in view.
+                        | UiMessage::Settings(settings::Message::Profile(
+                            settings::profile::Message::NameStyle(_)
+                        ))
+                        // The Banners tab's pictures, and the one under the pointer (member
+                        // cosmetics plan Task 31).
+                        | UiMessage::GuildSettings(entity_settings::guild::Message::Banners(_))
+                        // Banners are decoded for the monitor's scale factor.
+                        | UiMessage::WindowLifecycle(LifecycleEvent::Window(
+                            _,
+                            window::Event::Rescaled(_)
+                        ))
+                )
+            });
         // Whether the call view can still be on screen (Camera spec §9).
-        let call_view_may_change = matches!(
+        let call_view_may_change = main_scan != Some(false) && matches!(
             message,
             UiMessage::Snapshot(_)
                 | UiMessage::Main(_)
@@ -1932,12 +2472,20 @@ impl Shell {
         self.local.call.on_screen = self.lifecycle.shown();
         let snapshot = matches!(message, UiMessage::Snapshot(_));
         let task = self.handle(message);
+        if let Some(previous) = dm_hover {
+            return Task::batch([task, self.follow_dm_avatar(previous)]);
+        }
         let task = if snapshot {
             Task::batch([task, self.follow_front(), self.follow_title_bar()])
         } else {
             task
         };
         self.follow_startup();
+        let watched = self.visible() && self.app.machine.ui.window_focused;
+        if let Some(user_theme) = &mut self.user_theme {
+            user_theme.watch(watched);
+        }
+        let task = Task::batch([task, self.follow_theme_worn()]);
         let task = if call_view_may_change {
             Task::batch([task, self.follow_cameras()])
         } else {
@@ -1955,26 +2503,77 @@ impl Shell {
         }
     }
 
-    /// Recomputes the theme from the store and the reported scheme ([`app_theme`]) and
-    /// publishes it for the overlay when it changed. The next frame draws with it.
-    fn refresh_theme(&mut self) {
-        let theme = app_theme(self.appearance(), self.system);
-        if theme != self.theme {
-            self.theme = theme;
-            set_main_window_theme(theme);
+    /// Recomputes the theme from the store and the reported scheme ([`app_theme`]), publishes
+    /// it for the overlay, and puts the user's own CSS theme over it for the window. The next
+    /// frame draws with it.
+    fn refresh_theme(&mut self) -> Task<UiMessage> {
+        let base = app_theme(self.appearance(), self.system);
+        set_main_window_theme(base);
+        let over = Surroundings {
+            base,
+            reduced_motion: main::media::reduced_motion(self.appearance()),
+            viewport: self.window_size,
+            app_font: flaxative_core::selectors::settings_pages::app_font(self.appearance()),
+        };
+        let Some(user_theme) = &mut self.user_theme else {
+            self.theme = base;
+            if self.font_without_theme != over.app_font {
+                self.font_without_theme = over.app_font;
+                if over.app_font == AppFontKind::System {
+                    crate::theme::user_fonts::wear(&[], &[], &[], 400, false, over.app_font);
+                } else {
+                    crate::theme::user_fonts::take_off();
+                }
+            }
+            return Task::none();
+        };
+        self.theme = user_theme.follow(over);
+        let pictures = user_theme.prepare_pictures();
+        self.local.settings.custom_theme = Some(user_theme.model());
+        pictures.map(|message| UiMessage::Settings(settings::Message::CustomTheme(message)))
+    }
+
+    /// Settings → Themes → "Custom theme", and the answers for it.
+    fn custom_theme(&mut self, message: settings::custom_theme::Message) -> Task<UiMessage> {
+        if matches!(&message, settings::custom_theme::Message::ResetOptions) {
+            self.local.call.voice_chat_width = None;
         }
+        let Some(user_theme) = &mut self.user_theme else {
+            return Task::none();
+        };
+        let answer = user_theme
+            .update(message, &self.files, self.dialogs.as_deref())
+            .map(|message| UiMessage::Settings(settings::Message::CustomTheme(message)));
+        Task::batch([answer, self.refresh_theme()])
     }
 
     /// Tells the store when the window becomes hidden or minimised, or visible again, so that
     /// playing videos are held while nobody can see them (`useHiddenPlaybackGuard.ts`,
     /// #420). Wayland does not report minimising: there only hiding counts.
     fn follow_visibility(&mut self) -> Task<UiMessage> {
-        let visible = self.lifecycle.shown() && !self.lifecycle.minimized();
+        let visible = self.visible();
         if visible == self.visible_told {
             return Task::none();
         }
         self.visible_told = visible;
         self.send(CoreEvent::User(UserAction::WindowVisible(visible)))
+    }
+
+    /// Tells the store when the user's CSS theme goes on or off: the tray offers to turn off
+    /// the one worn.
+    fn follow_theme_worn(&mut self) -> Task<UiMessage> {
+        let worn = self.user_theme.as_ref().is_some_and(UserTheme::is_worn);
+        if worn == self.theme_told {
+            return Task::none();
+        }
+        self.theme_told = worn;
+        self.send(CoreEvent::User(UserAction::Shell(
+            ShellAction::CustomTheme(worn),
+        )))
+    }
+
+    fn visible(&self) -> bool {
+        self.lifecycle.shown() && !self.lifecycle.minimized()
     }
 
     /// The call view's camera tiles are gone from the screen (another channel, the chat over
@@ -2003,6 +2602,38 @@ impl Shell {
                 move |picture| UiMessage::Preview { file_id, picture },
             )
         }))
+    }
+
+    fn follow_dm_avatar(&mut self, previous: Option<main::media::Hovered>) -> Task<UiMessage> {
+        use main::media::Hovered;
+        let media = &mut self.local.media;
+        if previous == media.hovered {
+            return Task::none();
+        }
+        let animated = |target| {
+            let Some(Hovered::Dm(id) | Hovered::RailDm(id)) = target else {
+                return None;
+            };
+            let row = flaxative_core::selectors::sidebar::dm_row(&self.app, id)?;
+            match row.avatar {
+                flaxative_core::selectors::DmAvatar::User(flaxative_core::Avatar::Remote(
+                    image,
+                )) => image.animated,
+                _ => None,
+            }
+        };
+        // Remove just one occurrence. Another surface may play the same URL.
+        if let Some(old) = animated(previous)
+            && let Some(index) = media.playing.iter().position(|url| *url == old)
+        {
+            media.playing.swap_remove(index);
+        }
+        let Some(url) = animated(media.hovered) else {
+            return Task::none();
+        };
+        let request = media.images.request(&url);
+        media.playing.push(url);
+        request.map(UiMessage::Images)
     }
 
     /// Asks for every image the screen wants now ([`main::media::wanted`]), and those of the
@@ -2051,7 +2682,7 @@ impl Shell {
                     .map(|task| task.map(UiMessage::Images)),
             );
         }
-        let model = main::model_with(&self.app, &self.local.member_list);
+        let model = main_model(&self.app, &self.local, self.theme);
         // The rows the community's member list shows, told to the core when they changed
         // (member list ranges spec §5.3, #195): its ranges follow them. From this pass, which
         // follows every message that can move the list (a scroll, a resize, "Show all", a
@@ -2062,7 +2693,74 @@ impl Shell {
             &mut self.local.member_list,
         )
         .map_or_else(Task::none, |action| self.send(CoreEvent::User(action)));
-        let (mut still, animated) = main::media::wanted(&model, &self.app, &self.local);
+        let (mut still, mut animated) = main::media::wanted(&model, &self.app, &self.local);
+        if !window_fullscreen(&self.app, &self.local)
+            && let Some(tabs) = self
+                .client
+                .machine
+                .settings
+                .as_ref()
+                .map(|settings| &settings.desktop_tabs)
+                .filter(|tabs| tabs.enabled)
+        {
+            for tab in &tabs.tabs {
+                if tab.group.is_some_and(|id| {
+                    tabs.groups.iter().any(|group| group.id == id && group.collapsed)
+                }) {
+                    continue;
+                }
+                if let Some((_, account)) = self
+                    .client
+                    .accounts
+                    .iter()
+                    .find(|(key, _)| *key == tab.account)
+                    && let Some(url) = desktop_tab_icon_url(account, tab.channel)
+                {
+                    still.push(url);
+                }
+            }
+        }
+        if !window_fullscreen(&self.app, &self.local)
+            && let Some((channel, state)) = self
+                .client
+                .machine
+                .settings
+                .as_ref()
+                .and_then(|settings| {
+                    let tabs = &settings.desktop_tabs;
+                    if !main::media::split_right_visible(tabs) {
+                        return None;
+                    }
+                    let split = tabs.split?;
+                    let left = tabs.tabs.iter().find(|tab| tab.id == split.left)?;
+                    let right = tabs.tabs.iter().find(|tab| tab.id == split.right)?;
+                    if left.account != right.account || right.account != self.shown {
+                        return None;
+                    }
+                    let channel = self.app.channels.by_id.get(&right.channel)?;
+                    if !matches!(
+                        channel.r#type,
+                        fluxer_proto::ChannelType::GuildText
+                            | fluxer_proto::ChannelType::GuildAnnouncement
+                            | fluxer_proto::ChannelType::AnnouncementThread
+                            | fluxer_proto::ChannelType::PublicThread
+                            | fluxer_proto::ChannelType::PrivateThread
+                            | fluxer_proto::ChannelType::Dm
+                            | fluxer_proto::ChannelType::GroupDm
+                            | fluxer_proto::ChannelType::DmPersonalNotes
+                    ) {
+                        return None;
+                    }
+                    Some((right.channel, self.local.split_messages.get(&right.id)?))
+                })
+        {
+            let (split_still, split_animated) =
+                main::media::split_messages_wanted(&self.app, channel, state, true);
+            still.extend(split_still);
+            // These enter the same cache sweep as the main pane, so repeated URLs share the
+            // existing decoded owner and the loading message is never requested separately.
+            animated.extend(split_animated);
+        }
         still.extend(others);
         // Settings → Accounts shows every account's avatar (multi-instance plan Task 22).
         if self.app.ui.settings == Some(flaxative_core::SettingsTab::Accounts) {
@@ -2222,6 +2920,7 @@ impl Shell {
             UiMessage::ImagesDue
             | UiMessage::BarrierTick
             | UiMessage::ActivityTick
+            | UiMessage::WallpaperFrame
             | UiMessage::Highlighted
             | UiMessage::StartupDue => Task::none(),
             UiMessage::ToastDue => {
@@ -2251,14 +2950,16 @@ impl Shell {
                 Task::none()
             }
             UiMessage::Copy(text) => iced::clipboard::write(text),
+            UiMessage::WindowCommand(WindowCommand::TurnOffTheme) => {
+                self.custom_theme(settings::custom_theme::Message::Enable(false))
+            }
             UiMessage::WindowCommand(command) => {
                 let ops = self.lifecycle.command(&command);
                 self.perform(ops)
             }
             UiMessage::SystemScheme(mode) => {
                 self.system = Some(mode);
-                self.refresh_theme();
-                Task::none()
+                self.refresh_theme()
             }
             UiMessage::WindowSystem(id, system) => {
                 if let Some(system) = system
@@ -2272,13 +2973,33 @@ impl Shell {
                 // The monitor's scale factor, for the size banners are decoded at (member
                 // cosmetics spec §7): reported when it changes, asked when the window opens.
                 // The window's height, for the guild banner's cap (#208).
+                let mut resized = Task::none();
+                let mut activity_images = Task::none();
                 if let LifecycleEvent::Window(
                     _,
                     window::Event::Opened { size, .. } | window::Event::Resized(size),
                 ) = &event
                     && size.height > 0.0
                 {
+                    let previous_width = self.local.media.window_width;
                     self.local.media.window_height = Some(size.height);
+                    self.local.media.window_width = Some(size.width);
+                    let activity_visible = |width| {
+                        main::friends::active_now_visible(
+                            &self.app,
+                            &self.local.account.friends,
+                            width,
+                        )
+                    };
+                    if activity_visible(Some(size.width)) && !activity_visible(previous_width) {
+                        activity_images = self.request_images();
+                    }
+                    self.window_size = *size;
+                    if let Some(user_theme) = &mut self.user_theme {
+                        resized = user_theme.resized(*size).map(|message| {
+                            UiMessage::Settings(settings::Message::CustomTheme(message))
+                        });
+                    }
                 }
                 let scale = match &event {
                     LifecycleEvent::Window(_, window::Event::Rescaled(scale)) => {
@@ -2313,9 +3034,9 @@ impl Shell {
                 if reopened {
                     // A new window's widgets start afresh: the keyboard focus goes where
                     // typing starts, as at the first start.
-                    Task::batch([ops, focus_for(&self.app), scale])
+                    Task::batch([ops, focus_for(&self.app), scale, resized, activity_images])
                 } else {
-                    Task::batch([ops, scale])
+                    Task::batch([ops, scale, resized, activity_images])
                 }
             }
             UiMessage::TitleBar(message) => self.title_bar(message),
@@ -2323,6 +3044,33 @@ impl Shell {
             // Unwrapped at the top of `update`.
             UiMessage::ForAccount(..) => Task::none(),
             UiMessage::Client(action) => self.send_client(ClientEvent::Client(action)),
+            UiMessage::Main(main::Message::SplitAction(action)) => self.send_client(
+                ClientEvent::Client(ClientAction::DesktopTab(action)),
+            ),
+            UiMessage::Main(main::Message::SplitMessages { tab_id, message }) => {
+                self.split_message(tab_id, message)
+            }
+            UiMessage::DesktopTabNew => self.new_desktop_tab(),
+            UiMessage::DesktopTabMenu(id) => {
+                self.local.desktop_tab_menu = id;
+                self.local.desktop_tab_group_menu = None;
+                Task::none()
+            }
+            UiMessage::DesktopTabMenuAction(action) => {
+                self.local.desktop_tab_menu = None;
+                self.local.desktop_tab_group_menu = None;
+                self.send_client(ClientEvent::Client(ClientAction::DesktopTab(action)))
+            }
+            UiMessage::DesktopTabGroupMenu(id) => {
+                self.local.desktop_tab_menu = None;
+                self.local.desktop_tab_group_menu = id;
+                Task::none()
+            }
+            UiMessage::DesktopTabGroupMenuAction(action) => {
+                self.local.desktop_tab_menu = None;
+                self.local.desktop_tab_group_menu = None;
+                self.send_client(ClientEvent::Client(ClientAction::DesktopTab(action)))
+            }
             UiMessage::AccountRemoval(message) => {
                 use settings::accounts::Message as Removal;
                 match message {
@@ -2372,7 +3120,7 @@ impl Shell {
                         ))
                     }))
                 };
-                self.refresh_theme();
+                let themed = self.refresh_theme();
                 self.local.media.videos.now = self.started.elapsed();
                 self.local.media.videos.sync(&self.app);
                 // A replaced or removed member's own banner the image cache forgot
@@ -2513,7 +3261,7 @@ impl Shell {
                     told.into_iter()
                         .chain(settings_told)
                         .chain(sheet_told)
-                        .chain([fullscreen])
+                        .chain([fullscreen, themed])
                         .chain(reveal),
                 );
                 let focus = if Step::of(&self.app) != step_before {
@@ -2678,13 +3426,86 @@ impl Shell {
                     key,
                     collapsed,
                 })),
+            UiMessage::Main(main::Message::Inbox(main::inbox::Message::PasteFavorites(view))) => {
+                self.for_shown(iced::clipboard::read().map(move |text| {
+                    let action = flaxative_core::chat::favorites::Action::Links(
+                        view,
+                        text.unwrap_or_default(),
+                    );
+                    UiMessage::Main(main::Message::Inbox(main::inbox::Message::Favorites(
+                        Box::new(action),
+                    )))
+                }))
+            }
+            UiMessage::Main(main::Message::Inbox(main::inbox::Message::PickArchive(
+                view,
+                actor,
+            ))) => {
+                use flaxative_core::chat::favorites::{Action, ArchiveTicket};
+                if !actor.matches(&self.app)
+                    || !self.app.chat.inbox.favorites.can_pick_archive(view)
+                {
+                    return Task::none();
+                }
+                let ticket = ArchiveTicket::default();
+                let begin = Action::BeginArchive(view, ticket.clone());
+                let picked = main::inbox::favorites::archive::pick(
+                    view,
+                    ticket,
+                    self.dialogs.as_deref(),
+                    Arc::clone(&self.files),
+                );
+                self.send(CoreEvent::User(UserAction::Favorites(Box::new(begin))))
+                    .chain(
+                        self.for_shown(
+                            picked.map(|msg| UiMessage::Main(main::Message::Inbox(msg))),
+                        ),
+                    )
+            }
+            UiMessage::Main(main::Message::Inbox(main::inbox::Message::PickFavorites(view))) => {
+                let limit = flaxative_core::chat::limits(&self.app).max_attachment_size;
+                self.for_shown(
+                    main::inbox::favorites::pick(
+                        view,
+                        self.dialogs.as_deref(),
+                        Arc::clone(&self.files),
+                        limit,
+                    )
+                    .map(|msg| UiMessage::Main(main::Message::Inbox(msg))),
+                )
+            }
+            UiMessage::Main(main::Message::VoiceChatResized(width))
+                if self.local.call.server_voice_chat_open
+                    && main::voice_chat::uses_server_chat(
+                        &self.app,
+                        self.local.account.voice_chat_preview,
+                    ) =>
+            {
+                let _ = main::update(
+                    &mut self.local,
+                    main::Message::VoiceChatResized(width),
+                    &self.app,
+                );
+                self.custom_theme(settings::custom_theme::Message::VoiceChatResized(width))
+            }
+            UiMessage::Main(main::Message::SidebarResized(width))
+                if self.theme.skin().is_some_and(|skin| skin.sizes_sidebar()) =>
+            {
+                self.custom_theme(settings::custom_theme::Message::SidebarResized(width))
+            }
             UiMessage::Main(message) => {
                 // The animation clock moves only on a frame, and stands still while nothing
                 // plays: a hover is stamped with the window's clock read now, so what it
                 // starts plays from its first frame (PR #1489 review).
                 self.local.media.elapsed = self.started.elapsed();
                 self.local.media.videos.now = self.local.media.elapsed;
+                let previous = self.local.media.hovered;
                 let actions = main::update(&mut self.local, message, &self.app);
+                if previous != self.local.media.hovered {
+                    self.local
+                        .media
+                        .transition_guild(previous, main::media::reduced_motion(&self.app));
+                }
                 let card_files: Vec<Task<UiMessage>> = self
                     .personal_banner_files()
                     .into_iter()
@@ -2907,6 +3728,9 @@ impl Shell {
                         .chain(focus),
                 )
             }
+            UiMessage::Settings(settings::Message::CustomTheme(message)) => {
+                self.custom_theme(message)
+            }
             UiMessage::Settings(message) => {
                 // The "Your banner" card's picture under the pointer plays (personal name
                 // banners), stamped with the window's clock read now.
@@ -2949,6 +3773,7 @@ impl Shell {
                             main::media::system_reduced_motion(),
                         ))),
                         self.send(CoreEvent::User(UserAction::WindowFocus(true))),
+                        self.refresh_theme(),
                     ])
                 }
                 WindowEvent::Unfocused => {
@@ -3461,7 +4286,24 @@ impl Shell {
     /// title bar ([`title_bar::bar_drawn`]).
     fn draw(&self) -> Element<'_, UiMessage> {
         title_bar::set_bar_drawn(false);
-        view_client(&self.client, &self.local)
+        self.with_pictures(view_client(&self.client, &self.local))
+    }
+
+    /// `window` on the theme's colour for the whole client, between the pictures of the user's
+    /// CSS theme: its wallpaper behind and its texture over them.
+    fn with_pictures<'a>(&self, window: Element<'a, UiMessage>) -> Element<'a, UiMessage> {
+        let window = container(window)
+            .style(crate::theme::skin::surface(Part::App, |_| {
+                container::Style::default()
+            }))
+            .into();
+        match self.user_theme.as_ref().and_then(UserTheme::pictures) {
+            Some(pictures) => {
+                let moving = self.user_theme.as_ref().is_some_and(UserTheme::moving);
+                wallpaper::around(window, pictures, &self.local.media.frames, moving)
+            }
+            None => window,
+        }
     }
 
     /// [`Shell::draw`] dressed as [`Shell::chrome`] says: under the client's title bar, with
@@ -3472,12 +4314,12 @@ impl Shell {
         self.first_frame.fire();
         let chrome = self.chrome();
         title_bar::set_bar_drawn(chrome.bar());
-        title_bar::chrome(
+        self.with_pictures(title_bar::chrome(
             view_client(&self.client, &self.local),
             chrome,
             bar(&self.app, &self.local, &self.product, &self.version_line),
             UiMessage::TitleBar,
-        )
+        ))
     }
 
     /// Whether the window has the system's title bar: "Use the system title bar" as chosen,
@@ -3566,13 +4408,14 @@ impl Shell {
         self.perform(vec![op])
     }
 
-    /// Whether the animation clock (`window::frames()`) runs: only while a window is shown
-    /// (a hidden X11 window keeps redrawing, a closed one has no frames), and an animation
-    /// that is shown has loaded, a video needs it, or the update button spins.
+    /// Whether the animation clock (`window::frames()`) runs: only while the window is visible
+    /// (not hidden or known to be minimised), and an animation that is shown has loaded,
+    /// a video needs it, or the update button spins.
     fn clock_running(&self) -> bool {
         let media = &self.local.media;
-        self.lifecycle.shown()
+        self.visible()
             && (media.images.any_animated(media.playing.iter())
+                || media.guild_animating()
                 || media.flag_waving
                 || media.videos.needs_clock(&self.app)
                 || main::update_button::spinning(&self.app)
@@ -3637,7 +4480,24 @@ impl Shell {
             WindowOp::DragResize(id, edge) => window::drag_resize(id, edge.direction()),
             WindowOp::ShowSystemMenu(id) => window::show_system_menu(id),
             WindowOp::ToggleDecorations(id) => window::toggle_decorations(id),
-            WindowOp::SetMode(id, mode) => window::set_mode(id, mode),
+            WindowOp::SetMode(id, mode) => {
+                #[cfg(windows)]
+                if mode != window::Mode::Hidden
+                    && let Some(host) = self.host.clone()
+                {
+                    let fullscreen = mode == window::Mode::Fullscreen;
+                    let before = host.clone();
+                    return window::run(id, move |_| {
+                        if fullscreen {
+                            before.before_fullscreen();
+                        }
+                    })
+                    .discard()
+                    .chain(window::set_mode(id, mode))
+                    .chain(window::run(id, move |_| host.after_fullscreen(fullscreen)).discard());
+                }
+                window::set_mode(id, mode)
+            }
             WindowOp::Close(id) => window::close(id),
             WindowOp::Focus(id) => window::gain_focus(id),
             WindowOp::Restore(id) => window::minimize(id, false),
@@ -3686,7 +4546,7 @@ impl Shell {
     /// is on screen (`main::ticks_every_second`) and the window is shown and not minimised
     /// (#1415). Wayland does not report minimising, so there a minimised window still ticks.
     fn activity_clock_runs(&self) -> bool {
-        self.lifecycle.shown() && !self.lifecycle.minimized() && main::ticks_every_second(&self.app)
+        self.visible() && main::ticks_every_second(&self.app)
     }
 
     fn subscription(&self) -> Subscription<UiMessage> {
@@ -3759,6 +4619,19 @@ impl Shell {
             // clocks, #1413): once a second, only while a counter is on screen.
             if self.activity_clock_runs() {
                 Subscription::run_with(ActivityClock, activity_ticks)
+            } else {
+                Subscription::none()
+            },
+            if self.visible()
+                && wallpaper::shows_video()
+                && self.user_theme.as_ref().is_some_and(UserTheme::moving_video)
+            {
+                crate::widgets::video::polled_redraw_subscription(
+                    &media.frames,
+                    [flaxative_video::VideoKey::Wallpaper],
+                    wallpaper::MOVING,
+                )
+                .map(|()| UiMessage::WallpaperFrame)
             } else {
                 Subscription::none()
             },
@@ -4047,6 +4920,7 @@ impl Shell {
             // The settings search (#1252): a row scrolled in and marked, the mark's end.
             settings::Outcome::Reveal(target) => settings::search::reveal(target)
                 .map(|message| UiMessage::Settings(settings::Message::Search(message))),
+            settings::Outcome::JumpToSection(id) => settings::nav::scroll_to_section(id),
             settings::Outcome::Later(after, message) => {
                 Task::perform(later(after), move |()| UiMessage::Settings(message))
             }
@@ -4174,6 +5048,73 @@ impl Shell {
                 let read = self.files.read(request.path.clone(), request.max_bytes);
                 self.for_shown(Task::perform(read, move |result| {
                     entrance_message(request.answer(result))
+                }))
+            }
+            settings::Outcome::PickCustomNotificationSound(sound) => {
+                let Some(dialogs) = self.dialogs.as_deref() else {
+                    return self.for_shown(Task::done(UiMessage::Settings(
+                        settings::Message::CustomNotificationSoundPicked { sound, file: None },
+                    )));
+                };
+                let picked = dialogs.pick_filtered(
+                    false,
+                    crate::files::FileFilter {
+                        name: "Audio",
+                        extensions: &["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "webm"],
+                    },
+                );
+                self.for_shown(Task::perform(picked, move |files| {
+                    UiMessage::Settings(settings::Message::CustomNotificationSoundPicked {
+                        sound,
+                        file: files.into_iter().next(),
+                    })
+                }))
+            }
+            settings::Outcome::ReadCustomNotificationSound { sound, file } => {
+                let name = file.name;
+                let content_type = file.content_type;
+                let read = self.files.read(
+                    file.path,
+                    crate::files::MAX_CUSTOM_NOTIFICATION_SOUND_BYTES,
+                );
+                self.for_shown(Task::perform(read, move |result| {
+                    UiMessage::Settings(settings::Message::CustomNotificationSoundRead {
+                        sound,
+                        file_name: name,
+                        content_type,
+                        result,
+                    })
+                }))
+            }
+            settings::Outcome::SaveCustomNotificationSound {
+                sound,
+                file_name,
+                content_type,
+                bytes,
+            } => {
+                let saved_file_name = file_name.clone();
+                let save = self.files.save_custom_notification_sound(
+                    sound,
+                    file_name,
+                    content_type,
+                    bytes,
+                );
+                self.for_shown(Task::perform(save, move |result| {
+                    UiMessage::Settings(settings::Message::CustomNotificationSoundSaveFinished {
+                        sound,
+                        file_name: Some(saved_file_name),
+                        result,
+                    })
+                }))
+            }
+            settings::Outcome::DeleteCustomNotificationSound(sound) => {
+                let delete = self.files.delete_custom_notification_sound(sound);
+                self.for_shown(Task::perform(delete, move |result| {
+                    UiMessage::Settings(settings::Message::CustomNotificationSoundSaveFinished {
+                        sound,
+                        file_name: None,
+                        result,
+                    })
                 }))
             }
             settings::Outcome::OutlineSound(request) => {
@@ -4309,7 +5250,57 @@ impl Shell {
                 }
                 self.send(CoreEvent::User(UserAction::Navigate(action)))
             }
+            Command::Navigate(action @ flaxative_core::NavAction::MarkChannelRead) => {
+                keybinds::split_focused_channel(&self.app).map_or_else(
+                    || self.send(CoreEvent::User(UserAction::Navigate(action))),
+                    |(_, channel)| self.send(CoreEvent::User(UserAction::MarkRead(channel))),
+                )
+            }
+            Command::Navigate(action @ flaxative_core::NavAction::JumpOldestUnread) => {
+                keybinds::split_focused_channel(&self.app).map_or_else(
+                    || self.send(CoreEvent::User(UserAction::Navigate(action))),
+                    |(_, channel)| {
+                        flaxative_core::keynav::oldest_unread_message(&self.app, channel)
+                            .map_or(Task::none(), |message_id| {
+                                self.send(CoreEvent::User(UserAction::JumpToMessage {
+                                    channel_id: channel,
+                                    message_id,
+                                }))
+                            })
+                    },
+                )
+            }
             Command::Navigate(action) => self.send(CoreEvent::User(UserAction::Navigate(action))),
+            Command::NewDesktopTab => self.new_desktop_tab(),
+            Command::CloseDesktopTab => {
+                let active = self
+                    .client
+                    .machine
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.desktop_tabs.active);
+                active.map_or(Task::none(), |id| {
+                    self.send_client(ClientEvent::Client(ClientAction::DesktopTab(
+                        flaxative_core::desktop_tabs::DesktopTabAction::Close(id),
+                    )))
+                })
+            }
+            Command::DesktopTabSlot(slot) => self
+                .client
+                .machine
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.desktop_tabs.tabs.get(usize::from(slot - 1)))
+                .map_or(Task::none(), |tab| {
+                    self.send_client(ClientEvent::Client(ClientAction::DesktopTab(
+                        flaxative_core::desktop_tabs::DesktopTabAction::Select(tab.id),
+                    )))
+                }),
+            Command::ToggleDesktopSplit => self.send_client(ClientEvent::Client(
+                ClientAction::DesktopTab(
+                    flaxative_core::desktop_tabs::DesktopTabAction::ToggleSplit,
+                ),
+            )),
             Command::TogglePins => self.update(to_main(main::Message::TogglePins)),
             Command::ToggleInbox => self.update(to_main(main::Message::ToggleInbox)),
             Command::ToggleMembers => self.update(to_main(main::Message::ToggleMembers)),
@@ -4324,7 +5315,14 @@ impl Shell {
             Command::FocusSearch => operation::focus(main::search::bar::INPUT_ID),
             // The list lays out again with the next message, at its new offset.
             Command::ScrollPage(dir) => {
-                iced::advanced::widget::operate(keybinds::scroll_page::<UiMessage>(dir))
+                let list_id = if keybinds::split_focused_channel(&self.app).is_some() {
+                    "desktop-split-right-message-list"
+                } else {
+                    crate::widgets::message_list::ID
+                };
+                iced::advanced::widget::operate(keybinds::scroll_page_in::<UiMessage>(
+                    dir, list_id,
+                ))
                     .chain(Task::done(UiMessage::ImagesDue))
             }
             Command::FocusComposer => self.tab(),
@@ -4350,6 +5348,83 @@ impl Shell {
                 settings::Message::Search(settings::search::Message::Move(dir)),
             )),
         }
+    }
+
+    fn new_desktop_tab(&mut self) -> Task<UiMessage> {
+        if !self
+            .client
+            .machine
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.desktop_tabs.enabled)
+        {
+            return Task::none();
+        }
+        let count = self
+            .client
+            .machine
+            .settings
+            .as_ref()
+            .map_or(0, |settings| settings.desktop_tabs.tabs.len());
+        if count >= flaxative_core::desktop_tabs::MAX_DESKTOP_TABS {
+            self.show_toast("You can have up to 9 tabs open. Close one to open another.");
+            Task::none()
+        } else {
+            self.send_client(ClientEvent::Client(ClientAction::DesktopTab(
+                flaxative_core::desktop_tabs::DesktopTabAction::BeginNew,
+            )))
+        }
+    }
+
+    /// Apply a message or composer event to the split tab's independent view state and its
+    /// owning account, preserving the regular account reducer and per-channel draft model.
+    fn split_message(
+        &mut self,
+        tab_id: u64,
+        message: main::messages::Message,
+    ) -> Task<UiMessage> {
+        let target = self
+            .client
+            .machine
+            .settings
+            .as_ref()
+            .filter(|settings| settings.desktop_tabs.enabled)
+            .and_then(|settings| {
+                settings
+                    .desktop_tabs
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| (tab.account, tab.channel))
+            });
+        let Some((account, channel)) = target else {
+            return Task::none();
+        };
+        let Some(app) = self
+            .client
+            .accounts
+            .iter()
+            .find(|(key, _)| *key == account)
+            .map(|(_, app)| Arc::clone(app))
+        else {
+            return Task::none();
+        };
+        let Some(state) = self.local.split_messages.get_mut(&tab_id) else {
+            return Task::none();
+        };
+        let at_present = app.messages.by_channel.get(&channel).is_some_and(|history| {
+            history.is_loaded() && !history.away_from_present && history.loading_around.is_none()
+        });
+        let report_at_bottom = matches!(&message, main::messages::Message::AtBottom(true));
+        let mut actions = main::messages::update_in(state, message, &app, channel);
+        // The right pane is only updated while visible by the responsive split widget.
+        // Fluxer auto-acks both visible panes at the present, regardless of keyboard focus.
+        if report_at_bottom && at_present {
+            actions.push(UserAction::MarkRead(channel));
+        }
+        Task::batch(actions.into_iter().map(|action| {
+            self.send_client(ClientEvent::Account(account, CoreEvent::User(action)))
+        }))
     }
 
     /// The voice keys' presses and releases carried out ([`keybinds::voice_actions`]).
@@ -4880,6 +5955,7 @@ impl TestDaemon {
             version: services.version,
             version_line: services.version_line,
             first_frame: FirstFrame::new(services.first_frame),
+            custom_theme: services.custom_theme,
         };
         let (shell, _) = Shell::boot_recording(snapshots, events, handed, true);
         Self { shell }
@@ -5132,6 +6208,7 @@ mod tests {
             version: String::new(),
             version_line: String::new(),
             first_frame: FirstFrame::default(),
+            custom_theme: None,
         };
         Shell::boot(snapshots, events, services).0
     }
@@ -5219,6 +6296,30 @@ mod tests {
             app.apply(CoreEvent::Gateway(dispatch(PLAYING)));
         }
         app
+    }
+
+    #[test]
+    fn desktop_tab_icons_share_sidebar_sources_and_fail_closed() {
+        use flaxative_core::{AvatarSource, selectors::DmAvatar};
+        use fluxer_proto::Snowflake;
+        let mut app = member_list_app(false);
+        let guild_id = Snowflake(1_554_245_914_976_059_392);
+        let channel_id = Snowflake(1_554_245_923_565_993_984);
+        let dm_id = Snowflake(1_554_246_065_299_914_752);
+        let guild = &app.guilds.by_id[&guild_id].guild;
+        let expected = flaxative_core::guild_icon(app.session.endpoints.as_ref().expect("endpoints"), guild_id, guild.icon.as_deref()).expect("fixture guild icon").still;
+        assert_eq!(desktop_tab_icon_url(&app, channel_id), Some(expected));
+        let row = flaxative_core::selectors::sidebar::dm_row(&app, dm_id).expect("fixture direct message");
+        let DmAvatar::User(avatar) = row.avatar else { panic!("direct message avatar") };
+        assert_eq!(desktop_tab_icon_source(&app, dm_id), Some(avatar.still()));
+        // A DM without a recipient still gets the bundled default and no remote request.
+        app.channels.by_id.get_mut(&dm_id).expect("fixture DM").recipients.clear();
+        assert_eq!(desktop_tab_icon_source(&app, dm_id), Some(AvatarSource::Default(0)));
+        assert_eq!(desktop_tab_icon_url(&app, dm_id), None);
+        // Removing the guild invalidates its channel permission even if the channel is cached.
+        app.guilds.by_id.remove(&guild_id);
+        assert_eq!(desktop_tab_icon_source(&app, channel_id), None);
+        assert_eq!(desktop_tab_icon_source(&app, Snowflake(1)), None);
     }
 
     /// The number of subscriptions the shell runs.
@@ -5410,6 +6511,7 @@ mod tests {
             version: String::new(),
             version_line: String::new(),
             first_frame: FirstFrame::default(),
+            custom_theme: None,
         };
         let mut shell = Shell::boot(snapshots, events, services).0;
 

@@ -608,7 +608,7 @@ fn blocked_still<'a>(picture: Option<iced::widget::image::Handle>) -> Element<'a
             .content_fit(iced::ContentFit::Cover)
             .width(STILL_WIDTH)
             .height(STILL_HEIGHT)
-            .border_radius(STILL_RADIUS)
+            .border_radius(crate::theme::view_corner(STILL_RADIUS))
             .into(),
         None => iced::widget::space()
             .width(STILL_WIDTH)

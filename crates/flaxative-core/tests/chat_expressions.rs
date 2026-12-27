@@ -11,11 +11,12 @@ use flaxative_core::chat::expressions::{
     sticker_picker, usable,
 };
 use flaxative_core::chat::{EmojiRef, GifRef, GifView, PickTarget, UploadEvent};
+use flaxative_core::selectors::quick_reactions;
 use flaxative_core::{
     ApiRequest, ApiResult, App, Auth, CoreConfig, CoreError, CoreEvent, Effect, EffectId,
     LocalSettings, PersistOp, PersistResult, TimerId, UserAction,
 };
-use flaxative_emoji::SkinTone;
+use flaxative_emoji::{Frecency, SkinTone};
 use fluxer_proto::gateway::Envelope;
 use fluxer_proto::models::{
     FavoriteMeme, Gif, GifFeatured, GuildEmoji, SendMessageRequest, UserSettings,
@@ -582,6 +583,49 @@ fn external_emoji_locked_without_permission_or_premium() {
     let model = sticker_picker(&app, Some(OTHER_TEXT));
     assert_eq!(model.locked_count, 0);
     assert_eq!(model.sections[0].guild_id, HOME);
+}
+
+#[test]
+fn quick_reactions_rank_favorites_and_filter_by_channel() {
+    let mut app = app_full(None, PLAIN, false);
+    let favorite = custom(OTHER_EMOJI, "otherblob");
+    let unavailable = custom(HOME_EMOJI, "blobwave");
+    let favorite_key = app.chat.expressions.emoji_key(&favorite);
+    let unavailable_key = app.chat.expressions.emoji_key(&unavailable);
+    app.chat.expressions.favorite_emojis = vec![favorite_key];
+    app.chat.expressions.frecency = Frecency::load(
+        [(unavailable_key, (1, 1_000_000))].into_iter().collect(),
+        1_000_000,
+    );
+
+    let quick = quick_reactions(&app, Some(OTHER_TEXT), 4);
+    assert_eq!(quick.first(), Some(&favorite));
+    assert!(!quick.contains(&unavailable));
+}
+
+#[test]
+fn availability_finds_emoji_owner_in_guild_record_when_expression_cache_is_missing() {
+    let mut app = app_full(None, PLAIN, false);
+    let emoji = custom(HOME_EMOJI, "blobwave");
+    // READY's top-level emoji list populates Expressions, not GuildRecord.guild.
+    // A later GUILD_UPDATE can carry the guild object with its emoji list instead.
+    let mut guild = app.guilds.by_id[&HOME].guild.clone();
+    guild.emojis = app
+        .chat
+        .expressions
+        .guild_emojis
+        .remove(&HOME)
+        .expect("READY expression cache");
+    app.apply(gateway(GatewayEvent::GuildUpdate(Box::new(guild))));
+    assert_eq!(app.chat.expressions.emoji_guild(HOME_EMOJI), None);
+    assert!(
+        app.guilds.by_id[&HOME]
+            .guild
+            .emojis
+            .iter()
+            .any(|known| known.id == HOME_EMOJI)
+    );
+    assert_eq!(usable(&app, &emoji, Some(HOME_TEXT)), Usability::Yes);
 }
 
 #[test]

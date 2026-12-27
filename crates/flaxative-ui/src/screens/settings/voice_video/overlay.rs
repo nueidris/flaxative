@@ -80,18 +80,18 @@ pub const NOTES_LABEL: &str = "Show when someone joins or leaves";
 /// "Show in screen captures".
 pub const CAPTURES_LABEL: &str = "Show in screen captures";
 /// Its description on Windows, where the window is kept out of captures (spec §11).
-pub const CAPTURE_WINDOWS_EXCLUDED: &str = "When off, the overlay is left out of screenshots, \
-     recordings and screen shares, Flaxative's and other apps'.";
+pub const CAPTURE_WINDOWS_EXCLUDED: &str = flaxative_core::product_text!("When off, the overlay is left out of screenshots, \
+     recordings and screen shares, ", "'s and other apps'.");
 /// Its description on Windows, where the window cannot be kept out of captures (before
 /// Windows 10 2004, or until the back end has said it can).
-pub const CAPTURE_WINDOWS_HIDDEN: &str = "When off, the overlay hides while you share your \
-     screen from Flaxative. Other apps that record your screen will include it.";
+pub const CAPTURE_WINDOWS_HIDDEN: &str = flaxative_core::product_text!("When off, the overlay hides while you share your \
+     screen from ", ". Other apps that record your screen will include it.");
 /// Its description on Linux, where nothing keeps a window out of captures (spec §11).
-pub const CAPTURE_LINUX: &str = "When off, the overlay hides while you share a screen from \
-     Flaxative; on Wayland, during every share, since the system picker does not say whether \
+pub const CAPTURE_LINUX: &str = flaxative_core::product_text!("When off, the overlay hides while you share a screen from \
+     ", "; on Wayland, during every share, since the system picker does not say whether \
      you chose a screen or a window. When on, it stays, and viewers of a whole-screen share \
      see it; window shares never include it. On Linux, other apps that record your whole \
-     screen will include the overlay.";
+     screen will include the overlay.");
 /// "Show a preview".
 pub const PREVIEW_LABEL: &str = "Show a preview";
 /// The shortcut hint without a combo (`NO_SHORTCUT_SET_DESCRIPTOR`, as Settings → Shortcuts).
@@ -267,7 +267,7 @@ pub const fn list_label(list: OverlayList) -> &'static str {
 #[must_use]
 pub const fn when_label(when: ShowWhen) -> &'static str {
     match when {
-        ShowWhen::Unfocused => "Only while Flaxative is not focused",
+        ShowWhen::Unfocused => flaxative_core::product_text!("Only while ", " is not focused"),
         ShowWhen::Always => "Whenever I am in a call",
         ShowWhen::GameRunning => "Only while a game is running",
     }
@@ -615,11 +615,13 @@ pub(crate) fn switch<'a, M: 'a>(
     enabled: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
+    // Canonical FormSwitch rows are 44 px tall with a 16 px control gap.
+    // Iced sizes the track at twice its height; 22 gives the upstream 44 px width.
     let control = toggler(value)
-        .size(20)
+        .size(22)
         .on_toggle_maybe(enabled.then_some(on_toggle))
         .style(palette::toggler::form);
-    control_row(label, description, control.into())
+    super::super::notifications::form_row(label, description, control.into())
 }
 
 /// A dropdown row of the section. Disabled, it lists nothing and is drawn dimmed; whatever

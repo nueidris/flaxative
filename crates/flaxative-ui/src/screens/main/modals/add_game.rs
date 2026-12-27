@@ -26,7 +26,7 @@ use crate::widgets::{button, modal, text_input};
 pub const TITLE: &str = "Add a game";
 /// What it says above the list.
 pub const DESCRIPTION: &str =
-    "Pick a program that is running now. Flaxative shows it as a game whenever it runs.";
+    flaxative_core::product_text!("Pick a program that is running now. ", " shows it as a game whenever it runs.");
 /// The filter box's placeholder.
 pub const FILTER_PLACEHOLDER: &str = "Search running programs";
 /// The name field's label.

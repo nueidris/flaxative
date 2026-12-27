@@ -52,6 +52,7 @@ fn round_trip() {
         local_theme: Theme::Coal,
         // #1500: written only once chosen.
         system_title_bar: Some(true),
+        app_font: flaxative_core::settings::local::AppFontKind::System,
     };
     // The three keep switches (Settings plan Task 19) travel with the table.
     let accessibility = AccessibilityLocal {
@@ -63,6 +64,7 @@ fn round_trip() {
         // Member cosmetics plan Task 23: written only while off.
         show_member_name_styles: false,
         show_community_tags: false,
+        smooth_scrolling: false,
     };
     let streamer = StreamerLocal {
         enabled: true,
@@ -83,12 +85,14 @@ fn round_trip() {
     assert!(text.contains("zoom = 125"), "{text}");
     assert!(text.contains("local_theme = \"coal\""), "{text}");
     assert!(text.contains("system_title_bar = true"), "{text}");
+    assert!(text.contains("app_font = \"system\""), "{text}");
     assert!(text.contains("[accessibility]"), "{text}");
     assert!(
         text.contains("keep_animated_emoji_under_reduced_motion = true"),
         "{text}"
     );
     assert!(text.contains("show_member_name_styles = false"), "{text}");
+    assert!(text.contains("smooth_scrolling = false"), "{text}");
     assert!(text.contains("[streamer]"), "{text}");
     assert!(text.contains("hide_blocked_messages = true"), "{text}");
 
@@ -104,10 +108,14 @@ fn round_trip() {
 
     // "Show member name styles" turned back on (its default) leaves the file without the key.
     let mut on = loaded;
+    on.appearance.app_font = flaxative_core::settings::local::AppFontKind::FluxerSans;
     on.accessibility.show_member_name_styles = true;
+    on.accessibility.smooth_scrolling = true;
     settings::save(&paths, &on).expect("save");
     let text = read(&paths);
     assert!(!text.contains("show_member_name_styles"), "{text}");
+    assert!(!text.contains("smooth_scrolling"), "{text}");
+    assert!(!text.contains("app_font"), "{text}");
     assert!(settings::load(&paths).accessibility.show_member_name_styles);
 }
 

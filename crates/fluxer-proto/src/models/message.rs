@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Attachment, AttachmentPayload, Embed, Reaction, StickerItem, UserPartial, is_false,
-    null_to_default, present,
+    Attachment, AttachmentPayload, Embed, Poll, PollCreate, Reaction, StickerItem, UserPartial,
+    is_false, null_to_default, present,
 };
 use crate::lenient::{lenient_default, lenient_option, lenient_vec};
 use crate::{ChannelType, MessageType, Snowflake, Timestamp};
@@ -134,6 +134,13 @@ pub struct Message {
         skip_serializing_if = "Option::is_none"
     )]
     pub call: Option<MessageCall>,
+    /// Lenient: a poll that does not parse reads as none.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub poll: Option<Box<Poll>>,
 }
 
 /// `call` of a `CALL` message (`MessageCallResponse`, the fork's
@@ -423,6 +430,8 @@ pub struct SendMessageRequest {
     pub favorite_meme_id: Option<Snowflake>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<PollCreate>,
 }
 
 /// `message_reference` of a send (`MessageReferenceRequest`,

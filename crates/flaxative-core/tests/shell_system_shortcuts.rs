@@ -810,7 +810,7 @@ fn plasma5_unsupported() {
     assert!(section.buttons.is_empty(), "no Check again on Plasma 5");
     assert_eq!(
         section.body,
-        "This desktop doesn't offer system-wide shortcuts. Shortcuts still work while Flaxative is focused."
+        "This desktop doesn't offer system-wide shortcuts. Shortcuts still work while Aurora is focused."
     );
 }
 
@@ -1004,7 +1004,7 @@ fn panel_strings_per_state_and_desktop() {
     assert_eq!(section.title, "System-wide shortcuts");
     assert_eq!(
         section.body,
-        "Flaxative can ask your desktop to run its shortcuts while Flaxative is not focused. Your desktop asks you to confirm and lets you pick the keys."
+        "Aurora can ask your desktop to run its shortcuts while Aurora is not focused. Your desktop asks you to confirm and lets you pick the keys."
     );
     assert_eq!(section.buttons, [PanelButton::SetUp]);
     assert_eq!(PanelButton::SetUp.label(), "Set up");
@@ -1025,7 +1025,7 @@ fn panel_strings_per_state_and_desktop() {
     assert_eq!(section.style, PanelStyle::Section);
     assert_eq!(
         section.body,
-        "Your desktop runs these shortcuts even while Flaxative is not focused."
+        "Your desktop runs these shortcuts even while Aurora is not focused."
     );
     assert_eq!(section.buttons, [PanelButton::ChangeInSystemSettings]);
     assert_eq!(
@@ -1055,9 +1055,9 @@ fn panel_strings_per_state_and_desktop() {
     assert_eq!(
         section.notes,
         [
-            "To change the keys, go to System Settings > Keyboard > Shortcuts > Flaxative.",
+            "To change the keys, go to System Settings > Keyboard > Shortcuts > Aurora.",
             "Each key can run only one system-wide shortcut.",
-            "Your desktop keeps these keys for Flaxative, so other apps can't use them.",
+            "Your desktop keeps these keys for Aurora, so other apps can't use them.",
         ]
     );
     assert_eq!(section.hyprland, None);
@@ -1073,7 +1073,7 @@ fn panel_strings_per_state_and_desktop() {
     };
     assert_eq!(panel.hints.len(), 9, "every global-capable action");
     let mute = hint(ShortcutAction::ToggleMute);
-    assert_eq!(mute.focused, "Works while Flaxative is focused");
+    assert_eq!(mute.focused, "Works while Aurora is focused");
     assert_eq!(mute.trigger.as_deref(), Some("System-wide: Ctrl+Shift+M"));
     assert_eq!(mute.extra_modifiers, None);
     assert_eq!(
@@ -1090,7 +1090,7 @@ fn panel_strings_per_state_and_desktop() {
         .expect("voice tab hint");
     assert_eq!(
         voice.focused,
-        "This key works while Flaxative is focused. Your desktop sets the system-wide key, under Shortcuts > System-wide shortcuts."
+        "This key works while Aurora is focused. Your desktop sets the system-wide key, under Shortcuts > System-wide shortcuts."
     );
     assert_eq!(
         system_shortcuts::row_hint(&app, ShortcutAction::AnswerCall, HintPlace::Row),
@@ -1113,7 +1113,7 @@ fn panel_strings_per_state_and_desktop() {
     assert_eq!(ptt.gnome_hold, Some(warning));
     assert_eq!(
         section.notes[0],
-        "To change the keys, go to Settings > Apps > Flaxative."
+        "To change the keys, go to Settings > Apps > Aurora."
     );
     assert_eq!(
         system_shortcuts::row_hint(&app, ShortcutAction::PushToTalk, HintPlace::Row)
@@ -1128,7 +1128,7 @@ fn panel_strings_per_state_and_desktop() {
     assert_eq!(section.buttons, [PanelButton::ChangeInSystemSettings]);
     assert_eq!(
         section.body,
-        "Flaxative registered its shortcuts with Hyprland. Bind them in your Hyprland config to use them while Flaxative is not focused."
+        "Aurora registered its shortcuts with Hyprland. Bind them in your Hyprland config to use them while Aurora is not focused."
     );
     assert_eq!(
         section.notes,
@@ -1248,7 +1248,7 @@ fn direct_input_switch_texts() {
     assert_eq!(switch.label, "Use direct input device access");
     assert_eq!(
         switch.description,
-        "Lets Flaxative read your keyboard directly. Your system already allows this."
+        "Lets Aurora read your keyboard directly. Your system already allows this."
     );
     assert!(!switch.on);
     // On a desktop that runs shortcuts itself, on: how to go back.
@@ -1261,7 +1261,7 @@ fn direct_input_switch_texts() {
     assert!(switch.on);
     assert_eq!(
         switch.description,
-        "Lets Flaxative read your keyboard directly. Turn this off to set up shortcuts through your desktop instead."
+        "Lets Aurora read your keyboard directly. Turn this off to set up shortcuts through your desktop instead."
     );
     // On, but no longer readable: X11, the desktop's bound shortcuts, focused only.
     let mut app = loaded_with(|settings| settings.shell.direct_input = true);
@@ -1274,7 +1274,7 @@ fn direct_input_switch_texts() {
             .direct_input
             .expect("on")
             .description,
-        "Flaxative can no longer read your keyboard, so it listens for shortcuts through X11 instead."
+        "Aurora can no longer read your keyboard, so it listens for shortcuts through X11 instead."
     );
     let mut app = loaded_with(|settings| {
         settings.shell.direct_input = true;
@@ -1290,7 +1290,7 @@ fn direct_input_switch_texts() {
             .direct_input
             .expect("on")
             .description,
-        "Flaxative can no longer read your keyboard, so your desktop's shortcuts are used instead."
+        "Aurora can no longer read your keyboard, so your desktop's shortcuts are used instead."
     );
     let mut app = loaded_with(|settings| settings.shell.direct_input = true);
     shell(
@@ -1302,7 +1302,7 @@ fn direct_input_switch_texts() {
             .direct_input
             .expect("on")
             .description,
-        "Flaxative can no longer read your keyboard. Shortcuts only work while Flaxative is focused."
+        "Aurora can no longer read your keyboard. Shortcuts only work while Aurora is focused."
     );
     // Not offered when `--input-hook` decides, or when nothing can be read and it is off.
     let mut app = loaded();
@@ -1333,7 +1333,7 @@ fn direct_input_switch_texts() {
             failure: BackendFailure::Permission,
         }),
     );
-    let error = "Keyboard access couldn't start. Shortcuts only work while Flaxative is focused.";
+    let error = "Keyboard access couldn't start. Shortcuts only work while Aurora is focused.";
     assert_eq!(
         system_shortcuts::panel(&app).direct_input_error.as_deref(),
         Some(error)
@@ -1356,7 +1356,7 @@ fn direct_input_switch_texts() {
             .push_to_talk_warning
             .as_deref(),
         Some(
-            "Push-to-talk will use the key you set in Flaxative. Set one first, or your microphone will use voice activity."
+            "Push-to-talk will use the key you set in Aurora. Set one first, or your microphone will use voice activity."
         )
     );
     let section = panel.portal.expect("bound");
@@ -1366,7 +1366,7 @@ fn direct_input_switch_texts() {
             .contains(&KDE_PUSH_TO_TALK_RECOMMENDATION.to_owned())
     );
     assert!(section.notes.contains(
-        &"Your desktop keeps these keys for Flaxative, so other apps can't use them. To use the same key in other apps, turn on direct input device access below."
+        &"Your desktop keeps these keys for Aurora, so other apps can't use them. To use the same key in other apps, turn on direct input device access below."
             .to_owned()
     ));
 }
@@ -1391,7 +1391,7 @@ fn ptt_notice_per_state() {
     assert_eq!(
         notice(&app).as_deref(),
         Some(
-            "Push-to-talk only works while Flaxative is focused until you set up system-wide shortcuts."
+            "Push-to-talk only works while Aurora is focused until you set up system-wide shortcuts."
         )
     );
     button(&mut app, SystemShortcutsAction::SetUp);
@@ -1400,7 +1400,7 @@ fn ptt_notice_per_state() {
     assert_eq!(
         notice(&app).as_deref(),
         Some(
-            "Push-to-talk only works while Flaxative is focused because your desktop didn't set up system-wide shortcuts."
+            "Push-to-talk only works while Aurora is focused because your desktop didn't set up system-wide shortcuts."
         )
     );
 
@@ -1412,7 +1412,7 @@ fn ptt_notice_per_state() {
     assert_eq!(
         notice(&app).as_deref(),
         Some(
-            "This desktop doesn't offer system-wide shortcuts. Push-to-talk only works while Flaxative is focused."
+            "This desktop doesn't offer system-wide shortcuts. Push-to-talk only works while Aurora is focused."
         )
     );
 
@@ -1434,11 +1434,11 @@ fn ptt_notice_per_state() {
     for (desktop, text) in [
         (
             kde(),
-            "Push-to-talk has no system-wide key yet. To set one, go to System Settings > Keyboard > Shortcuts > Flaxative.",
+            "Push-to-talk has no system-wide key yet. To set one, go to System Settings > Keyboard > Shortcuts > Aurora.",
         ),
         (
             Desktop::Gnome,
-            "Push-to-talk has no system-wide key yet. To set one, go to Settings > Apps > Flaxative.",
+            "Push-to-talk has no system-wide key yet. To set one, go to Settings > Apps > Aurora.",
         ),
         (
             Desktop::Other,
@@ -1480,7 +1480,7 @@ fn ptt_notice_per_state() {
     assert_eq!(
         notice(&app).as_deref(),
         Some(
-            "Push-to-talk works outside Flaxative only after you bind it in your Hyprland config. Add the line for your Hyprland version and replace KEY with the key you want."
+            "Push-to-talk works outside Aurora only after you bind it in your Hyprland config. Add the line for your Hyprland version and replace KEY with the key you want."
         )
     );
     // Reconnecting.

@@ -16,8 +16,11 @@ mod client;
 mod cosmetics;
 mod data_requests;
 mod dms;
+mod downloads;
 mod error;
 mod expressions;
+mod experiments;
+mod favorites;
 mod forums;
 mod game_icons;
 mod guild_settings;
@@ -29,6 +32,7 @@ mod messages;
 mod mfa;
 mod moderation;
 mod pins;
+mod polls;
 mod ratelimit;
 mod reactions;
 mod relationships;
@@ -50,6 +54,7 @@ pub use client::{
     ApiClient, Exchange, Observer, REDIRECT_NOT_FOLLOWED, SUDO_MODE_HEADER, Sudo, SudoToken,
     USER_AGENT,
 };
+pub use downloads::MediaDownload;
 pub use error::{ApiError, Result, SUDO_VERIFICATION_CODES};
 pub use fluxer_proto::models::RefreshedUrl;
 pub use guild_settings::GuildKey;

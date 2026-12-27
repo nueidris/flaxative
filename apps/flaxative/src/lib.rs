@@ -13,7 +13,8 @@
 //! files; [`dailyuse_rt`] the daily-use requests, the idle time and notification icons;
 //! [`admin_rt`] the server administration requests and the identity check's token;
 //! [`profile_rt`] the save of Settings → Profile and the username change; `media_rt.rs` plays
-//! video attachments and embeds (Text chat 68); [`sound_edit_rt`] reads, outlines and trims the
+//! video attachments and embeds (Text chat 68), [`wallpaper_rt`] the video of the user's CSS
+//! theme; [`sound_edit_rt`] reads, outlines and trims the
 //! sound files of the soundboard and entrance-sound dialogs; [`update_rt`] checks for,
 //! downloads and installs updates; [`shell_rt`] the desktop shell (tray, autostart, badge,
 //! the single instance, quit and restart); [`shortcuts_rt`] global shortcuts (the back end
@@ -61,6 +62,7 @@ pub mod update_rt;
 pub mod upload_rt;
 mod voice_note_rt;
 mod voice_rt;
+pub mod wallpaper_rt;
 
 pub use audio_rt::check_noise_suppression;
 pub use camera_rt::{CameraBackend, CameraInfo};

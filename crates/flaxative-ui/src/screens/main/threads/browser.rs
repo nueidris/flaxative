@@ -13,6 +13,7 @@ use flaxative_core::chat::BrowserTab;
 use flaxative_core::chat::ThreadBrowserAction;
 use flaxative_core::chat::thread_admin::{BrowserRow, BrowserState, ThreadBrowserModel};
 use flaxative_core::selectors::thread_browser;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, UserAction};
 use fluxer_proto::Snowflake;
 use iced::widget::{Column, button, column, container, row, scrollable, svg, text};
@@ -21,10 +22,12 @@ use iced::{Center, Fill, Padding, Pixels, border};
 use crate::Element;
 use crate::theme::fonts::{FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
 use crate::widgets::button as buttons;
 use crate::widgets::emoji::EmojiImages;
 use crate::widgets::emoji_text;
+use crate::widgets::glass::OnGlass as _;
 
 pub const THREADS: &str = "Threads";
 pub const CREATE_THREAD: &str = "Create thread";
@@ -314,7 +317,7 @@ pub fn view<'a>(
     container(card)
         .width(size.0)
         .height(size.1)
-        .style(|theme: &Theme| {
+        .style(surface(Part::ThreadBrowser, |theme: &Theme| {
             let colors = theme.colors();
             container::Style {
                 background: Some(colors.background_secondary.into()),
@@ -324,9 +327,9 @@ pub fn view<'a>(
                     .color(colors.background_modifier_accent),
                 ..container::Style::default()
             }
-        })
+        }))
         .clip(true)
-        .into()
+        .on_glass(Part::ThreadBrowser, RADIUS)
 }
 
 fn divider<'a>() -> Element<'a, Message> {

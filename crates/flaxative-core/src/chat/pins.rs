@@ -5,14 +5,18 @@
 //! next page is asked for before the oldest `pinned_at` shown (the cursor is a time). Pins are
 //! acked when the popout opens and the channel has pins newer than the read state's. Bookmarks
 //! and recent mentions are fetched when their inbox tab first opens; bookmarks change with
-//! `SAVED_MESSAGE_CREATE|DELETE`, as in the original, which does not add them optimistically.
+//! `SAVED_MESSAGE_CREATE|DELETE` and `FAVORITE_ITEM_*`. Whether one message is bookmarked is
+//! kept apart from the list ([`Inbox::is_saved`]), as the list holds only the pages loaded.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use fluxer_proto::models::{MentionsQuery, PinnedMessage, PinsQuery, SavedMessage};
 use fluxer_proto::{GatewayEvent, Message, Snowflake, Timestamp};
 
+use super::favorites::Target;
 use super::port::InboxTab;
+use super::saved::SavedStates;
 use super::state::ChatLimits;
 use super::{ChatCtx, Effects};
 use crate::effect::ApiRequest;
@@ -29,6 +33,9 @@ pub const SAVED_MESSAGES_PAGE_SIZE: u8 = 50;
 pub const MENTIONS_PAGE_SIZE: u8 = 50;
 /// The API error code of a save over the bookmark limit.
 const MAX_BOOKMARKS: &str = "MAX_BOOKMARKS";
+/// The toasts after a bookmark could not be changed.
+const BOOKMARK_NOT_ADDED: &str = "Couldn't add the bookmark";
+const BOOKMARK_NOT_REMOVED: &str = "Couldn't remove the bookmark";
 
 /// The pinned messages of the channels whose popout was opened.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,6 +61,7 @@ pub struct PinsList {
 /// The inbox popout.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inbox {
+    pub favorites: super::favorites::Library,
     /// The tab shown, when the popout is open.
     pub open: Option<InboxTab>,
     /// Newest bookmark first.
@@ -71,9 +79,17 @@ pub struct Inbox {
     pub loading_more: bool,
     /// Why the last bookmark was not added, until the inbox closes or a bookmark is removed.
     pub refusal: Option<InboxRefusal>,
-    /// Save requests on their way, by message.
-    saving: HashMap<EffectId, Snowflake>,
+    states: SavedStates,
     loading_tab: Option<InboxTab>,
+    /// The page of bookmarks on its way.
+    bookmarks_page: Option<BookmarksPage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BookmarksPage {
+    before: Option<Snowflake>,
+    /// The sequence number of the request: a bookmark changed since is newer than the page.
+    as_of: u64,
 }
 
 /// Why a bookmark was not added.
@@ -259,12 +275,51 @@ impl Inbox {
         &mut self,
         event: &CoreEvent,
         ctx: &ChatCtx<'_>,
+        toast: &mut Option<String>,
+        effects: &mut Effects<'_>,
+    ) {
+        self.on_event(event, ctx, toast, effects);
+        // `ctx` has the roles, members and channels as this event left them.
+        if matches!(event, CoreEvent::Gateway(_) | CoreEvent::Api(_)) {
+            self.favorites.recheck(ctx);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        event: &CoreEvent,
+        ctx: &ChatCtx<'_>,
+        toast: &mut Option<String>,
         effects: &mut Effects<'_>,
     ) {
         match event {
             CoreEvent::User(action) => match action {
-                UserAction::OpenInbox(tab) => self.open(*tab, effects),
+                UserAction::OpenInbox(tab) => {
+                    self.favorites = Default::default();
+                    self.open(*tab, effects);
+                }
+                UserAction::Favorites(action) if self.open.is_some() && !ctx.me.bot => {
+                    if let super::favorites::Action::ConfirmArchive(view, ticket) = action.as_ref()
+                    {
+                        self.favorites.confirm_archive(
+                            *view,
+                            ticket,
+                            ctx.now.as_offset_date_time(),
+                            super::state::resolve_limits(
+                                ctx.session,
+                                ctx.guilds,
+                                ctx.channels,
+                                None,
+                            )
+                            .max_attachment_size,
+                            effects,
+                        );
+                    } else {
+                        self.favorites.act(action, effects)
+                    }
+                }
                 UserAction::CloseInbox => {
+                    self.favorites = Default::default();
                     self.open = None;
                     self.refusal = None;
                 }
@@ -272,6 +327,16 @@ impl Inbox {
                     channel_id,
                     message_id,
                 } => self.toggle(*channel_id, *message_id, ctx, effects),
+                UserAction::RefreshBookmark {
+                    channel_id,
+                    message_id,
+                } if self.states.needs_refresh(*message_id, ctx.monotonic_now) => {
+                    let id = effects.api(ApiRequest::FetchSavedState {
+                        channel_id: *channel_id,
+                        message_id: *message_id,
+                    });
+                    self.states.begin_read(*message_id, id);
+                }
                 UserAction::LoadMoreInbox => self.load_more(effects),
                 // "Remove mention": gone at once, the server told (`RecentMentionCommands.remove`).
                 UserAction::RemoveRecentMention(message_id)
@@ -288,21 +353,13 @@ impl Inbox {
                 _ => {}
             },
             CoreEvent::Api(result) => match result {
-                ApiResult::SavedMessages { before, items } => {
-                    if self.loading_tab != Some(InboxTab::Bookmarks) {
-                        return;
-                    }
-                    self.loading = None;
-                    self.loading_tab = None;
-                    self.loading_more = false;
-                    self.bookmarks_loaded = true;
-                    self.bookmarks_more = items.len() >= usize::from(SAVED_MESSAGES_PAGE_SIZE);
-                    if before.is_none() {
-                        self.bookmarks.clone_from(items);
-                    } else {
-                        self.bookmarks.extend(items.iter().cloned());
-                    }
-                }
+                ApiResult::Favorites { id, reply } => self.favorites.reply(*id, reply, effects),
+                ApiResult::SavedMessages { id, items } => self.on_bookmarks(*id, items, ctx),
+                ApiResult::SavedState {
+                    id,
+                    message_id,
+                    saved,
+                } => self.on_state(*message_id, *id, *saved, ctx, effects),
                 ApiResult::RecentMentions(messages) => {
                     if self.loading_tab != Some(InboxTab::Mentions) {
                         return;
@@ -323,17 +380,19 @@ impl Inbox {
                     }
                 }
                 ApiResult::Saved { message_id, saved } => {
+                    if !self.states.finish_write(*message_id, *saved, ctx.monotonic_now) {
+                        return;
+                    }
                     if *saved {
-                        self.saving.retain(|_, message| message != message_id);
                         // The gateway's `SAVED_MESSAGE_CREATE` usually came first.
-                        if !self.is_saved(*message_id)
+                        if !self.is_listed(*message_id)
                             && let Some(message) = find_message(ctx, *message_id)
                         {
                             self.bookmarks
                                 .insert(0, SavedMessage::from_message(message.clone()));
                         }
                     } else {
-                        self.unsave(*message_id);
+                        self.unlist(*message_id);
                     }
                 }
                 ApiResult::RecentMentionDeleted { message_id } => {
@@ -342,44 +401,217 @@ impl Inbox {
                 _ => {}
             },
             CoreEvent::Gateway(event) => match event {
+                GatewayEvent::Ready(_) => self.on_ready(effects),
+                GatewayEvent::Resumed => self.states.resumed(),
                 GatewayEvent::SavedMessageCreate(entry) => {
-                    if !self.is_saved(entry.message_id) {
+                    let as_of = self.states.tick();
+                    self.states.learn(entry.message_id, true, as_of, ctx.monotonic_now);
+                    if !self.is_listed(entry.message_id) {
                         self.bookmarks.insert(0, (**entry).clone());
                     }
                 }
-                GatewayEvent::SavedMessageDelete { message_id } => self.unsave(*message_id),
+                GatewayEvent::SavedMessageDelete { message_id } => {
+                    self.on_unsaved(*message_id, ctx);
+                }
+                GatewayEvent::FavoriteItemCreate { item } if item.kind == "message" => {
+                    if let Some(source) = item.source {
+                        let as_of = self.states.tick();
+                        self.states
+                            .learn(source.message_id, true, as_of, ctx.monotonic_now);
+                    }
+                    self.favorites.put(item, true);
+                }
+                GatewayEvent::FavoriteItemUpdate { item } if item.kind == "message" => {
+                    self.favorites.put(item, false);
+                }
+                GatewayEvent::FavoriteItemCreate { item }
+                | GatewayEvent::FavoriteItemUpdate { item }
+                    if self.favorites.archive_progress().is_some() =>
+                {
+                    self.favorites.put(item, false);
+                }
+                GatewayEvent::FavoriteItemDelete {
+                    kind: Some(kind),
+                    item_ids,
+                    message_ids,
+                    resync,
+                } if kind == "message" => {
+                    if *resync {
+                        self.forget_bookmarks(effects);
+                        self.favorites.resync(effects);
+                        return;
+                    }
+                    for message_id in message_ids {
+                        self.on_unsaved(*message_id, ctx);
+                    }
+                    self.favorites.remove(Target::Items(item_ids.clone()));
+                }
+                GatewayEvent::FavoriteItemDelete {
+                    item_ids, resync, ..
+                } if self.favorites.archive_progress().is_some() => {
+                    if *resync {
+                        self.favorites.leave_archive();
+                    } else {
+                        self.favorites.remove(Target::Items(item_ids.clone()));
+                    }
+                }
+                GatewayEvent::MessageDelete { id, .. } => {
+                    self.favorites.withdraw(Target::Messages(vec![*id]));
+                }
+                GatewayEvent::MessageDeleteBulk { ids, .. } => {
+                    self.favorites.withdraw(Target::Messages(ids.clone()));
+                }
+                GatewayEvent::ChannelDelete(channel) => {
+                    self.favorites.withdraw(Target::Channel(channel.id));
+                }
+                GatewayEvent::ThreadDelete { id, .. } => {
+                    self.favorites.withdraw(Target::Channel(*id));
+                }
+                GatewayEvent::GuildDelete {
+                    id,
+                    unavailable: false,
+                } => self.favorites.withdraw(Target::Guild(*id)),
                 GatewayEvent::RecentMentionDelete { message_id } => {
                     self.mentions.retain(|message| message.id != *message_id);
                 }
                 _ => {}
             },
+            CoreEvent::Timer(id) => self.favorites.archive_timer(*id, effects),
             CoreEvent::EffectFailed { id, error } => {
+                self.favorites.fail(*id, error, effects);
                 if self.loading == Some(*id) {
                     self.loading = None;
                     self.loading_tab = None;
                     self.loading_more = false;
                 }
-                if self.saving.remove(id).is_some() && is_bookmark_limit(error) {
-                    self.refusal = Some(InboxRefusal::BookmarkLimit {
-                        max: limits(ctx).max_bookmarks,
-                    });
+                if let Some(message_id) = self.states.reading(*id) {
+                    tracing::warn!(%message_id, %error, "could not read whether a message is bookmarked");
+                    if is_refused(error) {
+                        self.on_state(message_id, *id, None, ctx, effects);
+                    } else {
+                        let wait = match error {
+                            CoreError::RateLimited { retry_after } => *retry_after,
+                            _ => Duration::ZERO,
+                        };
+                        self.states.put_off_read(message_id, wait, ctx.monotonic_now);
+                    }
+                    return;
+                }
+                match self.states.fail_write(*id) {
+                    Some(true) if is_bookmark_limit(error) => {
+                        self.refusal = Some(InboxRefusal::BookmarkLimit {
+                            max: limits(ctx).max_bookmarks,
+                        });
+                    }
+                    Some(true) => *toast = Some(BOOKMARK_NOT_ADDED.to_owned()),
+                    Some(false) => *toast = Some(BOOKMARK_NOT_REMOVED.to_owned()),
+                    None => {}
                 }
             }
             _ => {}
         }
     }
 
-    /// Whether this message is among the bookmarks the client knows.
+    /// Whether this message shows as bookmarked: what is being written, else what is known of
+    /// it, else whether the list has it.
     #[must_use]
     pub fn is_saved(&self, message_id: Snowflake) -> bool {
+        self.states
+            .shown(message_id)
+            .unwrap_or_else(|| self.is_listed(message_id))
+    }
+
+    fn is_listed(&self, message_id: Snowflake) -> bool {
         self.bookmarks
             .iter()
             .any(|entry| entry.message_id == message_id)
     }
 
-    fn unsave(&mut self, message_id: Snowflake) {
+    fn unlist(&mut self, message_id: Snowflake) {
         self.bookmarks
             .retain(|entry| entry.message_id != message_id);
+        self.favorites.remove(Target::Messages(vec![message_id]));
+    }
+
+    fn on_unsaved(&mut self, message_id: Snowflake, ctx: &ChatCtx<'_>) {
+        let as_of = self.states.tick();
+        self.states
+            .learn(message_id, false, as_of, ctx.monotonic_now);
+        self.unlist(message_id);
+    }
+
+    /// The answer to a read of one message's state; `None` when the server did not tell. The
+    /// list is then all there is to go by.
+    fn on_state(
+        &mut self,
+        message_id: Snowflake,
+        id: EffectId,
+        saved: Option<bool>,
+        ctx: &ChatCtx<'_>,
+        effects: &mut Effects<'_>,
+    ) {
+        if !self.states.finish_read(message_id, id, saved, ctx.monotonic_now) {
+            return;
+        }
+        if saved == Some(false) {
+            self.unlist(message_id);
+        } else if saved.is_none() && !self.bookmarks_loaded && self.loading.is_none() {
+            self.fetch_newest(InboxTab::Bookmarks, effects);
+        }
+    }
+
+    /// A page of bookmarks. The newest page replaces the list, except for what changed since
+    /// it was asked for.
+    fn on_bookmarks(&mut self, id: EffectId, items: &[SavedMessage], ctx: &ChatCtx<'_>) {
+        let Some(page) = self.bookmarks_page.filter(|_| self.loading == Some(id)) else {
+            tracing::debug!("dropping a bookmarks page nobody is waiting for");
+            return;
+        };
+        self.bookmarks_page = None;
+        self.loading = None;
+        self.loading_tab = None;
+        self.loading_more = false;
+        self.bookmarks_loaded = true;
+        self.bookmarks_more = items.len() >= usize::from(SAVED_MESSAGES_PAGE_SIZE);
+        if page.before.is_none() {
+            let states = &self.states;
+            self.bookmarks
+                .retain(|entry| states.changed_since(entry.message_id, page.as_of) == Some(true));
+        }
+        for entry in items {
+            let id = entry.message_id;
+            if self.states.changed_since(id, page.as_of) == Some(false) {
+                continue;
+            }
+            // The answer to a write on its way will be newer than this page.
+            if !self.states.is_writing(id) {
+                self.states.learn(id, true, page.as_of, ctx.monotonic_now);
+            }
+            if !self.is_listed(id) {
+                self.bookmarks.push(entry.clone());
+            }
+        }
+    }
+
+    /// A new session: bookmarks may have changed while there was none.
+    fn on_ready(&mut self, effects: &mut Effects<'_>) {
+        self.favorites = Default::default();
+        self.forget_bookmarks(effects);
+    }
+
+    fn forget_bookmarks(&mut self, effects: &mut Effects<'_>) {
+        self.states.reset();
+        self.bookmarks.clear();
+        self.bookmarks_loaded = false;
+        self.bookmarks_more = false;
+        if self.loading_tab == Some(InboxTab::Bookmarks) {
+            self.loading = None;
+            self.loading_tab = None;
+            self.loading_more = false;
+        }
+        if self.open == Some(InboxTab::Bookmarks) {
+            self.fetch_newest(InboxTab::Bookmarks, effects);
+        }
     }
 
     fn open(&mut self, tab: InboxTab, effects: &mut Effects<'_>) {
@@ -391,11 +623,12 @@ impl Inbox {
         if loaded || self.loading_tab == Some(tab) {
             return;
         }
+        self.fetch_newest(tab, effects);
+    }
+
+    fn fetch_newest(&mut self, tab: InboxTab, effects: &mut Effects<'_>) {
         let request = match tab {
-            InboxTab::Bookmarks => ApiRequest::FetchSavedMessages {
-                limit: SAVED_MESSAGES_PAGE_SIZE,
-                before: None,
-            },
+            InboxTab::Bookmarks => self.bookmarks_request(None),
             InboxTab::Mentions => ApiRequest::FetchRecentMentions(MentionsQuery {
                 limit: MENTIONS_PAGE_SIZE,
                 before: None,
@@ -424,10 +657,8 @@ impl Inbox {
                 let Some(last) = self.bookmarks.last() else {
                     return;
                 };
-                ApiRequest::FetchSavedMessages {
-                    limit: SAVED_MESSAGES_PAGE_SIZE,
-                    before: Some(last.message_id),
-                }
+                let before = last.message_id;
+                self.bookmarks_request(Some(before))
             }
             InboxTab::Mentions if self.mentions_loaded && self.mentions_more => {
                 let Some(last) = self.mentions.last() else {
@@ -448,7 +679,19 @@ impl Inbox {
         self.loading_more = true;
     }
 
-    /// "Bookmark" / "Remove bookmark" (`requestToggleBookmark`). At the limit a new bookmark
+    fn bookmarks_request(&mut self, before: Option<Snowflake>) -> ApiRequest {
+        self.bookmarks_page = Some(BookmarksPage {
+            before,
+            as_of: self.states.tick(),
+        });
+        ApiRequest::FetchSavedMessages {
+            limit: SAVED_MESSAGES_PAGE_SIZE,
+            before,
+        }
+    }
+
+    /// "Bookmark" / "Remove bookmark" (`requestToggleBookmark`), as the label shown says; not
+    /// again while the last change of this message is on its way. At the limit a new bookmark
     /// is refused before asking; the server's `MAX_BOOKMARKS` is shown the same way.
     fn toggle(
         &mut self,
@@ -457,9 +700,13 @@ impl Inbox {
         ctx: &ChatCtx<'_>,
         effects: &mut Effects<'_>,
     ) {
+        if self.states.is_writing(message_id) {
+            return;
+        }
         if self.is_saved(message_id) {
             self.refusal = None;
-            effects.api(ApiRequest::UnsaveMessage { message_id });
+            let id = effects.api(ApiRequest::UnsaveMessage { message_id });
+            self.states.begin_write(message_id, id, false);
             return;
         }
         let max = limits(ctx).max_bookmarks;
@@ -471,8 +718,21 @@ impl Inbox {
             channel_id,
             message_id,
         });
-        self.saving.insert(id, message_id);
+        self.states.begin_write(message_id, id, true);
     }
+}
+
+/// Whether the server refused the question itself, as one that does not know `with_saved` may,
+/// and asking again would not help. A 404 can also mean a message it no longer shows; neither
+/// says that the message is not bookmarked.
+fn is_refused(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Http {
+            status: 400 | 404,
+            ..
+        }
+    )
 }
 
 fn is_bookmark_limit(error: &CoreError) -> bool {

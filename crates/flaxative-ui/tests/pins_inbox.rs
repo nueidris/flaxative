@@ -2,13 +2,16 @@
 //! only: no renderer, so these run on Windows too.
 
 use flaxative_core::chat::InboxTab;
-use flaxative_core::{ApiResult, App, CoreConfig, CoreEvent, UserAction};
+use flaxative_core::chat::favorites::{Action, Reply, copy, visible};
+use flaxative_core::{
+    ApiRequest, ApiResult, App, CoreConfig, CoreEvent, Effect, EffectId, UserAction,
+};
 use flaxative_ui::screens::main::message_actions::{State, confirm};
 use flaxative_ui::screens::main::{inbox, pins};
 use fluxer_proto::models::{PinsPage, SavedMessage};
-use fluxer_proto::{GatewayEvent, Message, Snowflake};
+use fluxer_proto::{GatewayEvent, Message, Permissions, Snowflake};
 use secrecy::SecretString;
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
 const WELL_KNOWN: &str = include_str!("../../../fixtures/rest/well_known.json");
@@ -302,7 +305,7 @@ fn inbox_tabs() {
 
     let saved: Vec<SavedMessage> = serde_json::from_str(SAVED).expect("saved_messages.json");
     app.apply(CoreEvent::Api(ApiResult::SavedMessages {
-        before: None,
+        id: app.chat.inbox.loading.expect("a request"),
         items: saved,
     }));
     let model = inbox::model(&app).expect("open");
@@ -490,4 +493,163 @@ fn popouts_resize_and_keep_their_size() {
         popout_resize::size(&popout_resize::State::default(), &app, Popout::Inbox),
         Size::new(700.0, 800.0)
     );
+}
+
+#[test]
+fn favorites_returns_to_the_same_inbox_tab_without_losing_its_request() {
+    let mut app = app_in(Some(GUILD), GENERAL);
+    let tab = InboxTab::Bookmarks;
+    apply(&mut app, vec![UserAction::OpenInbox(tab)]);
+    let pending = app.chat.inbox.loading;
+    let actions = inbox::update(inbox::Message::Favorites(Box::new(Action::Open)), &app);
+    apply(&mut app, actions);
+    let model = inbox::model(&app).expect("open library");
+    assert!(matches!(model.body, inbox::Body::Favorites(_)));
+    assert!(model.tabs.iter().all(|tab| !tab.selected));
+    assert!(inbox::images(&app).is_empty());
+    let actions = inbox::update(inbox::Message::Tab(tab), &app);
+    apply(&mut app, actions);
+    assert!(app.chat.inbox.favorites.view.is_none());
+    assert_eq!(app.chat.inbox.loading, pending);
+    assert!(inbox::model(&app).expect("bookmarks").tabs[0].selected);
+}
+
+/// Sends `action` through the inbox; the Favorites request it makes.
+fn act(app: &mut App, action: Action) -> EffectId {
+    let mut actions = inbox::update(inbox::Message::Favorites(Box::new(action)), app);
+    let action = actions.pop().expect("one action");
+    sent(app.apply(CoreEvent::User(action)))
+}
+
+fn reply(app: &mut App, id: EffectId, reply: Reply) -> Vec<Effect> {
+    app.apply(CoreEvent::Api(ApiResult::Favorites {
+        id,
+        reply: Box::new(reply),
+    }))
+}
+
+fn sent(effects: Vec<Effect>) -> EffectId {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Api {
+                id,
+                req: ApiRequest::Favorites(_),
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a Favorites request")
+}
+
+/// The Favorites library opened from the inbox, with no media in it.
+fn library_open() -> App {
+    let mut app = app_in(Some(GUILD), GENERAL);
+    apply(&mut app, vec![UserAction::OpenInbox(InboxTab::Bookmarks)]);
+    let check = act(&mut app, Action::Open);
+    let list = sent(reply(&mut app, check, Reply::Ready(true)));
+    let empty = serde_json::from_value(json!({"items":[],"next_cursor":null})).expect("page");
+    reply(&mut app, list, Reply::Page(empty));
+    app
+}
+
+/// The message library with one bookmark (900) of `PINNED`, and that item as the server sent it.
+fn bookmark_open() -> (App, Value) {
+    let mut app = library_open();
+    let list = act(&mut app, Action::List(true));
+    let item = json!({
+        "id": "900",
+        "kind": "message",
+        "tags": [],
+        "available": true,
+        "source": {
+            "type": "message",
+            "guild_id": GUILD.to_string(),
+            "channel_id": GENERAL.to_string(),
+            "message_id": PINNED.to_string(),
+        },
+        "message": fixture_pins().items[0].message,
+    });
+    let page = json!({"items": [item], "next_cursor": null});
+    let page = serde_json::from_value(page).expect("page");
+    reply(&mut app, list, Reply::Page(page));
+    (app, item)
+}
+
+/// A bookmark in the library jumps to its message, and its copy is there to draw only while
+/// the original may be read.
+#[test]
+fn a_bookmark_in_favorites_jumps_and_loses_its_copy_when_hidden() {
+    let (mut app, mut item) = bookmark_open();
+    let listed = app.chat.inbox.favorites.item(Snowflake(900));
+    let listed = listed.expect("the bookmark");
+    assert!(copy(&app, listed).is_some());
+    let source = listed.source.expect("a source");
+    let jump = inbox::Message::Jump {
+        channel_id: source.channel_id,
+        message_id: source.message_id,
+    };
+    same(
+        &inbox::update(jump, &app),
+        &[
+            UserAction::CloseInbox,
+            UserAction::JumpToMessage {
+                channel_id: GENERAL,
+                message_id: PINNED,
+            },
+        ],
+    );
+
+    item["content_hidden"] = json!(true);
+    let hidden = GatewayEvent::from_dispatch("FAVORITE_ITEM_UPDATE", json!({"item": item}));
+    app.apply(CoreEvent::Gateway(hidden.expect("update")));
+    let listed = app.chat.inbox.favorites.item(Snowflake(900));
+    assert!(listed.expect("still listed").message.is_none());
+}
+
+#[test]
+fn a_bookmark_in_favorites_is_unavailable_once_a_role_change_hides_its_channel() {
+    let (mut app, _) = bookmark_open();
+    let mut roles: Vec<_> = app.guilds.by_id[&GUILD].roles.values().cloned().collect();
+    for role in &mut roles {
+        role.permissions = role.permissions.difference(Permissions::VIEW_CHANNEL);
+    }
+    app.apply(CoreEvent::Gateway(GatewayEvent::GuildRoleUpdateBulk {
+        guild_id: GUILD,
+        roles,
+    }));
+    let listed = app.chat.inbox.favorites.item(Snowflake(900));
+    let listed = listed.expect("still listed");
+    assert!(copy(&app, listed).is_none() && listed.message.is_none());
+    assert!(!visible(listed), "drawn as an unavailable item");
+}
+
+#[test]
+fn a_link_known_only_from_favorites_search_opens() {
+    let mut app = library_open();
+    apply(
+        &mut app,
+        vec![UserAction::Favorites(Box::new(Action::Filter(
+            "word".into(),
+        )))],
+    );
+    let search = act(&mut app, Action::Search);
+    let link = |id: &str, status: &str| {
+        json!({"id":id,"kind":"link","tags":[],"url":"https://example.invalid/found","status":status})
+    };
+    let page = json!({
+        "items": [link("200", "ready"), link("201", "resolving")],
+        "next_cursor": null,
+        "partial": false,
+        "scanned": 0,
+    });
+    let page = serde_json::from_value(page).expect("search page");
+    reply(&mut app, search, Reply::Search(page));
+
+    same(
+        &inbox::update(inbox::Message::OpenFavorite(Snowflake(200)), &app),
+        &[UserAction::OpenExternal {
+            url: "https://example.invalid/found".to_owned(),
+        }],
+    );
+    assert!(inbox::update(inbox::Message::OpenFavorite(Snowflake(201)), &app).is_empty());
 }

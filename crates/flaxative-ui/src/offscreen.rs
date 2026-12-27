@@ -20,6 +20,7 @@ use image::RgbaImage;
 
 use crate::theme::fonts::{self, FONT_SANS};
 use crate::theme::{Theme, set_view_theme};
+use crate::widgets::glass::forget_device;
 use crate::{Element, UiMessage};
 
 /// The default text size of the application (iced's own default; `run` does not change it).
@@ -151,6 +152,7 @@ impl Offscreen {
         let renderer = Renderer(Some(renderer));
         // A renderer starts on the default theme, and so do the views built after it.
         set_view_theme(Theme::DARK);
+        forget_device();
         Some(Offscreen {
             renderer,
             tree: None,
@@ -597,6 +599,8 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         if let Some(renderer @ iced::Renderer::Primary(_)) = self.0.take() {
             let _setup = GPU_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+            // It keeps the instance too.
+            forget_device();
             drop(renderer);
         }
     }

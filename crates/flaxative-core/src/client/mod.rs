@@ -204,6 +204,7 @@ impl Client {
     /// dropped.
     pub fn apply(&mut self, event: ClientEvent) -> Vec<(Option<AccountKey>, Effect)> {
         let mut out = Vec::new();
+        let archive_owner = self.front;
         let several_before = self.several();
         // What the user does may take the front account into a community of a collapsed
         // rail group (#1576): the group opens so the selection shows.
@@ -233,6 +234,17 @@ impl Client {
             self.open_to_selection(before, &mut out);
         }
         self.refresh_adding(&mut out);
+        if let Some(key) = archive_owner
+            && (self.front != Some(key) || self.adding.is_some())
+            && let Some(account) = self.accounts.iter_mut().find(|a| a.key == key)
+            && account.app.chat.inbox.favorites.has_archive()
+        {
+            Arc::make_mut(&mut account.app)
+                .chat
+                .inbox
+                .favorites
+                .leave_archive();
+        }
         self.drop_orphan_link(&mut out);
         self.refresh_briefs(&mut out);
         self.refresh_appearance(&mut out);
@@ -463,9 +475,43 @@ impl Client {
         event: CoreEvent,
         out: &mut Vec<(Option<AccountKey>, Effect)>,
     ) {
+        if let CoreEvent::User(UserAction::Favorites(action)) = &event
+            && matches!(
+                action.as_ref(),
+                crate::chat::favorites::Action::BeginArchive(..)
+                    | crate::chat::favorites::Action::ArchivePicked(..)
+                    | crate::chat::favorites::Action::ConfirmArchive(..)
+            )
+            && self.shown_key() != Some(key)
+        {
+            return;
+        }
+        let selected_before = (self.front == Some(key))
+            .then(|| self.account(key).and_then(|account| account.app.ui.selected_channel))
+            .flatten();
+        let explicit_selection = matches!(&event, CoreEvent::User(UserAction::SelectChannel(_)));
+        let cancels_new_tab = matches!(
+            &event,
+            CoreEvent::User(UserAction::Switcher(crate::SwitcherAction::Close))
+        );
         match scope(&event) {
             Scope::Account => self.account_event(key, event, out),
             Scope::Machine => self.machine_event(key, event, out),
+        }
+        if self.front == Some(key)
+            && let Some(channel) = self.account(key).and_then(|account| account.app.ui.selected_channel)
+            && (selected_before != Some(channel)
+                || (explicit_selection
+                    && self
+                        .machine
+                        .settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.desktop_tabs.pending_new_tab)))
+        {
+            self.follow_selected_tab(key, channel, out);
+        }
+        if cancels_new_tab {
+            self.cancel_new_tab(key);
         }
     }
 
@@ -912,6 +958,16 @@ impl Client {
         // A key is listed once; `0` is never a key (`AccountKey::from_stored`).
         let mut seen = std::collections::BTreeSet::new();
         stored.accounts.retain(|record| seen.insert(record.key));
+        let valid_accounts: std::collections::BTreeSet<_> =
+            stored.accounts.iter().map(|record| record.key).collect();
+        let mut machine_settings = machine_settings;
+        machine_settings.desktop_tabs.normalize();
+        machine_settings
+            .desktop_tabs
+            .tabs
+            .retain(|tab| valid_accounts.contains(&tab.account));
+        machine_settings.desktop_tabs.normalize();
+        Arc::make_mut(&mut self.machine).settings = Some(machine_settings.clone());
         let past = stored
             .accounts
             .iter()
@@ -1003,6 +1059,17 @@ impl Client {
                 cached_ready,
             });
             self.deliver(key, event, &mut out);
+        }
+        if let Some(active) = self
+            .machine
+            .settings
+            .as_ref()
+            .filter(|settings| settings.desktop_tabs.enabled)
+            .and_then(|settings| settings.desktop_tabs.active)
+        {
+            self.desktop_tab_action(&crate::desktop_tabs::DesktopTabAction::Select(active), &mut out);
+        } else if let Some(front) = self.front {
+            self.activate_account_tab(front, &mut out);
         }
         self.refresh_adding(&mut out);
         self.drop_orphan_link(&mut out);

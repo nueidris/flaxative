@@ -174,6 +174,49 @@ async fn memory_tier_evicts_least_recently_used_beyond_budget() {
     assert!(cache.is_in_memory(&c));
 }
 
+/// `load_shared` gives out the memory tier's own allocation; evicting it takes it out of the
+/// budget and leaves the holder's pixels valid.
+#[tokio::test]
+async fn shared_loads_reuse_the_cached_pixels_while_held() {
+    let server = MockServer::start().await;
+    let image = sample(8, 8); // 256 bytes decoded
+    for route in ["/a.png", "/b.png"] {
+        serve(
+            &server,
+            route,
+            encode(&image, ImageFormat::Png),
+            "image/png",
+            1,
+        )
+        .await;
+    }
+    let dir = TempDir::new("shared");
+    // Room for one decoded image.
+    let cache = cache_on(&server, dir.path(), 300);
+    let (a, b) = (url(&server, "/a.png"), url(&server, "/b.png"));
+
+    let held = cache.load_shared(a.clone()).await.expect("a");
+    let again = cache.load_shared(a.clone()).await.expect("a again");
+    assert!(Arc::ptr_eq(&held, &again), "one allocation");
+
+    cache.load_shared(b.clone()).await.expect("b");
+    assert!(!cache.is_in_memory(&a));
+    assert_eq!(cache.mem_bytes(), 256);
+    assert_eq!(*held, LoadedImage::Still(image.clone()));
+
+    let found = cache.load_shared(a.clone()).await.expect("still held");
+    assert!(Arc::ptr_eq(&held, &found), "no second decode");
+    assert!(cache.is_in_memory(&a));
+    assert_eq!(cache.mem_bytes(), 256);
+
+    let pixels = Arc::downgrade(&held);
+    drop((held, again, found));
+    cache.load_shared(b).await.expect("b from disk");
+    assert!(pixels.upgrade().is_none(), "evicted with no holder");
+    let reloaded = cache.load_shared(a).await.expect("a from disk");
+    assert_eq!(*reloaded, LoadedImage::Still(image));
+}
+
 #[tokio::test]
 async fn webp_is_decoded() {
     let server = MockServer::start().await;

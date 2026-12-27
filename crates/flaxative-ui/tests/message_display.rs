@@ -92,6 +92,7 @@ fn row<'a>(app: &'a App, record: &MessageRecord, grouped: bool) -> flaxative_ui:
         revealed_spoilers: spoilers,
         revealed_attachments: attachments,
         selection: RowSelection::Off,
+        poll: None,
     };
     message_row::view(record, grouped, &ctx).map(|_| ())
 }
@@ -136,6 +137,51 @@ fn author(app: &App) -> String {
 }
 
 #[test]
+fn mention_tint_survives_a_transparent_theme_across_the_row() {
+    use flaxative_ui::{
+        testing::Offscreen,
+        theme::{Skin, Theme},
+    };
+    let sheet = flaxative_core::theme_css::Theme::parse(
+        "[class*='messageMentioned_'] { background: transparent }",
+    )
+    .unwrap();
+    let skin = Skin::new(&sheet, Theme::DARK, iced::Size::new(640.0, 100.0), false).unwrap();
+    let app = app(vec![hello()]);
+    let mut item = record(hello());
+    let mut renderer = Offscreen::tiny_skia().with_theme(skin.theme());
+    let mut draw = |item: &MessageRecord| {
+        renderer.render(row(&app, item, false).map(|_| unreachable!()), (640, 100))
+    };
+    let plain = draw(&item);
+    item.message.mention_everyone = true;
+    let marked = draw(&item);
+    for x in [320, 600] {
+        let before = plain.get_pixel(x, 20);
+        let after = marked.get_pixel(x, 20);
+        assert!(
+            after[0] > before[0] && after[1] > before[1],
+            "{before:?} -> {after:?}"
+        );
+    }
+}
+
+#[test]
+fn cozy_header_shows_local_day_and_explicit_clock() {
+    let mut app = app(vec![hello()]);
+    time_format(&mut app, TimeFormat::TwentyFourHour, TimestampFormat::Auto);
+    let mut harness = Harness::new();
+    for (at, expected) in [
+        ("2026-11-10T09:01:00Z", "Today at 09:01"),
+        ("2026-11-09T17:06:00Z", "Yesterday at 17:06"),
+    ] {
+        let item = record(message(NEW, ADA, at, "hello"));
+        let (placed, _) = laid_out(&mut harness, row(&app, &item, false));
+        find(&placed, expected);
+    }
+}
+
+#[test]
 fn dense_row_has_time_then_name_then_text() {
     let mut app = app(vec![hello()]);
     let name = author(&app);
@@ -144,7 +190,7 @@ fn dense_row_has_time_then_name_then_text() {
 
     // Comfy, for comparison: the name, then the time, on the line above the text.
     let (placed, _) = laid_out(&mut harness, row(&app, &message, false));
-    let (time, who) = (find(&placed, "9:01 AM"), find(&placed, &name));
+    let (time, who) = (find(&placed, "Today at 9:01 AM"), find(&placed, &name));
     assert!(who.x < time.x, "Comfy: the name comes first");
 
     dense(&mut app);
@@ -265,7 +311,7 @@ fn font_size_scales_message_text_only() {
     let mut harness = Harness::new();
 
     let (placed, text_16) = laid_out(&mut harness, row(&app, &text, false));
-    let (name_16, time_16) = (*find(&placed, &name), *find(&placed, "9:01 AM"));
+    let (name_16, time_16) = (*find(&placed, &name), *find(&placed, "Today at 9:01 AM"));
     let code_16 = laid_out(&mut harness, row(&app, &code, true)).1;
 
     appearance(&mut app, AppearanceAction::SetFontSize(24.0));
@@ -275,7 +321,7 @@ fn font_size_scales_message_text_only() {
     assert_eq!(text_24 - text_16, 11.0);
     // The name and the time keep their size.
     assert_eq!(*find(&placed, &name), name_16);
-    assert_eq!(*find(&placed, "9:01 AM"), time_16);
+    assert_eq!(*find(&placed, "Today at 9:01 AM"), time_16);
     // A code block (0.75 em) grows with it.
     let code_24 = laid_out(&mut harness, row(&app, &code, true)).1;
     assert!(code_24 > code_16 + 8.0, "{code_16} → {code_24}");
@@ -322,6 +368,7 @@ fn font_size_scales_message_text_only() {
             autoplay: false,
             render,
             suppress: false,
+            suppress_available: false,
             videos: None,
             spoilers: Default::default(),
         };

@@ -8,7 +8,7 @@ use super::{Message, section};
 use crate::Element;
 
 /// New string (Settings spec §14): the placeholder's one line of text.
-pub const TEXT: &str = "Not available in Flaxative yet.";
+pub const TEXT: &str = flaxative_core::product_text!("Not available in ", " yet.");
 
 /// Draws the placeholder for `section_label` of `tab`, or for the settings of `tab` outside
 /// its sections when there is none. `owner` is the sub-project that builds it; the model

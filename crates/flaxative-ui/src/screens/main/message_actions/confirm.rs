@@ -37,6 +37,14 @@
 //! (`TransferOwnershipModal.tsx`'s strings) and the title of a refused transfer's alert,
 //! "Failed to transfer ownership" (`GroupOwnershipTransferFailedModal.tsx`).
 //!
+//! The token warning (fluxerapp/fluxer#4879) says that the text has a token, never which: the
+//! text itself is not shown. Its wording is this client's.
+//!
+//! "End poll now?" (`PollCommands.tsx`) shows neither the message nor the tip.
+//!
+//! "Override mention preference?" (`ChannelReplyBar.tsx`) asks before a reply goes against what
+//! its author prefers; it sends nothing.
+//!
 //! [`model`] is the testable half; [`over`] draws the modal over the screen: a 27.5 rem card
 //! on a dimmed backdrop, the title, the question, the preview, the tip, then Cancel and the
 //! primary button. Cancel, Escape and a click on the backdrop close it.
@@ -46,25 +54,27 @@ use flaxative_core::admin::{
     AdminAction, BanListAction, ChannelAdminAction, InviteListAction, MemberAction, RoleAction,
     bans, channel as admin_channel, guild as admin_guild, invites, members,
 };
-use flaxative_core::chat::{Confirm, RelationshipConfirm};
+use flaxative_core::chat::{Confirm, RelationshipConfirm, held_forward_is_current};
 use flaxative_core::social::{
     ConfirmRule, confirm_accept, confirm_rule, confirm_text, friend_name,
 };
+use flaxative_core::theme_css::{Part, States};
 use flaxative_core::{App, UserAction};
 use fluxer_proto::Snowflake;
 use iced::widget::text::LineHeight;
 use iced::widget::{
     Column, column, container, mouse_area, opaque, rich_text, row, space, span, stack, text,
 };
-use iced::{Color, Fill, Padding, Pixels, border};
+use iced::{Fill, Padding, Pixels, border};
 
 use super::State;
 use crate::Element;
 use crate::screens::main::announcements::publish;
 use crate::screens::main::screenshare::picker::on_escape;
 use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_SEMIBOLD};
-use crate::theme::{Theme, palette};
-use crate::widgets::button;
+use crate::theme::{Theme, palette, skin};
+use crate::widgets::glass::OnGlass as _;
+use crate::widgets::{button, modal};
 
 /// `.root.small { width: 27.5rem }`.
 pub const WIDTH: f32 = 440.0;
@@ -87,8 +97,6 @@ const TIP_SIZE: f32 = 13.0;
 const PREVIEW_MAX_HEIGHT: f32 = 220.0;
 const PREVIEW_RADIUS: f32 = 6.0;
 const PREVIEW_PADDING_Y: f32 = 8.0;
-/// `.backdropCentered { background: rgba(0, 0, 0, 0.35) }` (its blur is left out).
-pub(crate) const BACKDROP: Color = palette::BACKDROP;
 
 /// `PRO_TIP_LABEL_DESCRIPTOR`.
 pub const SHIFT_TIP_LABEL: &str = "Pro tip:";
@@ -113,8 +121,14 @@ pub enum Kind {
     SuppressEmbeds,
     /// This view's own.
     RemoveAllReactions,
+    /// What is about to be sent has a Fluxer token.
+    AuthToken,
+    /// The reply goes against its author's mention preference.
+    ReplyMention,
     /// "Publish this message?" (Text chat 40).
     Crosspost,
+    /// "End poll now?".
+    EndPoll,
     /// A relationship action (Daily use 15).
     Relationship(RelationshipConfirm),
     /// "Open DM" with a blocked user.
@@ -215,7 +229,13 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
                 channel_id,
                 message_id,
             } => (Kind::Crosspost, *channel_id, *message_id),
-            Confirm::Relationship { .. }
+            Confirm::EndPoll {
+                channel_id,
+                message_id,
+            } => (Kind::EndPoll, *channel_id, *message_id),
+            Confirm::AuthToken(_)
+            | Confirm::ReplyMention { .. }
+            | Confirm::Relationship { .. }
             | Confirm::OpenBlockedDm { .. }
             | Confirm::CloseDm { .. }
             | Confirm::DeleteAttachment { .. } => return daily_use(app, confirm),
@@ -285,6 +305,14 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
             false,
             true,
         ),
+        // `PollCommands.tsx:294-307`.
+        Kind::EndPoll => (
+            "End poll now?",
+            "Voting stops right away and everyone sees the final results.",
+            "End poll",
+            false,
+            false,
+        ),
         Kind::RemoveAllReactions => (
             "Remove all reactions",
             "Clear every reaction from this message?",
@@ -292,7 +320,9 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
             true,
             false,
         ),
-        Kind::Relationship(_)
+        Kind::AuthToken
+        | Kind::ReplyMention
+        | Kind::Relationship(_)
         | Kind::OpenBlockedDm
         | Kind::CloseDm
         | Kind::DeleteAttachment
@@ -318,7 +348,7 @@ pub fn model(app: &App, state: &State) -> Option<ConfirmModel> {
         primary: primary.to_owned(),
         danger,
         shift_tip,
-        preview: kind != Kind::SuppressEmbeds,
+        preview: !matches!(kind, Kind::SuppressEmbeds | Kind::EndPoll),
         alert: false,
         waiting: false,
     })
@@ -465,6 +495,8 @@ fn admin_error(app: &App) -> Option<ConfirmModel> {
 /// What accepts a daily-use confirm: the action re-sent confirmed.
 fn daily_accept(confirm: &Confirm) -> Option<UserAction> {
     match confirm {
+        Confirm::AuthToken(_) => Some(UserAction::ConfirmAuthToken),
+        Confirm::ReplyMention { .. } => Some(UserAction::ConfirmReplyMention),
         Confirm::Relationship { .. } => confirm_accept(confirm, false),
         Confirm::CloseDm { channel_id } => Some(UserAction::CloseDm {
             channel_id: *channel_id,
@@ -609,6 +641,38 @@ fn daily_use(app: &App, confirm: &Confirm) -> Option<ConfirmModel> {
         })
     };
     match confirm {
+        Confirm::AuthToken(_) => plain(
+            Kind::AuthToken,
+            TOKEN_WARNING_TITLE.to_owned(),
+            TOKEN_WARNING_BODY.to_owned(),
+            SEND_ANYWAY.to_owned(),
+            true,
+            false,
+        ),
+        Confirm::ReplyMention {
+            channel_id,
+            mention,
+            ..
+        } => {
+            let name = flaxative_core::selectors::composer(app, *channel_id)
+                .reply?
+                .author_name;
+            let body = if *mention {
+                format!("{name} prefers replies without an @mention. Send with the mention anyway?")
+            } else {
+                format!(
+                    "{name} prefers to be @mentioned on replies. Send without the mention anyway?"
+                )
+            };
+            plain(
+                Kind::ReplyMention,
+                OVERRIDE_MENTION_PREFERENCE.to_owned(),
+                body,
+                IGNORE_PREFERENCE.to_owned(),
+                false,
+                false,
+            )
+        }
         Confirm::Relationship { action: asked, .. } => {
             let text = confirm_text(app, confirm)?;
             let accept = confirm_accept(confirm, false)?;
@@ -692,6 +756,13 @@ pub const CLOSE_DM: &str = "Close DM";
 pub const OPEN_DM: &str = "Open DM";
 pub const DELETE_ATTACHMENT: &str = "Delete attachment";
 
+pub const TOKEN_WARNING_TITLE: &str = "This looks like a Fluxer token";
+pub const TOKEN_WARNING_BODY: &str = "What you are sending seems to contain a login, bot or app access token. Anyone who sees it may be able to take over the account or bot it belongs to. Only send it if you are sure.";
+pub const SEND_ANYWAY: &str = "Send anyway";
+
+pub const OVERRIDE_MENTION_PREFERENCE: &str = "Override mention preference?";
+pub const IGNORE_PREFERENCE: &str = "Ignore preference";
+
 /// Applies `message` to the open confirm and says what the store is told.
 pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction> {
     let Some(shown) = model(app, state) else {
@@ -720,7 +791,14 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
         return match message {
             Message::Preview => Vec::new(),
             Message::Cancel => vec![UserAction::CloseConfirm],
-            Message::Confirm => vec![accept],
+            Message::Confirm => {
+                // The forward modal waited under the token warning. It stays when the message
+                // changed meanwhile: nothing is sent then.
+                if held_forward_is_current(app) {
+                    state.forward = None;
+                }
+                vec![accept]
+            }
         };
     }
     let Some((channel_id, message_id)) = shown.message else {
@@ -769,8 +847,15 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
                 message_id,
                 confirmed: true,
             },
+            Kind::EndPoll => UserAction::EndPoll {
+                channel_id,
+                message_id,
+                confirmed: true,
+            },
             // Answered by `accept` above.
-            Kind::Relationship(_)
+            Kind::AuthToken
+            | Kind::ReplyMention
+            | Kind::Relationship(_)
             | Kind::OpenBlockedDm
             | Kind::CloseDm
             | Kind::DeleteAttachment
@@ -836,15 +921,8 @@ pub fn over<'a, M: Clone + 'a>(
 pub(crate) fn backdrop_over<'a, M: Clone + 'a>(card: Element<'a, M>, close: M) -> Element<'a, M> {
     stack![
         opaque(
-            mouse_area(
-                container(space().width(Fill).height(Fill)).style(|_: &Theme| {
-                    container::Style {
-                        background: Some(BACKDROP.into()),
-                        ..container::Style::default()
-                    }
-                })
-            )
-            .on_press(close)
+            mouse_area(container(space().width(Fill).height(Fill)).style(modal::backdrop_style))
+                .on_press(close)
         ),
         container(opaque(card)).center(Fill),
     ]
@@ -854,14 +932,15 @@ pub(crate) fn backdrop_over<'a, M: Clone + 'a>(card: Element<'a, M>, close: M) -
 /// `.root`: `--background-secondary` with a `--background-header-secondary` border.
 pub(crate) fn card_style(theme: &Theme) -> container::Style {
     let colors = theme.colors();
-    container::Style {
+    let native = container::Style {
         background: Some(colors.background_secondary.into()),
         text_color: Some(colors.text_primary),
         border: border::rounded(RADIUS)
             .width(1)
             .color(colors.background_header_secondary),
         ..container::Style::default()
-    }
+    };
+    skin::dressed(theme, Part::Modal, States::NONE, native)
 }
 
 /// The modal's title (`.headerText h3`).
@@ -975,7 +1054,7 @@ pub fn view<'a>(
     ])
     .width(WIDTH)
     .style(card_style)
-    .into()
+    .on_glass(Part::Modal, RADIUS)
 }
 
 /// The tip in `--text-primary-muted`.

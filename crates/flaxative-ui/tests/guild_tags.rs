@@ -94,6 +94,7 @@ fn row<'a>(app: &'a App, record: &MessageRecord) -> flaxative_ui::Element<'a, ()
         revealed_spoilers: spoilers,
         revealed_attachments: attachments,
         selection: RowSelection::Off,
+        poll: None,
     };
     message_row::view(record, false, &ctx).map(|_| ())
 }
@@ -161,7 +162,7 @@ fn the_cozy_header_puts_the_chip_after_the_name_before_the_time() {
     let mut harness = Harness::new();
     let (placed, chips, height) = laid_out(&mut harness, row(&app, &record(hello())));
     let who = find(&placed, &name);
-    let time = find(&placed, "9:01 AM");
+    let time = find(&placed, "Today at 9:01 AM");
     let [chip] = chips.as_slice() else {
         panic!("one chip: {chips:?}");
     };

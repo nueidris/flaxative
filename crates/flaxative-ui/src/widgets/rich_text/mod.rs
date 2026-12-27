@@ -32,6 +32,7 @@ pub mod highlight;
 use std::collections::BTreeSet;
 
 use flaxative_core::selectors::settings_pages;
+use flaxative_core::theme_css::Part;
 use flaxative_core::time::TimeSettings;
 use fluxer_markdown_parser::ast::EmojiKind;
 use fluxer_markdown_parser::{MarkdownParser, Node, ParserFlags};
@@ -46,7 +47,7 @@ use url::Url;
 pub use self::ast_to_spans::{Block, STRIKETHROUGH_DIM, SpanModel, blocks, list_marker, spans};
 pub use self::code_block::{code_block, code_block_selectable};
 use crate::theme::fonts::{FONT_MONO, FONT_SANS};
-use crate::theme::tokens::DARK;
+use crate::theme::skin::surface;
 use crate::theme::{TEXT_WRAPPING, Theme, Tokens};
 use crate::widgets::emoji::{self, BASELINE_SHIFT, EmojiImages, EmojiRef, INLINE_SIZE, JUMBO_SIZE};
 use crate::widgets::emoji_text;
@@ -736,7 +737,7 @@ impl Metrics {
     fn message(font_size: f32) -> Self {
         Self {
             size: font_size,
-            line_height: DARK.layout.message_line_height * font_size / TEXT_SIZE,
+            line_height: crate::theme::view_message_line() * font_size / TEXT_SIZE,
         }
     }
 }
@@ -804,22 +805,28 @@ fn view_block<'a>(block: Block, draw: Draw<'_>, next: &mut usize) -> Element<'a,
                 None => block,
             }
         }
-        Block::Quote(inner) => row![
-            container(iced::widget::Space::new())
-                .width(QUOTE_BAR)
-                .height(Length::Fill)
-                .style(|theme: &Theme| container::Style {
-                    background: Some(theme.colors().interactive_muted.into()),
-                    border: border::rounded(QUOTE_BAR),
-                    ..container::Style::default()
-                }),
-            container(view_blocks(inner, draw, next))
-                .padding([4, 0])
-                .width(Length::Fill),
-        ]
-        .spacing(QUOTE_GAP)
-        .height(Length::Shrink)
-        .into(),
+        Block::Quote(inner) => {
+            let quote = row![
+                container(iced::widget::Space::new())
+                    .width(QUOTE_BAR)
+                    .height(Length::Fill)
+                    .style(surface(Part::BlockquoteBar, |theme: &Theme| {
+                        container::Style {
+                            background: Some(theme.colors().interactive_muted.into()),
+                            border: border::rounded(QUOTE_BAR),
+                            ..container::Style::default()
+                        }
+                    })),
+                container(view_blocks(inner, draw, next))
+                    .padding([4, 0])
+                    .width(Length::Fill),
+            ]
+            .spacing(QUOTE_GAP)
+            .height(Length::Shrink);
+            container(quote)
+                .style(surface(Part::Blockquote, |_| container::Style::default()))
+                .into()
+        }
         // `.markup ul, ol`: 0.25rem above, the items 0.25rem apart; the marker outside the
         // text, in a 1.25rem margin (`calc(0.65em + digits × 0.6em)` for numbers).
         Block::List {

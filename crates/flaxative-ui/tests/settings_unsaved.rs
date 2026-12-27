@@ -17,6 +17,7 @@ use flaxative_core::{ApiRequest, App, SettingsTab, UserAction};
 use flaxative_ui::screens::entity_settings::bar::{COLOR_FADE, FLASH_DURATION};
 use flaxative_ui::screens::settings::{self, Message, Outcome};
 use flaxative_ui::theme::Theme;
+use flaxative_ui::widgets::settings_shell::{PAGE_ID, SIDEBAR_ID};
 use flaxative_ui::{Local, UiMessage};
 use fluxer_proto::UserPatch;
 use iced::{Event, Point, Rectangle, mouse, window};
@@ -86,16 +87,18 @@ fn header_is_the_bar_when_dirty() {
     let mut harness = Harness::new();
     let mut frame = harness.frame(settings::view(&app));
     let placed = harness.placed(&mut frame);
+    let page = harness.containers(&mut frame, PAGE_ID)[0];
+    let header_contains =
+        |bounds: Rectangle| page.contains(bounds.center()) && bounds.y < page.y + 60.0;
     for label in [UNSAVED, RESET, SAVE] {
         let bounds = bounds_of(&placed, label);
         // In the header, at the right of the navigation.
-        assert!(bounds.y < 60.0, "{label} at {bounds:?}");
-        assert!(bounds.x > 252.0, "{label} at {bounds:?}");
+        assert!(header_contains(bounds), "{label} at {bounds:?}");
     }
     // The bar takes the title's place.
     let header_title = placed
         .iter()
-        .any(|(text, bounds)| text == TITLE && bounds.y < 60.0 && bounds.x > 252.0);
+        .any(|(text, bounds)| text == TITLE && header_contains(*bounds));
     assert!(!header_title, "{placed:?}");
 }
 
@@ -171,7 +174,8 @@ fn flash_on_new_count_only() {
     let danger = colors.status_danger.into_rgba8();
     let normal = colors.background_primary.into_rgba8();
     // Inside the header, right of the navigation, above the bar's text.
-    let probe = (700, 4);
+    // The 900x600 test shell centers its 574 px card, beginning at y=13.
+    let probe = (700, 20);
     let redraw = |at: Instant| Event::Window(window::Event::RedrawRequested(at));
     let colour_at = |harness: &mut Harness, frame: &headless::Frame<'_, Message>| {
         let pixels = harness.draw(frame, Point::ORIGIN, "settings_unsaved_flash");
@@ -212,9 +216,10 @@ fn tab_click_and_close_still_emit() {
     let mut frame = harness.frame(settings::view(&app));
     let placed = harness.placed(&mut frame);
     // A tab of the navigation (left of the page).
+    let sidebar = harness.containers(&mut frame, SIDEBAR_ID)[0];
     let appearance = placed
         .iter()
-        .find(|(text, bounds)| text == "Appearance" && bounds.x < 252.0)
+        .find(|(text, bounds)| text == "Appearance" && sidebar.contains(bounds.center()))
         .map(|(_, bounds)| *bounds)
         .expect("the Appearance tab");
     assert_eq!(

@@ -846,6 +846,20 @@ pub fn muted_until(app: &App, target: MuteTarget) -> Option<MuteState> {
     }
 }
 
+/// Whether a guild channel is muted directly or by its category, without treating a
+/// whole-guild mute as a hidden channel. Favorites' synced `hide_muted_channels` uses this
+/// same notification-state resolver as the channel sidebar.
+#[must_use]
+pub fn is_category_or_channel_muted(app: &App, channel: Snowflake) -> bool {
+    let Some(record) = app.channels.by_id.get(&channel) else {
+        return false;
+    };
+    muted_until(app, MuteTarget::Channel(channel)).is_some()
+        || record.parent_id.is_some_and(|parent| {
+            parent != channel && muted_until(app, MuteTarget::Category(parent)).is_some()
+        })
+}
+
 /// An explicit level: not INHERIT or NULL (`isExplicitNotificationLevel`).
 fn explicit(level: MessageNotifications) -> Option<MessageNotifications> {
     match level {

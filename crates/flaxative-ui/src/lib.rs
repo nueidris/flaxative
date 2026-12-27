@@ -25,6 +25,7 @@ pub mod screens;
 pub mod shell;
 pub mod testing;
 pub mod theme;
+pub mod user_theme;
 pub mod widgets;
 
 pub use account_ui::AccountUi;

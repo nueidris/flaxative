@@ -1035,7 +1035,7 @@ fn scope_artwork<'a>(
                     .width(size)
                     .height(size)
                     .content_fit(ContentFit::Cover)
-                    .border_radius(size / 2.0)
+                    .border_radius(crate::theme::view_corner(size / 2.0))
                     .into();
             }
             return container(
@@ -1247,13 +1247,9 @@ pub fn dialog_over<'a, M: Clone + 'a>(
     } else {
         return screen;
     };
-    let backdrop = iced::widget::mouse_area(container(space()).width(Fill).height(Fill).style(
-        |_: &Theme| container::Style {
-            background: Some(palette::BACKDROP.into()),
-            ..container::Style::default()
-        },
-    ))
-    .on_press(wrap(dismiss));
+    let backdrop = container(space()).width(Fill).height(Fill);
+    let backdrop = iced::widget::mouse_area(backdrop.style(crate::widgets::modal::backdrop_style))
+        .on_press(wrap(dismiss));
     let dialog = iced::widget::opaque(dialog.map(wrap));
     stack![screen, backdrop, container(dialog).center(Fill)].into()
 }

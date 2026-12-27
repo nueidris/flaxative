@@ -179,6 +179,7 @@ pub struct List<'a, Id, M> {
     width: Length,
     height: Length,
     on_scroll: Option<Box<dyn Fn(scrollable::Viewport) -> M + 'a>>,
+    fade_idle_scrollbar: bool,
 }
 
 /// The rows in a scrollable that fills its space; a row dropped somewhere publishes
@@ -207,6 +208,7 @@ impl<'a, Id, M> List<'a, Id, M> {
             width: Length::Fill,
             height: Length::Fill,
             on_scroll: None,
+            fade_idle_scrollbar: false,
         }
     }
 
@@ -214,6 +216,13 @@ impl<'a, Id, M> List<'a, Id, M> {
     #[must_use]
     pub fn on_scroll(mut self, on_scroll: impl Fn(scrollable::Viewport) -> M + 'a) -> Self {
         self.on_scroll = Some(Box::new(on_scroll));
+        self
+    }
+
+    /// Use the shared fading list scrollbar, without changing scroll or drag behavior.
+    #[must_use]
+    pub fn fade_idle_scrollbar(mut self) -> Self {
+        self.fade_idle_scrollbar = true;
         self
     }
 
@@ -287,6 +296,9 @@ where
         let mut content = scrollable(Element::new(rows))
             .width(list.width)
             .height(list.height);
+        if list.fade_idle_scrollbar {
+            content = content.style(crate::theme::palette::scrollable::fade_idle);
+        }
         if let Some(on_scroll) = list.on_scroll {
             content = content.on_scroll(on_scroll);
         }
@@ -1108,7 +1120,7 @@ where
             renderer.fill_quad(
                 Quad {
                     bounds: *bounds,
-                    border: Border::default().rounded(ROW_RADIUS),
+                    border: Border::default().rounded(theme.corner(ROW_RADIUS)),
                     ..Quad::default()
                 },
                 colors.background_modifier_hover,
@@ -1163,7 +1175,7 @@ where
             renderer.fill_quad(
                 Quad {
                     bounds: ghost,
-                    border: Border::default().rounded(ROW_RADIUS),
+                    border: Border::default().rounded(theme.corner(ROW_RADIUS)),
                     ..Quad::default()
                 },
                 colors.background_tertiary,

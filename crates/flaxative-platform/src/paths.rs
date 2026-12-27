@@ -60,6 +60,12 @@ impl Paths {
         self.data_dir.join("natural-voice")
     }
 
+    /// Where the user's own CSS theme is kept ([`crate::ThemeFiles`]): `config_dir/themes`.
+    #[must_use]
+    pub fn themes_dir(&self) -> PathBuf {
+        self.config_dir.join("themes")
+    }
+
     /// Everything under one directory (`root/config`, `root/data`, `root/cache`,
     /// `root/logs`): for tests and portable installs.
     #[must_use]

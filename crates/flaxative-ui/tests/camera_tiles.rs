@@ -481,14 +481,22 @@ fn set_shown_empty_when_call_view_hidden() {
     );
     assert!(state.report_cameras(told.clone()).is_some());
 
-    // The compact call over the chat keeps its avatars: no camera is shown.
-    state.chat_open = true;
+    // Opening the server voice chat on the right keeps the same live camera stage.
+    state.server_voice_chat_open = true;
+    assert!(call::on_screen(&app, &state));
+    assert!(call::hide_cameras(&mut state, &app).is_none());
+    // The same camera set was already reported: no duplicate notification.
+    assert!(published(&app, &media, &state, Size::new(1280.0, 720.0)).is_empty());
+    assert_eq!(state.cameras_shown(), told.as_slice());
+    // With the report invalidated, the right-chat stage still redraws and reports it.
+    assert!(state.report_cameras(Vec::new()).is_some());
     assert_eq!(
-        set_shown(call::hide_cameras(&mut state, &app)),
-        Some(Vec::new())
+        shown_sets(&published(&app, &media, &state, Size::new(1280.0, 720.0))),
+        [set(&[ADAS])]
     );
-    state.chat_open = false;
-    assert!(state.report_cameras(told).is_some());
+    assert!(state.report_cameras(told.clone()).is_some());
+    state.server_voice_chat_open = false;
+    assert!(state.report_cameras(told).is_none(), "shown set is preserved");
 
     // Another channel selected.
     user(&mut app, UserAction::SelectChannel(GENERAL));

@@ -40,6 +40,8 @@ pub enum VideoKey {
     /// The capture device selected in the share picker's Devices tab, before it is streamed
     /// (capture card spec §3). Never published to the room.
     DevicePreview,
+    /// The video a CSS theme shows behind the client.
+    Wallpaper,
 }
 
 type Entry = Option<Arc<(u64, VideoFrame)>>;
@@ -223,6 +225,7 @@ mod tests {
             VideoKey::LocalCapture,
             VideoKey::LocalCamera,
             VideoKey::DevicePreview,
+            VideoKey::Wallpaper,
         ];
         for (n, key) in keys.iter().enumerate() {
             bus.publish(key.clone(), frame(n as u8));

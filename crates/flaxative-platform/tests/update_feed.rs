@@ -201,9 +201,9 @@ async fn a_manifest_for_another_channel_is_a_manifest_error() {
 }
 
 #[test]
-fn feed_base_is_the_update_feed_release() {
-    let base = Url::parse(flaxative_platform::update::FEED_BASE).expect("FEED_BASE is a URL");
-    assert_eq!(base.scheme(), "https");
-    assert_eq!(base.host_str(), Some("git.forked.io"));
-    assert!(base.path().ends_with("/releases/download/update-feed"));
+fn feed_base_is_the_disabled_aurora_sentinel() {
+    assert_eq!(
+        flaxative_platform::update::FEED_BASE,
+        "http://127.0.0.1:0/updates-unconfigured"
+    );
 }

@@ -303,6 +303,7 @@ impl SettingsTab {
                 section!("theme", "Theme", 7),
                 section!("hdr", "High dynamic range", 7),
                 section!("app-zoom-level", "App zoom level", 7),
+                section!("app-font", "App font", 7),
                 section!("messages", "Messages", 7),
                 section!("chat-font-scaling", "Chat font scaling", 7),
                 // Partly built (Advanced's rows); its typing indicators are 20's (row 15).

@@ -409,7 +409,11 @@ fn panel_items(rows: &mut Rows<'_>, panel: &Panel) {
                 advanced::EXPERIMENTAL,
                 Some(advanced::EXPERIMENTAL_DESCRIPTION),
             )
-            .row(advanced::E2EE_LABEL, Some(advanced::E2EE_DESCRIPTION));
+            .row(advanced::E2EE_LABEL, Some(advanced::E2EE_DESCRIPTION))
+            .row(
+                advanced::LOCATION_TABS_LABEL,
+                Some(advanced::LOCATION_TABS_DESCRIPTION),
+            );
         }
         Panel::AdvancedRows(advanced::RowsSection::Appearance(_)) => {
             rows.heading(advanced::APPEARANCE, None)
@@ -423,6 +427,13 @@ fn panel_items(rows: &mut Rows<'_>, panel: &Panel) {
                 )
                 .row(advanced::REQUIRE_DOUBLE_CLICK, None)
                 .row(advanced::CONFIRM_BEFORE_JOINING, None);
+        }
+        Panel::AdvancedRows(advanced::RowsSection::Accessibility { .. }) => {
+            rows.heading(advanced::ACCESSIBILITY, None).with(
+                advanced::SMOOTH_SCROLLING,
+                Some(advanced::SMOOTH_SCROLLING_DESCRIPTION),
+                ["scroll animation", "mouse wheel", "scrolling", "motion"],
+            );
         }
         Panel::AdvancedRows(advanced::RowsSection::Developer { .. }) => {
             rows.heading(advanced::DEVELOPER, None).row(
@@ -499,6 +510,7 @@ fn panel_items(rows: &mut Rows<'_>, panel: &Panel) {
         }
         Panel::Keybinds(model) => {
             let mut section = rows.heading(keybinds::CUSTOM_TITLE, Some(keybinds::CUSTOM_SUBTITLE));
+            section.row(keybinds::DISABLE_BUILTINS, None);
             for keybind in &model.rows {
                 section.row(keybind.label, None);
             }
@@ -543,6 +555,19 @@ fn appearance_items(rows: &mut Rows<'_>, panel: &appearance::AppearancePanel) {
         AppearancePanel::Zoom { .. } => {
             rows.heading(appearance::APP_ZOOM_LEVEL, None);
         }
+        AppearancePanel::AppFont { .. } => {
+            rows.heading(appearance::APP_FONT, None).with(
+                appearance::USE_SYSTEM_FONT,
+                Some(appearance::USE_SYSTEM_FONT_DESCRIPTION),
+                [
+                    "typeface",
+                    "system font",
+                    "Fluxer Sans",
+                    "Segoe UI",
+                    "San Francisco",
+                ],
+            );
+        }
         AppearancePanel::Messages(page) => {
             rows.heading(appearance::MESSAGES, None)
                 .row(appearance::CHAT_FONT_SIZE, None)
@@ -555,9 +580,21 @@ fn appearance_items(rows: &mut Rows<'_>, panel: &appearance::AppearancePanel) {
                     None,
                 );
         }
+        AppearancePanel::Interface { .. } => {
+            let mut section = rows.heading(appearance::TYPING_INDICATORS, None);
+            for (_, label, description) in appearance::TYPING_OPTIONS {
+                section.row(label, description);
+            }
+        }
         AppearancePanel::ChannelList { .. } => {
             rows.heading(appearance::CHANNEL_LIST, None)
                 .row(appearance::SHOW_FADED_UNREAD, None);
+        }
+        AppearancePanel::ActiveNow { .. } => {
+            rows.heading(appearance::ACTIVE_NOW, None).row(
+                appearance::SHOW_ACTIVE_NOW,
+                Some(appearance::SHOW_ACTIVE_NOW_DESCRIPTION),
+            );
         }
         AppearancePanel::Window { .. } => {
             rows.heading(appearance::WINDOW, None).with(
@@ -596,6 +633,9 @@ fn notification_items(rows: &mut Rows<'_>, model: &notifications::NotificationsM
         NotificationsModel::Sounds(sounds) => {
             let mut section = rows.heading(sounds.title, None);
             section
+                .row(sounds.sound_pack_label, None)
+                .row(sounds.sound_pack_preview_label, None)
+                .row(sounds.sound_pack_reset_label, None)
                 .row(sounds.master_label, Some(sounds.master_description))
                 .row(sounds.disable_all.label, sounds.disable_all.description);
             // The common sounds; the others are behind "Show more sound effects".
@@ -672,7 +712,10 @@ fn voice_items(rows: &mut Rows<'_>, model: &voice_video::VoiceVideoModel) {
         }
         section
             .row(processing::NOISE_SUPPRESSION, None)
-            .row(processing::ECHO_CANCELLATION, None)
+            .row(
+                processing::ECHO_CANCELLATION,
+                Some(processing::ECHO_CANCELLATION_UNAVAILABLE),
+            )
             .row(
                 processing::STEREO_MICROPHONE,
                 Some(processing::STEREO_MICROPHONE_DESCRIPTION),
@@ -1266,20 +1309,6 @@ pub fn field<'a>(state: &State) -> Element<'a, super::Message> {
             },
         })
         .style(field_style);
-    let glass = container(
-        svg(icons::svg(IconName::MagnifyingGlass))
-            .width(GLASS)
-            .height(GLASS)
-            .style(|theme: &Theme, _| svg::Style {
-                color: Some(theme.colors().text_tertiary),
-            }),
-    )
-    .padding(Padding {
-        left: GLASS_LEFT,
-        ..Padding::ZERO
-    })
-    .height(Fill)
-    .center_y(Fill);
     let clear = clearable.then(|| {
         container(
             row![
@@ -1314,12 +1343,51 @@ pub fn field<'a>(state: &State) -> Element<'a, super::Message> {
         .height(Fill)
         .center_y(Fill)
     });
-    container(stack![input, glass].push(clear))
+    container(stack![input, glass()].push(clear))
         .padding(Padding {
             bottom: FIELD_MARGIN_BOTTOM,
             ..Padding::ZERO
         })
         .into()
+}
+
+/// A search field that filters its own page, in the look of [`field`].
+pub(super) fn page_field<'a, M: Clone + 'a>(
+    placeholder: &str,
+    value: &str,
+    on_input: impl Fn(String) -> M + 'a,
+) -> Element<'a, M> {
+    let input = text_input(placeholder, value)
+        .on_input(on_input)
+        .size(FIELD_TEXT_SIZE)
+        .line_height(Pixels(FIELD_LINE_HEIGHT))
+        .padding(Padding {
+            top: FIELD_PADDING_Y,
+            bottom: FIELD_PADDING_Y,
+            left: FIELD_PADDING_LEFT,
+            right: FIELD_PADDING_RIGHT,
+        })
+        .style(field_style);
+    stack![input, glass()].into()
+}
+
+/// A search field's glass, over its left padding.
+fn glass<'a, M: 'a>() -> Element<'a, M> {
+    container(
+        svg(icons::svg(IconName::MagnifyingGlass))
+            .width(GLASS)
+            .height(GLASS)
+            .style(|theme: &Theme, _| svg::Style {
+                color: Some(theme.colors().text_tertiary),
+            }),
+    )
+    .padding(Padding {
+        left: GLASS_LEFT,
+        ..Padding::ZERO
+    })
+    .height(Fill)
+    .center_y(Fill)
+    .into()
 }
 
 /// `.searchInput`: `--settings-surface-background` with `--settings-border-color`, the

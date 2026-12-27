@@ -1,6 +1,6 @@
 //! `SyncedPreferences.accessibility` (top-level field 1): the `AccessibilitySettings` message
 //! of `packages/schema/proto/fluxer/user/preferences/v1/accessibility.proto` (upstream sync at
-//! 45cc79a94). The message has about seventy members; this client owns nineteen of them and
+//! 45cc79a94). The message has about seventy members; this client owns twenty of them and
 //! must never clobber the rest, so [`AccessibilityPrefs`] keeps the bytes it was decoded from
 //! and rewrites only the members whose value changed, in place, copying every other member
 //! (known to this client or not) byte for byte. `encode(decode(x)) == x`.
@@ -18,6 +18,7 @@
 //! | 10 | `message_group_spacing` | `optional double` | `I64` |
 //! | 12 | `font_size` | `optional double` | `I64` |
 //! | 13 | `show_user_avatars_in_compact_mode` | `optional bool` | `VARINT` |
+//! | 32 | `channel_typing_indicator_mode` | `ChannelTypingIndicatorMode` (enum) | `VARINT` |
 //! | 44 | `voice_channel_join_requires_double_click` | `optional bool` | `VARINT` |
 //! | 48 | `dm_message_preview_mode` | `DmMessagePreviewMode` (enum) | `VARINT` |
 //! | 49 | `enable_tts_command` | `optional bool` | `VARINT` |
@@ -48,11 +49,75 @@ use super::wire::{self, I64, VARINT, WireValue, put_varint};
 const AUTO_SEND_KLIPY_GIFS: u32 = 20;
 
 /// The members owned, in field-number order.
-const OWNED: [u32; 19] = [
-    1, 2, 5, 6, 10, 12, 13, 44, 48, 49, 50, 51, 53, 56, 57, 60, 62, 63, 68,
+const OWNED: [u32; 20] = [
+    1, 2, 5, 6, 10, 12, 13, 32, 44, 48, 49, 50, 51, 53, 56, 57, 60, 62, 63, 68,
 ];
 /// The index of `dm_message_preview_mode` in [`OWNED`].
-const DM_INDEX: usize = 8;
+const DM_INDEX: usize = 9;
+
+/// Canonical `ChannelTypingIndicatorMode`, field 32 of accessibility.proto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChannelTypingIndicatorMode {
+    #[default]
+    Unspecified,
+    Avatars,
+    IndicatorOnly,
+    Hidden,
+    /// Preserve future enum values when another setting is written.
+    Unknown(i32),
+}
+
+impl ChannelTypingIndicatorMode {
+    #[must_use]
+    pub const fn from_wire(value: i32) -> Self {
+        match value {
+            0 => Self::Unspecified,
+            1 => Self::Avatars,
+            2 => Self::IndicatorOnly,
+            3 => Self::Hidden,
+            other => Self::Unknown(other),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_wire(self) -> i32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Avatars => 1,
+            Self::IndicatorOnly => 2,
+            Self::Hidden => 3,
+            Self::Unknown(other) => other,
+        }
+    }
+
+    /// Canonical default is avatars; an unknown mode must not expose avatars.
+    #[must_use]
+    pub const fn value(self) -> ChannelTypingMode {
+        match self {
+            Self::Unspecified | Self::Avatars => ChannelTypingMode::Avatars,
+            Self::IndicatorOnly | Self::Unknown(_) => ChannelTypingMode::IndicatorOnly,
+            Self::Hidden => ChannelTypingMode::Hidden,
+        }
+    }
+}
+
+/// The three choices the client can present and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChannelTypingMode {
+    Avatars,
+    IndicatorOnly,
+    Hidden,
+}
+
+impl From<ChannelTypingMode> for ChannelTypingIndicatorMode {
+    fn from(value: ChannelTypingMode) -> Self {
+        match value {
+            ChannelTypingMode::Avatars => Self::Avatars,
+            ChannelTypingMode::IndicatorOnly => Self::IndicatorOnly,
+            ChannelTypingMode::Hidden => Self::Hidden,
+        }
+    }
+}
 
 /// `DmMessagePreviewMode` as it is on the wire (`accessibility.proto`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -139,6 +204,8 @@ pub struct AccessibilityValues {
     pub font_size: f64,
     /// Show avatars in the dense layout. Default off.
     pub show_user_avatars_in_compact_mode: bool,
+    /// Channel list typing indicators. Default avatars + dots.
+    pub channel_typing_indicator_mode: ChannelTypingMode,
     /// A voice channel row needs a double click to join. Default off.
     pub voice_channel_join_requires_double_click: bool,
     /// "DM message previews". Default never (desktop).
@@ -178,6 +245,7 @@ impl Default for AccessibilityValues {
             // `DEFAULT_FONT_SIZE_PX` (`Accessibility.ts:96`).
             font_size: 16.0,
             show_user_avatars_in_compact_mode: false,
+            channel_typing_indicator_mode: ChannelTypingMode::Avatars,
             voice_channel_join_requires_double_click: false,
             // `getDefaultDmMessagePreviewMode`: NONE outside the mobile layout.
             dm_message_preview_mode: DmPreview::Never,
@@ -217,6 +285,8 @@ pub struct AccessibilityPrefs {
     pub font_size: Option<f64>,
     /// `show_user_avatars_in_compact_mode = 13`.
     pub show_user_avatars_in_compact_mode: Option<bool>,
+    /// `channel_typing_indicator_mode = 32`.
+    pub channel_typing_indicator_mode: ChannelTypingIndicatorMode,
     /// `voice_channel_join_requires_double_click = 44`.
     pub voice_channel_join_requires_double_click: Option<bool>,
     /// `dm_message_preview_mode = 48`.
@@ -246,7 +316,7 @@ pub struct AccessibilityPrefs {
     /// The block as decoded (every occurrence of field 1, concatenated, as protobuf merges).
     raw: Vec<u8>,
     /// The encoding of each [`OWNED`] member as decoded.
-    decoded: [Vec<u8>; 19],
+    decoded: [Vec<u8>; 20],
 }
 
 /// Equal when the owned members are (and the block's presence, which decides how
@@ -281,6 +351,10 @@ impl AccessibilityPrefs {
                 (12, WireValue::I64(v)) => prefs.font_size = Some(f64::from_le_bytes(v)),
                 (13, WireValue::Varint(v)) => {
                     prefs.show_user_avatars_in_compact_mode = Some(v != 0);
+                }
+                (32, WireValue::Varint(v)) => {
+                    prefs.channel_typing_indicator_mode =
+                        ChannelTypingIndicatorMode::from_wire(int32(v));
                 }
                 (44, WireValue::Varint(v)) => {
                     prefs.voice_channel_join_requires_double_click = Some(v != 0);
@@ -348,6 +422,7 @@ impl AccessibilityPrefs {
             show_user_avatars_in_compact_mode: self
                 .show_user_avatars_in_compact_mode
                 .unwrap_or(d.show_user_avatars_in_compact_mode),
+            channel_typing_indicator_mode: self.channel_typing_indicator_mode.value(),
             voice_channel_join_requires_double_click: self
                 .voice_channel_join_requires_double_click
                 .unwrap_or(d.voice_channel_join_requires_double_click),
@@ -398,7 +473,7 @@ impl AccessibilityPrefs {
             return splice(&self.raw, &OWNED, &self.decoded, &current);
         }
         if self.dm_message_preview_mode == DmMessagePreviewMode::Unspecified {
-            current[DM_INDEX] = enum_member(OWNED[DM_INDEX], DmMessagePreviewMode::Never);
+            current[DM_INDEX] = enum_member(OWNED[DM_INDEX], DmMessagePreviewMode::Never.to_wire());
         }
         let mut seed = Vec::new();
         put_tag(&mut seed, AUTO_SEND_KLIPY_GIFS, VARINT);
@@ -407,7 +482,7 @@ impl AccessibilityPrefs {
     }
 
     /// Each [`OWNED`] member as this client writes it (tag included), empty when left out.
-    fn encodings(&self) -> [Vec<u8>; 19] {
+    fn encodings(&self) -> [Vec<u8>; 20] {
         [
             double(1, self.saturation_factor),
             implicit_bool(2, self.always_underline_links),
@@ -416,8 +491,9 @@ impl AccessibilityPrefs {
             double(10, self.message_group_spacing),
             double(12, self.font_size),
             optional_bool(13, self.show_user_avatars_in_compact_mode),
+            enum_member(32, self.channel_typing_indicator_mode.to_wire()),
             optional_bool(44, self.voice_channel_join_requires_double_click),
-            enum_member(48, self.dm_message_preview_mode),
+            enum_member(48, self.dm_message_preview_mode.to_wire()),
             optional_bool(49, self.enable_tts_command),
             double(50, self.tts_rate),
             optional_bool(51, self.show_faded_unread_on_muted_channels),
@@ -473,9 +549,8 @@ fn double(number: u32, value: Option<f64>) -> Vec<u8> {
 
 /// An enum with implicit presence: left out when 0. A negative number is sign-extended to
 /// ten bytes, as protobuf writes `int32`.
-fn enum_member(number: u32, value: DmMessagePreviewMode) -> Vec<u8> {
+fn enum_member(number: u32, wire: i32) -> Vec<u8> {
     let mut out = Vec::new();
-    let wire = value.to_wire();
     if wire != 0 {
         put_tag(&mut out, number, VARINT);
         #[expect(

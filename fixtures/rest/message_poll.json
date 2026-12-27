@@ -1,0 +1,66 @@
+{
+  "id": "1569900000000000020",
+  "channel_id": "1533494601355112451",
+  "author": {
+    "id": "1533492756723935786",
+    "username": "charles",
+    "discriminator": "0001",
+    "global_name": "Charles",
+    "avatar": "a5a5a5a5f00df00df00df00da5a5a5a5",
+    "avatar_color": 4886754,
+    "flags": 0
+  },
+  "type": 0,
+  "flags": 0,
+  "content": "",
+  "timestamp": "2026-12-10T12:00:00.000Z",
+  "edited_timestamp": null,
+  "pinned": false,
+  "mention_everyone": false,
+  "tts": false,
+  "mentions": [],
+  "mention_roles": [],
+  "embeds": [],
+  "attachments": [],
+  "stickers": [],
+  "poll": {
+    "question": {
+      "text": "Where should we eat?"
+    },
+    "answers": [
+      {
+        "answer_id": 1,
+        "poll_media": {
+          "text": "Pizza",
+          "emoji": {
+            "id": null,
+            "name": "🍕"
+          }
+        }
+      },
+      {
+        "answer_id": 2,
+        "poll_media": {
+          "text": "Sushi"
+        }
+      }
+    ],
+    "expiry": "2026-12-11T12:00:00.000Z",
+    "allow_multiselect": false,
+    "anonymous_voting": false,
+    "moderators_see_votes": false,
+    "results_visibility": 0,
+    "layout_type": 1,
+    "results": {
+      "is_finalized": false,
+      "total_votes": 3,
+      "answer_counts": [
+        {
+          "id": 1,
+          "count": 3,
+          "me_voted": true
+        }
+      ]
+    }
+  }
+}

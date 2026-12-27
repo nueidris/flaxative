@@ -47,6 +47,10 @@ usage() {
   exit 2
 }
 
+# This fork does not have an approved release channel. Stop before dependency checks,
+# temporary files, token handling or any command that might contact a server.
+[ -n "${PROMOTE_DRY_RUN:-}" ] || die "real runs are off: Aurora has no approved release channel"
+
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 command -v jq >/dev/null 2>&1 || die "jq is required"
 

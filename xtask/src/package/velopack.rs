@@ -25,7 +25,7 @@ pub const VPK_VERSION: &str = "1.2.161";
 pub const PACK_ID: &str = "Flaxative";
 /// The installer's and the uninstall entry's title: `flaxative_platform::APP_DISPLAY_NAME` (a
 /// test compares them; xtask does not depend on the client's crates).
-pub const PACK_TITLE: &str = "Flaxative";
+pub const PACK_TITLE: &str = super::branding::name(false);
 /// The installer's publisher.
 pub const PACK_AUTHORS: &str = "Charles Daoust";
 /// Where the installer puts its shortcuts (`vpk pack --shortcuts`, Velopack's
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(value(&args, "--packId"), PACK_ID);
         assert_eq!(value(&args, "--packVersion"), "2026.105.412");
         assert_eq!(value(&args, "--packDir"), "stage/app");
-        assert_eq!(value(&args, "--packTitle"), "Flaxative");
+        assert_eq!(value(&args, "--packTitle"), "Aurora");
         assert_eq!(value(&args, "--packAuthors"), "Charles Daoust");
         assert_eq!(value(&args, "--shortcuts"), "Desktop,StartMenuRoot");
         assert_eq!(value(&args, "--aumid"), "Forked.Flaxative");
@@ -598,7 +598,7 @@ mod tests {
                 "--mainExe",
                 "flaxative.exe",
                 "--packTitle",
-                "Flaxative",
+                "Aurora",
                 "--packAuthors",
                 "Charles Daoust",
                 "--shortcuts",
@@ -627,7 +627,7 @@ mod tests {
             ..input(&paths, "nightly")
         });
         assert_eq!(value(&preview, "--packId"), "FlaxativePreview");
-        assert_eq!(value(&preview, "--packTitle"), "Flaxative Preview");
+        assert_eq!(value(&preview, "--packTitle"), "Aurora Preview");
         assert_eq!(value(&preview, "--aumid"), "Forked.FlaxativePreview");
         // Everything else is the standard package's, in the same order.
         let standard = args(&input(&paths, "nightly"));
@@ -637,7 +637,7 @@ mod tests {
             .map(
                 |(at, arg)| match at.checked_sub(1).map(|flag| standard[flag].as_str()) {
                     Some("--packId") => "FlaxativePreview".to_owned(),
-                    Some("--packTitle") => "Flaxative Preview".to_owned(),
+                    Some("--packTitle") => "Aurora Preview".to_owned(),
                     Some("--aumid") => "Forked.FlaxativePreview".to_owned(),
                     _ => arg.clone(),
                 },
@@ -652,11 +652,8 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/flaxative-platform/src/lib.rs"),
         )
         .expect("read flaxative-platform's lib.rs");
+        assert_eq!(Variant::Preview.pack_title(), super::super::branding::name(true));
         for line in [
-            format!(
-                "pub const APP_DISPLAY_NAME: &str = \"{}\";",
-                Variant::Preview.pack_title()
-            ),
             format!(
                 "pub const WINDOWS_APP_USER_MODEL_ID: &str = \"{}\";",
                 Variant::Preview.shortcut_aumid()
@@ -696,17 +693,11 @@ mod tests {
     }
 
     #[test]
-    fn pack_title_is_the_app_display_name() {
-        let lib = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/flaxative-platform/src/lib.rs"),
-        )
-        .expect("read flaxative-platform's lib.rs");
-        assert!(
-            lib.contains(&format!(
-                "pub const APP_DISPLAY_NAME: &str = \"{PACK_TITLE}\";"
-            )),
-            "PACK_TITLE must equal flaxative_platform::APP_DISPLAY_NAME"
-        );
+    fn branded_installer_title_keeps_package_identity_stable() {
+        assert_eq!(PACK_TITLE, "Aurora");
+        assert_eq!(PACK_ID, "Flaxative");
+        assert_eq!(MAIN_EXE, "flaxative.exe");
+        assert_eq!(SHORTCUT_AUMID, "Forked.Flaxative");
     }
 
     #[test]

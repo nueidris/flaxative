@@ -392,16 +392,17 @@ async fn settings_patch_echoes() {
         "a refused patch changes nothing"
     );
 
-    // `mention_flags` (`UserUpdateRequest`, `PATCH /users/@me`: 0, 1 or 2).
+    // `mention_flags` (`UserUpdateRequest`, `PATCH /users/@me`: 0, 1, 2, 5 or 6).
     let (status, body) = session
         .call(
             Method::PATCH,
             "/users/@me",
-            Some(json!({"mention_flags": 2})),
+            Some(json!({"mention_flags": 6})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["mention_flags"], 2);
+    assert_eq!(body["mention_reply_flags"], 6);
     let user: UserPrivate = serde_json::from_value(body).unwrap();
     assert_eq!(user.id, ME);
     let updated = session
@@ -411,9 +412,18 @@ async fn settings_patch_echoes() {
         })
         .await;
     assert_eq!(updated.id, ME);
+    assert_eq!(updated.mention_reply().bits(), 6);
     let (_, me) = session.call(Method::GET, "/users/@me", None).await;
     assert_eq!(me["mention_flags"], 2);
-    for refused in [json!(3), json!(-1), json!("2")] {
+    assert_eq!(me["mention_reply_flags"], 6);
+    for refused in [
+        json!(3),
+        json!(4),
+        json!(7),
+        json!(8),
+        json!(-1),
+        json!("2"),
+    ] {
         let (status, body) = session
             .call(
                 Method::PATCH,
@@ -424,7 +434,7 @@ async fn settings_patch_echoes() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         assert_eq!(field_error(&body), ("mention_flags", "INVALID_FORMAT"));
     }
-    // Back to "no preference": the server omits the field (`mapUserToPartialResponse`).
+    // Back to "no preference": the server omits both fields (`mapUserToPartialResponse`).
     let (status, body) = session
         .call(
             Method::PATCH,
@@ -434,4 +444,5 @@ async fn settings_patch_echoes() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("mention_flags").is_none(), "{body}");
+    assert!(body.get("mention_reply_flags").is_none(), "{body}");
 }

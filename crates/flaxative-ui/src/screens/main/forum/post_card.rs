@@ -17,6 +17,7 @@
 use flaxative_core::App;
 use flaxative_core::chat::forums::{PostPreview, UnreadLabel};
 use flaxative_core::selectors::PostCardModel;
+use flaxative_core::theme_css::{Part, States};
 use fluxer_proto::Snowflake;
 use iced::widget::text::Wrapping;
 use iced::widget::{Row, button, column, container, image, row, stack, text};
@@ -30,10 +31,11 @@ use crate::screens::main::media;
 use crate::theme::Theme;
 use crate::theme::fonts::{FONT_SANS_BOLD, FONT_SANS_SEMIBOLD};
 use crate::theme::icons::IconName;
-use crate::theme::palette;
+use crate::theme::{palette, skin};
 use crate::widgets::message_content::reactions::{
     self, PILL_HEIGHT, PILL_SPACING, Surface, from_reaction, pill_width, to_widget_emoji,
 };
+use crate::widgets::panel::moving;
 use crate::widgets::{emoji, emoji_text};
 
 /// `NEW_BADGE_DESCRIPTOR`.
@@ -300,7 +302,7 @@ pub fn view<'a>(
             } else {
                 colors.background_secondary
             };
-            button::Style {
+            let native = button::Style {
                 background: Some(background.into()),
                 text_color: colors.text_primary,
                 border: border::rounded(RADIUS).width(1).color(if open {
@@ -309,9 +311,15 @@ pub fn view<'a>(
                     Color::TRANSPARENT
                 }),
                 ..button::Style::default()
-            }
+            };
+            skin::dressed_button(
+                theme,
+                Part::ForumPost,
+                skin::row_states(false, hovered),
+                native,
+            )
         });
-    let card = container(card).clip(true);
+    let card = container(moving(Part::ForumPost, States::NONE, card)).clip(true);
     crate::screens::main::message_actions::row_input(
         card.into(),
         move |position| Message::OpenMenu { post, position },

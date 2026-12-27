@@ -58,6 +58,11 @@ use crate::widgets::context_menu::{self, Item, Menu};
 /// What a menu is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Dedicated Favorites workspace header.
+    Favorites,
+    /// Shared context menu of a dedicated Favorite category.
+    FavoriteCategory,
+    Reaction(Reaction),
     /// A text, announcement, voice, link, forum or media channel of a guild.
     Channel(Snowflake),
     /// A category header.
@@ -84,6 +89,11 @@ pub enum Target {
         guild_id: Snowflake,
         user_id: Snowflake,
     },
+    /// The signed-in member's configured self-assignable roles.
+    SelfAssignableRoles {
+        guild_id: Snowflake,
+        user_id: Snowflake,
+    },
     /// The full profile's "More" (#629; `flaxative_core::menus::profile_more`): drawn over the
     /// profile modal ([`over_profile`]).
     ProfileMore(Snowflake),
@@ -94,6 +104,71 @@ pub enum Target {
         message_id: Snowflake,
         attachment_id: Snowflake,
     },
+}
+
+/// The account, channel and emoji identity a menu was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    viewer: Snowflake,
+    channel: Snowflake,
+    guild: Option<Snowflake>,
+    message: Snowflake,
+    emoji: Snowflake,
+    owner: Option<Snowflake>,
+}
+
+impl Reaction {
+    pub(super) fn at(app: &App, channel: Snowflake, message: Snowflake, emoji: Snowflake) -> Option<Self> {
+        if ![app.ui.selected_channel, app.chat.threads.open_panel].contains(&Some(channel)) {
+            return None;
+        }
+        let guild = app.channels.by_id.get(&channel)?.guild_id;
+        if !crate::widgets::message_content::reactions::visible(app)
+            || !flaxative_core::chat::favorites::can_read_source(app, channel, message)
+        {
+            return None;
+        }
+        let owner = app.chat.expressions.emoji_guild(emoji);
+        for id in [guild, owner].into_iter().flatten() {
+            app.guilds.by_id.get(&id)?;
+        }
+        Some(Self { viewer: app.session.user()?.id, channel, guild, message, emoji, owner })
+    }
+
+    fn menu(self, app: &App) -> Option<MenuModel> {
+        use flaxative_core::chat::{EmojiRef, expressions::MAX_FAVORITE_EMOJIS, reactions::reactions};
+        let id = self.emoji;
+        if Self::at(app, self.channel, self.message, id)? != self {
+            return None;
+        }
+        let reaction = reactions(app, self.channel, self.message).into_iter()
+            .find(|r| matches!(&r.emoji, EmojiRef::Custom { id: found, .. } if *found == id))?;
+        let expressions = &app.chat.expressions;
+        let mut rows = Vec::new();
+        if let Some(owner) = self.owner {
+            let known = expressions.guild_emojis.get(&owner)?.iter().find(|e| e.id == id)?;
+            let emoji = EmojiRef::Custom { id, name: known.name.clone(), animated: known.animated };
+            let favorites = &expressions.favorite_emojis;
+            let saved = favorites.contains(&expressions.emoji_key(&emoji));
+            if saved || favorites.len() < MAX_FAVORITE_EMOJIS {
+                let (key, label) = if saved {
+                    ("emoji-remove", "Remove from Favorites")
+                } else {
+                    ("emoji-add", "Add to Favorites")
+                };
+                rows.push(MenuItem::action(key, label, UserAction::ToggleFavoriteEmoji(emoji)));
+            }
+        }
+        rows.push(MenuItem::action("emoji-id", "Copy emoji ID",
+            UserAction::CopyId(flaxative_core::IdKind::Emoji, id)));
+        let animated = reaction.emoji.reaction_emoji().animated;
+        if app.session.endpoints.as_ref().and_then(|endpoints|
+            flaxative_core::media_urls::emoji_link(endpoints, id, animated)).is_some() {
+            rows.push(MenuItem::action("emoji-url", "Copy emoji URL",
+                UserAction::CopyEmojiUrl(id, animated)));
+        }
+        Some(MenuModel { groups: vec![rows] })
+    }
 }
 
 /// The menu that is open: what for, where it opened (window coordinates) and which of its
@@ -121,6 +196,8 @@ pub struct Open {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub open: Option<Open>,
+    /// Current account-bound Favorite category menu target.
+    pub favorite_category: Option<(super::FavoriteActor, String)>,
     /// The friend nickname modal, while it is open.
     pub nickname: Option<friend_nickname::Form>,
     /// The toast's text and when its clock started (Unix seconds); `None` until the next
@@ -261,6 +338,7 @@ pub enum Message {
     /// A right press on a row, a header, an icon, an author or a mention, at `position` in
     /// the window.
     Open { target: Target, position: Point },
+    PickEmoji(Reaction, String, flaxative_core::menus::MenuItemId),
     /// A click outside the menu, or Escape.
     Close,
     /// Open the submenu of this row, or with `None` close it.
@@ -295,6 +373,9 @@ pub fn model(app: &App, target: Target) -> MenuModel {
 
 fn store_model(app: &App, target: Target) -> MenuModel {
     match target {
+        Target::Favorites => flaxative_core::menus::favorites(app),
+        Target::FavoriteCategory => MenuModel::default(),
+        Target::Reaction(target) => target.menu(app).unwrap_or_default(),
         Target::Channel(id) => flaxative_core::menus::channel(app, id),
         Target::Category(id) => flaxative_core::menus::category(app, id),
         Target::Guild(id) => flaxative_core::menus::guild(app, id),
@@ -315,6 +396,9 @@ fn store_model(app: &App, target: Target) -> MenuModel {
         ),
         Target::ManageRoles { guild_id, user_id } => {
             flaxative_core::menus::manage_roles(app, guild_id, user_id)
+        }
+        Target::SelfAssignableRoles { guild_id, user_id } => {
+            flaxative_core::menus::self_assignable_roles(app, guild_id, user_id)
         }
         Target::ProfileMore(user_id) => flaxative_core::menus::profile_more(app, user_id),
         Target::TextPreview {
@@ -358,12 +442,16 @@ pub fn open_model(app: &App, open: &Open) -> MenuModel {
             1,
             MenuItem::action("mark-read", "Mark as read", UserAction::MarkRead(id)),
         ),
-        Target::Category(_)
+        Target::Favorites
+        | Target::Reaction(_)
+        | Target::FavoriteCategory
+        | Target::Category(_)
         | Target::ChannelList(_)
         | Target::User(_)
         | Target::Dm(_)
         | Target::Media { .. }
         | Target::ManageRoles { .. }
+        | Target::SelfAssignableRoles { .. }
         | Target::ProfileMore(_)
         | Target::TextPreview { .. } => {
             return model;
@@ -661,22 +749,27 @@ pub fn with_shift(action: UserAction, shift: bool) -> UserAction {
 pub fn update(state: &mut State, message: Message, app: &App, shift: bool) -> Vec<UserAction> {
     match message {
         Message::Open { target, position } => {
+            if target != Target::FavoriteCategory { state.favorite_category = None; }
             state.open = Some(Open {
                 target,
                 position,
                 // A button's menu opens under it, right-aligned.
-                top_right: matches!(target, Target::TextPreview { .. }),
+                top_right: matches!(target, Target::TextPreview { .. } | Target::Favorites),
                 submenu: None,
                 mark_read: match target {
                     Target::Channel(_) | Target::Guild(_) => {
                         Some(has_mark_read(&model(app, target)))
                     }
-                    Target::Category(_)
+                    Target::Favorites
+                    | Target::Reaction(_)
+        | Target::FavoriteCategory
+                    | Target::Category(_)
                     | Target::ChannelList(_)
                     | Target::User(_)
                     | Target::Dm(_)
                     | Target::Media { .. }
                     | Target::ManageRoles { .. }
+                    | Target::SelfAssignableRoles { .. }
                     | Target::ProfileMore(_)
                     | Target::TextPreview { .. } => None,
                 },
@@ -685,12 +778,33 @@ pub fn update(state: &mut State, message: Message, app: &App, shift: bool) -> Ve
         }
         Message::Close => {
             state.open = None;
+            state.favorite_category = None;
             Vec::new()
         }
         Message::Submenu(index) => {
             if let Some(open) = &mut state.open {
                 open.submenu = index;
             }
+            Vec::new()
+        }
+        Message::PickEmoji(target, instance, key) => {
+            if state.open.as_ref().map(|o| o.target) != Some(Target::Reaction(target)) {
+                return Vec::new();
+            }
+            state.open = None;
+            if instance != app.session.instance.as_str() {
+                return Vec::new();
+            }
+            // Re-resolve by identity, never by the old index after a guild or prefs update.
+            target.menu(app).into_iter().flat_map(|m| m.groups).flatten()
+                .find_map(|item| match item.kind {
+                    MenuItemKind::Action(action) if item.id == key => Some(action),
+                    _ => None,
+                }).into_iter().collect()
+        }
+        Message::Pick(_) | Message::PickSub { .. }
+            if matches!(state.open.as_ref().map(|o| o.target), Some(Target::Reaction(_))) =>
+        {
             Vec::new()
         }
         Message::Pick(row) => pick(state, app, row, None, shift),
@@ -734,9 +848,18 @@ fn pick(
     let Some((item, action)) = action_at(&model, row, sub) else {
         return Vec::new();
     };
+    // Favorite membership controls carry the rendered actor and absolute desired state.
+    // An unscoped delayed row index cannot recompute the opposite operation.
+    if matches!(action, UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteChannel(_))) {
+        return Vec::new();
+    }
     // A role's checkbox in "Roles ▸", or in the profile's roles menu, leaves the menu and
     // its submenu open (`closeOnChange={false}`).
-    if (sub.is_some() || matches!(open.target, Target::ManageRoles { .. }))
+    if (sub.is_some()
+        || matches!(
+            open.target,
+            Target::ManageRoles { .. } | Target::SelfAssignableRoles { .. }
+        ))
         && matches!(item.kind, MenuItemKind::Toggle { .. })
     {
         return vec![action];
@@ -782,12 +905,99 @@ pub fn over<'a>(
     let screen = match &state.open {
         // The media viewer's menu goes over the viewer ([`over_lightbox`]).
         Some(open) if over_viewer(app, open) || over_profile_menu(open) => stack![base].into(),
+        Some(open) if open.target == Target::FavoriteCategory => {
+            let target = state.favorite_category.as_ref().filter(|(actor,id)| {
+                actor.matches(app) && app.user_settings.queue.prefs().is_some_and(|prefs| prefs.favorites.categories.iter().any(|category| &category.id == id))
+            });
+            if let Some((actor, id)) = target {
+                context_menu::view(base, Menu {
+                    items: vec![
+                        Item::Action {
+                            label: "Edit category".into(),
+                            on_press: MainMessage::RenameFavoriteCategory { actor: actor.clone(), category_id: id.clone() },
+                            danger: false, hint: None, disabled: false, icon: Some(IconName::PencilSimple),
+                        },
+                        Item::Action {
+                            label: "Delete category".into(),
+                            on_press: MainMessage::DeleteFavoriteCategory { actor: actor.clone(), category_id: id.clone() },
+                            danger: true, hint: None, disabled: false, icon: Some(IconName::Trash),
+                        },
+                    ],
+                    anchor: open.position, open_submenu: None,
+                    on_submenu: Box::new(|index| MainMessage::Menus(Message::Submenu(index))),
+                    on_close: MainMessage::Menus(Message::Close),
+                })
+            } else {
+                stack![base].into()
+            }
+        }
+        Some(open) if open.target == Target::Favorites => {
+            // A local editor and an optional real channel membership action on the shared menu.
+            let mut items = Vec::new();
+            if let Some(channel) = app.ui.selected_channel
+                && let Some(actor) = super::FavoriteActor::of(app)
+                && let Some(edit) = flaxative_core::settings::favorite_channel_toggle(app, channel)
+                && edit.favorite
+            {
+                items.push(Item::Action {
+                    label: "Add current channel".into(),
+                    on_press: MainMessage::SetFavoriteChannel { actor, edit },
+                    danger: false,
+                    hint: None,
+                    disabled: false,
+                    icon: Some(IconName::PlusCircle),
+                });
+            }
+            items.push(Item::Action {
+                label: "Create category".into(),
+                on_press: MainMessage::BeginFavoriteCategoryEdit {
+                    category_id: None,
+                    name: String::new(),
+                },
+                danger: false,
+                hint: None,
+                disabled: app.user_settings.queue.prefs().is_none(),
+                icon: Some(IconName::FolderPlus),
+            });
+            let model = open_model(app, open);
+            if !model.is_empty() {
+                items.push(Item::Separator);
+                items.extend(self::items(&model, MainMessage::Menus));
+            }
+            context_menu::view(
+                base,
+                Menu {
+                    items,
+                    anchor: open.position,
+                    open_submenu: None,
+                    on_submenu: Box::new(|index| MainMessage::Menus(Message::Submenu(index))),
+                    on_close: MainMessage::Menus(Message::Close),
+                },
+            )
+        }
         Some(open) => {
             let model = open_model(app, open);
             if model.is_empty() {
                 stack![base].into()
             } else {
-                let items = items_in(app, guild_of(app, open.target), &model, MainMessage::Menus);
+                let items = items_in(app, guild_of(app, open.target), &model, |message| {
+                    if let (Target::Reaction(target), Message::Pick(index)) = (open.target, &message)
+                        && let Some((item, _)) = action_at(&model, *index, None)
+                    {
+                        return MainMessage::Menus(Message::PickEmoji(
+                            target, app.session.instance.to_string(), item.id.clone(),
+                        ));
+                    }
+                    if let Message::Pick(index) = &message
+                        && let Some((_, UserAction::Settings(flaxative_core::settings::SettingsAction::EditFavoriteChannel(edit)))) = action_at(&model, *index, None)
+                    {
+                        return super::FavoriteActor::of(app).map_or(
+                            MainMessage::Menus(Message::Close),
+                            |actor| MainMessage::SetFavoriteChannel { actor, edit }
+                        );
+                    }
+                    MainMessage::Menus(message)
+                });
                 let anchor = if open.top_right {
                     context_menu::top_right_anchor(open.position, &items)
                 } else {
@@ -894,7 +1104,7 @@ fn profile_more_toast(target: Target, item: &MenuItem) -> Option<&'static str> {
 fn over_profile_menu(open: &Open) -> bool {
     matches!(
         open.target,
-        Target::ManageRoles { .. } | Target::ProfileMore(_)
+        Target::ManageRoles { .. } | Target::SelfAssignableRoles { .. } | Target::ProfileMore(_)
     )
 }
 
@@ -1018,7 +1228,8 @@ fn guild_of(app: &App, target: Target) -> Option<Snowflake> {
         Target::User(context) => context.guild_id,
         Target::Guild(id) | Target::ChannelList(id) => Some(id),
         Target::ManageRoles { guild_id, .. } => Some(guild_id),
-        Target::ProfileMore(_) => None,
+        Target::SelfAssignableRoles { guild_id, .. } => Some(guild_id),
+        Target::Favorites | Target::FavoriteCategory | Target::Reaction(_) | Target::ProfileMore(_) => None,
         Target::Media { channel_id: id, .. }
         | Target::TextPreview { channel_id: id, .. }
         | Target::Channel(id)

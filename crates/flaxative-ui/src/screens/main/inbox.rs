@@ -14,8 +14,14 @@
 //! The popout is 600 × 900 (min 440 × 400), opened under the header's inbox button
 //! (`position="bottom-end"`), shrunk to the window.
 
-use flaxative_core::chat::InboxTab;
+pub(crate) mod favorites;
+use flaxative_core::EffectId;
+use flaxative_core::chat::{
+    InboxTab,
+    favorites::{Action, normalize, visible},
+};
 use flaxative_core::selectors::DmAvatar;
+use flaxative_core::theme_css::Part;
 use flaxative_core::{App, Avatar, MediaImage, UserAction};
 use fluxer_proto::{ChannelType, Message as ProtoMessage, Snowflake};
 use iced::widget::{Column, button, column, container, image, row, scrollable, space, svg, text};
@@ -28,8 +34,10 @@ use crate::screens::main::search::results::{
 };
 use crate::theme::fonts::FONT_SANS_SEMIBOLD;
 use crate::theme::icons::{self, IconName};
+use crate::theme::skin::surface;
 use crate::theme::{Theme, palette};
 use crate::widgets::emoji_text;
+use crate::widgets::glass::OnGlass as _;
 use crate::widgets::tooltip::tooltip_for;
 
 /// `INBOX_POPOUT_DEFAULT_SIZE`.
@@ -57,6 +65,11 @@ const LOAD_MORE_AT: f32 = 0.8;
 /// What the user did in the popout.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    Favorites(Box<Action>),
+    PickFavorites(EffectId),
+    PickArchive(EffectId, super::FavoriteActor),
+    PasteFavorites(EffectId),
+    OpenFavorite(Snowflake),
     Close,
     Tab(InboxTab),
     Jump {
@@ -183,6 +196,7 @@ pub fn images(app: &App) -> Vec<MediaImage> {
 /// What the open tab shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
+    Favorites(EffectId),
     Loading,
     Empty {
         heading: &'static str,
@@ -212,12 +226,18 @@ pub fn model(app: &App) -> Option<InboxModel> {
     let tab = |tab, label| TabModel {
         tab,
         label,
-        selected: open == tab,
+        selected: open == tab && inbox.favorites.view.is_none(),
     };
     let tabs = [
         tab(InboxTab::Bookmarks, "Bookmarks"),
         tab(InboxTab::Mentions, "Mentions"),
     ];
+    if let Some(view) = inbox.favorites.view {
+        return Some(InboxModel {
+            tabs,
+            body: Body::Favorites(view),
+        });
+    }
     let labels = |channel_id: Snowflake| {
         let channel = app.channels.by_id.get(&channel_id);
         let name = channel.map_or_else(String::new, |channel| channel_name(app, channel));
@@ -292,9 +312,26 @@ pub fn model(app: &App) -> Option<InboxModel> {
 #[must_use]
 pub fn update(message: Message, app: &App) -> Vec<UserAction> {
     match message {
+        Message::Favorites(action) => vec![UserAction::Favorites(action)],
+        Message::PickFavorites(_) | Message::PickArchive(..) | Message::PasteFavorites(_) => {
+            Vec::new()
+        }
+        Message::OpenFavorite(id) => app
+            .chat
+            .inbox
+            .favorites
+            .item(id)
+            .filter(|item| {
+                item.kind == "link" && visible(item) && item.status.as_deref() == Some("ready")
+            })
+            .and_then(|item| item.url.as_deref())
+            .and_then(normalize)
+            .map(|url| UserAction::OpenExternal { url })
+            .into_iter()
+            .collect(),
         Message::Close => vec![UserAction::CloseInbox],
         Message::Tab(tab) => {
-            if app.chat.inbox.open == Some(tab) {
+            if app.chat.inbox.open == Some(tab) && app.chat.inbox.favorites.view.is_none() {
                 Vec::new()
             } else {
                 vec![UserAction::OpenInbox(tab)]
@@ -354,6 +391,7 @@ pub fn view<'a>(model: &InboxModel, ctx: CardCtx<'_>, size: (f32, f32)) -> Eleme
         });
 
     let body: Element<'a, Message> = match &model.body {
+        Body::Favorites(view) => favorites::view(ctx, *view),
         Body::Loading => container(
             svg(icons::svg(IconName::CircleNotch))
                 .width(32.0)
@@ -408,12 +446,29 @@ pub fn view<'a>(model: &InboxModel, ctx: CardCtx<'_>, size: (f32, f32)) -> Eleme
         }
     };
 
+    let body: Element<'a, Message> = if !matches!(&model.body, Body::Favorites(_))
+        && ctx.app.session.user().is_some_and(|user| !user.bot)
+    {
+        column![
+            container(
+                crate::widgets::button::secondary("Favorites")
+                    .on_press(favorites::command(Action::Open))
+            )
+            .padding(8),
+            body
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    } else {
+        body
+    };
     let (width, height) = size;
     container(row![sidebar, divider, body])
         .width(Length::Fixed(width.max(MIN_WIDTH)))
         .height(Length::Fixed(height.max(MIN_HEIGHT)))
         .clip(true)
-        .style(|theme: &Theme| {
+        .style(surface(Part::Inbox, |theme: &Theme| {
             let colors = theme.colors();
             container::Style {
                 background: Some(colors.background_tertiary.into()),
@@ -425,8 +480,8 @@ pub fn view<'a>(model: &InboxModel, ctx: CardCtx<'_>, size: (f32, f32)) -> Eleme
                 },
                 ..container::Style::default()
             }
-        })
-        .into()
+        }))
+        .on_glass(Part::Inbox, 8.0)
 }
 
 /// `.sidebarTab`: the tab's icon on `--background-modifier-selected` while selected.
@@ -560,7 +615,7 @@ fn source_avatar<'a>(source: &Source, media: Option<&super::media::State>) -> El
             .width(SOURCE_AVATAR)
             .height(SOURCE_AVATAR)
             .content_fit(iced::ContentFit::Cover)
-            .border_radius(radius)
+            .border_radius(crate::theme::view_corner(radius))
             .into()
     };
     let glyph = |name: IconName| -> Element<'a, Message> {

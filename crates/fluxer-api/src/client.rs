@@ -14,6 +14,7 @@ use uuid::Uuid;
 use fluxer_proto::errors::{ApiErrorBody, ApiFieldError, INVALID_FORM_BODY};
 
 use crate::captcha::{self, AltchaChallenge};
+use crate::downloads::download_client;
 use crate::error::{ApiError, Result};
 use crate::ratelimit::MAX_RETRY_WAIT;
 
@@ -24,7 +25,7 @@ const HEADER_FEATURES: &str = "X-Fluxer-Features";
 const HEADER_CAPABILITIES: &str = "X-Fluxer-Capabilities";
 const HEADER_INSTALLATION_ID: &str = "X-Fluxer-Client-Installation-ID";
 /// Feature flags the Electron client announces; the server shapes payloads by them.
-const FEATURES: &str = "view_channel_members_permission,channel_threads";
+const FEATURES: &str = "view_channel_members_permission,channel_threads,polls";
 const CAPABILITIES: &str = "guild_visits";
 
 /// The identity check's token: sent on the sudo-capable requests, and set by the server on the
@@ -63,17 +64,25 @@ struct Failure {
 
 /// The body of `response`, at most `max` bytes: a larger one is [`ApiError::Decode`], and
 /// nothing past the cap is read (a `Content-Length` over it is refused before reading).
-pub(crate) async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let too_large = || {
+pub(crate) async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    read_within(response, max).await?.ok_or_else(|| {
         ApiError::Decode(<serde_json::Error as serde::de::Error>::custom(format!(
             "the answer is larger than {max} bytes"
         )))
-    };
+    })
+}
+
+/// The body of `response`, or `None` when it is larger than `max` bytes, announced or counted
+/// (the announced length is only a hint, and absent for a chunked body).
+pub(crate) async fn read_within(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Option<Vec<u8>>> {
     if response
         .content_length()
         .is_some_and(|length| length > max as u64)
     {
-        return Err(too_large());
+        return Ok(None);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -82,11 +91,11 @@ pub(crate) async fn read_capped(mut response: reqwest::Response, max: usize) -> 
         .map_err(|error| ApiError::Transport(error.without_url()))?
     {
         if body.len() + chunk.len() > max {
-            return Err(too_large());
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(Some(body))
 }
 
 impl From<reqwest::Error> for Failure {
@@ -176,7 +185,8 @@ pub type Observer = Arc<dyn Fn(&Exchange<'_>) + Send + Sync>;
 /// REST client for one Fluxer instance.
 ///
 /// Cloning is cheap and clones share its connection pools (one for the instance, one for
-/// [`ApiClient::fetch_media`] and the presigned uploads). A client starts anonymous
+/// [`ApiClient::fetch_media`] and the presigned uploads, one for
+/// [`ApiClient::download_media`]). A client starts anonymous
 /// (discovery and login need no token); [`ApiClient::with_token`] returns the signed-in
 /// client for everything else.
 #[derive(Clone)]
@@ -185,6 +195,8 @@ pub struct ApiClient {
     api: reqwest::Client,
     /// [`ApiClient::http`]: reqwest's default redirect policy.
     plain: reqwest::Client,
+    /// [`ApiClient::download_media`]: like `plain`, without a limit on the total time.
+    pub(crate) downloads: reqwest::Client,
     instance: Url,
     installation_id: Uuid,
     token: Option<SecretString>,
@@ -223,6 +235,7 @@ impl ApiClient {
         Self {
             api,
             plain,
+            downloads: download_client(),
             instance,
             installation_id,
             token: None,
@@ -363,6 +376,7 @@ impl ApiClient {
     ) -> Result<(Vec<u8>, HeaderMap)> {
         self.execute_failure(request, retry, None)
             .await
+            .map(|(body, headers, _)| (body, headers))
             .map_err(|failure| failure.error)
     }
 
@@ -375,6 +389,7 @@ impl ApiClient {
     ) -> Result<(Vec<u8>, HeaderMap)> {
         self.execute_failure(request, retry, None)
             .await
+            .map(|(body, headers, _)| (body, headers))
             .map_err(|failure| failure.error.with_sudo_fields(&failure.fields))
     }
 
@@ -386,11 +401,23 @@ impl ApiClient {
         retry: Retry,
         max: usize,
     ) -> Result<T> {
-        let (body, _) = self
+        self.execute_json_limited_with_status(request, retry, max)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`ApiClient::execute_json_limited`], also returning the successful HTTP status.
+    pub(crate) async fn execute_json_limited_with_status<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        retry: Retry,
+        max: usize,
+    ) -> Result<(T, u16)> {
+        let (body, _, status) = self
             .execute_failure(request, retry, Some(max))
             .await
             .map_err(|failure| failure.error)?;
-        Ok(serde_json::from_slice(&body)?)
+        Ok((serde_json::from_slice(&body)?, status))
     }
 
     /// [`ApiClient::execute_json`] for a form whose refusals are shown field by field: a 400
@@ -402,7 +429,7 @@ impl ApiClient {
         retry: Retry,
     ) -> Result<Result<T, Vec<ApiFieldError>>> {
         match self.execute_failure(request, retry, None).await {
-            Ok((body, _)) => Ok(Ok(serde_json::from_slice(&body)?)),
+            Ok((body, _, _)) => Ok(Ok(serde_json::from_slice(&body)?)),
             Err(Failure { fields, .. }) if !fields.is_empty() => Ok(Err(fields)),
             Err(failure) => Err(failure.error),
         }
@@ -417,7 +444,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
     ) -> Result<T> {
-        let (body, _) = self
+        let (body, _, _) = self
             .execute_failure(request, retry, None)
             .await
             .map_err(|failure| failure.error.with_fields(failure.fields))?;
@@ -444,7 +471,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         // A copy for each captcha retry; `None` for a body that cannot be cloned (a stream),
         // which no endpoint here sends.
         let template = request.try_clone();
@@ -478,7 +505,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         let second = match retry {
             Retry::Once => request.try_clone(),
             Retry::Never => None,
@@ -506,7 +533,7 @@ impl ApiClient {
         &self,
         request: RequestBuilder,
         limit: Option<usize>,
-    ) -> Result<(Vec<u8>, HeaderMap), Failure> {
+    ) -> Result<(Vec<u8>, HeaderMap, u16), Failure> {
         // A copy of the request for the observer; only made when there is one.
         let observed = match &self.observer {
             Some(_) => request.try_clone().and_then(|copy| copy.build().ok()),
@@ -536,7 +563,7 @@ impl ApiClient {
             });
         }
         if status.is_success() {
-            Ok((body.to_vec(), headers))
+            Ok((body.to_vec(), headers, status.as_u16()))
         } else if status.is_redirection() {
             // Only a redirect the policy refused gets here (the client sends no conditional
             // requests). Not a 401: the session is not expired and the token is kept.
@@ -598,7 +625,7 @@ impl ApiClient {
         request: RequestBuilder,
         retry: Retry,
     ) -> Result<Sudo<T>> {
-        let (body, headers) =
+        let (body, headers, _) =
             self.execute_failure(request, retry, None)
                 .await
                 .map_err(|failure| {

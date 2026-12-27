@@ -224,8 +224,8 @@ const SEEN_CREATED_MAX: usize = 16;
 pub const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The toast when that wait ran out.
-pub const VERIFY_TIMED_OUT: &str = "The community was created, but Flaxative couldn't check that \
-                                    everything in the template is in it.";
+pub const VERIFY_TIMED_OUT: &str = crate::product_text!("The community was created, but ", " couldn't check that \
+                                    everything in the template is in it.");
 
 /// What is known of one invite code.
 #[derive(Clone, Debug, PartialEq)]

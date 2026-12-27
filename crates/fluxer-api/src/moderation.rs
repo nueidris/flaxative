@@ -104,6 +104,24 @@ impl ApiClient {
         self.execute_empty(request, Retry::Never).await
     }
 
+    /// `PUT /guilds/{g}/members/@me/roles/{r}` (204): self-assigns an eligible role.
+    pub async fn add_own_member_role(&self, guild: Snowflake, role: Snowflake) -> Result<()> {
+        let request = self.request(
+            Method::PUT,
+            self.api_url(&format!("/guilds/{guild}/members/@me/roles/{role}")),
+        );
+        self.execute_empty(request, Retry::Never).await
+    }
+
+    /// `DELETE /guilds/{g}/members/@me/roles/{r}` (204): removes one's role.
+    pub async fn remove_own_member_role(&self, guild: Snowflake, role: Snowflake) -> Result<()> {
+        let request = self.request(
+            Method::DELETE,
+            self.api_url(&format!("/guilds/{guild}/members/@me/roles/{role}")),
+        );
+        self.execute_empty(request, Retry::Never).await
+    }
+
     /// `DELETE /guilds/{g}/members/{u}` (204): kicks the member. The original sends no reason.
     pub async fn kick_member(&self, guild: Snowflake, user: Snowflake) -> Result<()> {
         let request = self.request(

@@ -1029,6 +1029,47 @@ pub fn manage_roles(app: &App, guild_id: Snowflake, user_id: Snowflake) -> MenuM
     MenuModel { groups: vec![rows] }
 }
 
+/// The signed-in member's configured self-assignable role sections.
+#[must_use]
+pub fn self_assignable_roles(app: &App, guild_id: Snowflake, user_id: Snowflake) -> MenuModel {
+    let sections = members::self_assignable_roles_menu(app, guild_id, user_id);
+    let groups = sections
+        .into_iter()
+        .map(|choices| {
+            let mut rows = Vec::new();
+            if let Some(content) = choices.first().map(|choice| &choice.content)
+                && !content.trim().is_empty()
+            {
+                rows.push(MenuItem {
+                    id: format!("self-role-section-{}", choices[0].section_id).into(),
+                    label: content.clone(),
+                    kind: MenuItemKind::Disabled,
+                    danger: false,
+                    hint: None,
+                });
+            }
+            rows.extend(choices.into_iter().map(|choice| MenuItem {
+                id: format!("role-{}", choice.role).into(),
+                label: choice.name,
+                kind: if choice.enabled {
+                    MenuItemKind::Toggle {
+                        checked: choice.checked,
+                        action: UserAction::Admin(AdminAction::Member(
+                            MemberAction::ToggleSelfAssignableRole { guild_id, role_id: choice.role },
+                        )),
+                    }
+                } else {
+                    MenuItemKind::DisabledToggle { checked: choice.checked }
+                },
+                danger: false,
+                hint: (!choice.description.is_empty()).then_some(choice.description),
+            }));
+            rows
+        })
+        .collect();
+    MenuModel { groups }
+}
+
 /// The start of the add-role menu's row in a guild without roles
 /// (`NO_ROLES_YET_ADD_ROLES_IN_DESCRIPTOR`).
 const NO_ROLES_YET: &str = "No roles yet. Add roles in";
