@@ -358,6 +358,7 @@ fn every_new_action() -> Vec<UserAction> {
         UserAction::NotificationClicked {
             channel_id: TEXT,
             message_id: MESSAGE,
+            scope: None,
         },
         UserAction::SeekAttachment {
             message_id: MESSAGE,
@@ -532,6 +533,7 @@ fn notification_icon_and_window_raise_exist() {
         body: "hi".to_owned(),
         channel_id: TEXT,
         message_id: MESSAGE,
+        scope: None,
         icon: None,
     };
     assert!(notification.icon.is_none());

@@ -193,6 +193,14 @@ pub struct UserPrivate {
         skip_serializing_if = "Option::is_none"
     )]
     pub pending_bulk_message_deletion: Option<Box<PendingBulkMessageDeletion>>,
+    /// When the account is deleted, once its deletion was asked for (official fluxer #4953);
+    /// `None` when it was not, or when the server does not say.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_deletion_at: Option<Timestamp>,
     /// The community tag the user wears (#1530): `None` when the payload has no `tag` key
     /// (it does not say), `Some(None)` when it says none (`null`, or a value that is not a
     /// tag). See [`UserTag`](super::UserTag) and `flaxative_core::users` for how a copy without
@@ -417,6 +425,7 @@ impl fmt::Debug for UserPrivate {
                 "pending_bulk_message_deletion",
                 &self.pending_bulk_message_deletion,
             )
+            .field("pending_deletion_at", &self.pending_deletion_at)
             .field("tag", &self.tag)
             .field("timezone", &Len(&self.timezone))
             .field("timezone_privacy_flags", &self.timezone_privacy_flags)

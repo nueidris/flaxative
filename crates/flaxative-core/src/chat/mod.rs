@@ -16,6 +16,7 @@
 
 pub mod actions;
 pub mod announcements;
+pub mod archive;
 pub mod attachment_actions;
 pub mod auth_tokens;
 pub mod autocomplete;

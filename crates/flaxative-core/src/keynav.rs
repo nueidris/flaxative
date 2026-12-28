@@ -149,6 +149,10 @@ pub(crate) fn plan(app: &App, event: &CoreEvent) -> Option<Step> {
     let guild = app.ui.selected_guild;
     let channel = app.ui.selected_channel;
     match *action {
+        NavAction::OpenLocation { guild, channel } => {
+            let target = app.channels.by_id.get(&channel)?;
+            (target.guild_id == guild && can_view(app, target)).then_some(Step::Go { guild, channel })
+        }
         NavAction::Guild(dir) => cycle_guild(app, dir),
         NavAction::GuildSlot(slot) => {
             let index = usize::from(slot.checked_sub(1)?);

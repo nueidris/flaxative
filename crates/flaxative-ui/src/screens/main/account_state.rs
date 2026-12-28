@@ -66,7 +66,8 @@ pub fn state(snapshot: &ClientSnapshot) -> Option<AccountState> {
         | Auth::AwaitingTotp { .. }
         | Auth::Registering
         | Auth::Recovering
-        | Auth::Browser => Some(AccountState::Rejected {
+        | Auth::Browser
+        | Auth::Identifying => Some(AccountState::Rejected {
             key,
             username: snapshot
                 .record(key)

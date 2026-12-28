@@ -125,10 +125,10 @@ pub const APP_ID: &str = "flaxative-preview";
 
 /// The Windows AppUserModelID the process announces (taskbar grouping, toasts).
 #[cfg(not(feature = "preview"))]
-pub const WINDOWS_APP_USER_MODEL_ID: &str = "Forked.Flaxative";
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "AuroraContributors.AuroraFluxer";
 /// The Preview build's AppUserModelID (its own taskbar group, toasts and autostart entry).
 #[cfg(feature = "preview")]
-pub const WINDOWS_APP_USER_MODEL_ID: &str = "Forked.FlaxativePreview";
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "AuroraContributors.AuroraFluxerPreview";
 
 /// A [`PersistOp`] could not be carried out. None of these stops the client: the runtime
 /// logs the error and goes on (a token that could not be saved means logging in again at

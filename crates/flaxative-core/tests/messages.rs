@@ -74,6 +74,19 @@ fn app() -> App {
     let effects = app.apply(CoreEvent::Gateway(GatewayEvent::Ready(Box::new(
         ready.clone(),
     ))));
+    // READY starts the owner-scoped self-assignable role eligibility probe.
+    let is_assignment_request = |effect: &Effect| matches!(
+        effect,
+        Effect::Api {
+            req: ApiRequest::FetchExperimentAssignments { owner_id },
+            ..
+        } if *owner_id == Snowflake(ME)
+    );
+    assert_eq!(
+        effects.iter().filter(|effect| is_assignment_request(effect)).count(),
+        1,
+        "{effects:?}"
+    );
     assert!(
         effects.iter().all(|effect| {
             // The presence of `READY` (Daily use 14, `tests/own_presence.rs`).
@@ -83,6 +96,7 @@ fn app() -> App {
                 || matches!(effect, flaxative_core::Effect::Shell(
                     flaxative_core::shell::ShellCommand::SetBadge(_)
                 ))
+                || is_assignment_request(effect)
         }),
         "{effects:?}"
     );
@@ -473,6 +487,15 @@ fn message_update_merges_and_delete_removes() {
 
     app.apply(dispatch(MESSAGE_CREATE));
     let id = Snowflake(1_554_250_000_000_000_002);
+    app.messages
+        .by_channel
+        .get_mut(&TEXT)
+        .expect("channel")
+        .items
+        .get_mut(&id)
+        .expect("message")
+        .message
+        .webhook_id = Some(Snowflake(99));
     let record = &app.messages.by_channel[&TEXT].items[&id];
     assert_eq!(record.message.content, "hello from the gateway");
     assert_eq!(record.message.edited_timestamp, None);
@@ -485,8 +508,9 @@ fn message_update_merges_and_delete_removes() {
         Some("2026-11-11T14:03:30.004Z".to_owned())
     );
     assert_eq!(record.message.author.username, "ada");
+    assert_eq!(record.message.webhook_id, Some(Snowflake(99)), "identity survives full update");
 
-    // A partial update (an embed resolving) leaves the text alone.
+    // A partial update (an embed resolving) leaves text and webhook identity alone.
     let partial = GatewayEvent::from_dispatch(
         "MESSAGE_UPDATE",
         json!({
@@ -501,6 +525,7 @@ fn message_update_merges_and_delete_removes() {
     assert_eq!(record.message.content, "hello from the gateway (edited)");
     assert_eq!(record.message.embeds.len(), 1);
     assert!(record.message.edited_timestamp.is_some());
+    assert_eq!(record.message.webhook_id, Some(Snowflake(99)), "identity survives partial update");
 
     // An update for a message that is not loaded changes nothing.
     let stray = GatewayEvent::from_dispatch(

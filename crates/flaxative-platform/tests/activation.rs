@@ -92,6 +92,7 @@ fn token_never_in_debug() {
             body: "ping".to_owned(),
             channel_id: Snowflake(1),
             message_id: Snowflake(2),
+            scope: None,
             icon: None,
         },
         activation_token: Some(token.clone()),

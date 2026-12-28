@@ -26,8 +26,8 @@ use flaxative_core::shell::window::{Launch, opens_at_start, start_placement};
 use flaxative_core::shell::{ShellAction, WindowPlacement};
 use flaxative_core::theme_css::Part;
 use flaxative_core::{
-    AccountKey, App, Auth, ClientAction, ClientEvent, ClientSnapshot, CoreEvent, UserAction,
-    WindowCommand, WindowSettings,
+    AccountKey, App, Auth, ClientAction, ClientEvent, ClientSnapshot, CoreEvent, IdentifyStep,
+    UserAction, WindowCommand, WindowSettings,
 };
 use fluxer_proto::Timestamp;
 use iced::futures::Stream;
@@ -47,7 +47,9 @@ use crate::images::{ImageLoader, Images};
 use crate::keybinds;
 use crate::message::{UiMessage, WindowEvent};
 use crate::screens::main::rail_model::{RailModel, rail_model};
-use crate::screens::{entity_settings, login, main, settings, startup, storage_notice};
+use crate::screens::{
+    entity_settings, login, main, settings, startup, status_notice, storage_notice,
+};
 use crate::shell::{Host, Lifecycle, LifecycleEvent, WindowHost, WindowOp, WindowSystem, announce};
 use crate::theme::fonts::{self, FONT_SANS};
 use crate::theme::{Theme, set_main_window_theme, set_view_theme};
@@ -800,28 +802,21 @@ fn split_pane<'a>(
     if !tabs.enabled {
         return None;
     }
-    let split = tabs.split?;
-    if tabs.active != Some(split.left) {
-        return None;
-    }
+    let split = tabs.shown_split()?;
     let left = tabs.tabs.iter().find(|tab| tab.id == split.left)?;
     let right = tabs.tabs.iter().find(|tab| tab.id == split.right)?;
     if left.account != right.account {
         return None;
     }
     let (_, app) = snapshot.accounts.iter().find(|(key, _)| *key == right.account)?;
+    if snapshot.shown().0 != left.account || app.ui.selected_channel != Some(left.channel) {
+        return None;
+    }
     let channel = app.channels.by_id.get(&right.channel)?;
-    if !matches!(
-        channel.r#type,
-        fluxer_proto::ChannelType::GuildText
-            | fluxer_proto::ChannelType::GuildAnnouncement
-            | fluxer_proto::ChannelType::AnnouncementThread
-            | fluxer_proto::ChannelType::PublicThread
-            | fluxer_proto::ChannelType::PrivateThread
-            | fluxer_proto::ChannelType::Dm
-            | fluxer_proto::ChannelType::GroupDm
-            | fluxer_proto::ChannelType::DmPersonalNotes
-    ) {
+    if !flaxative_core::selectors::sidebar::can_view(app, channel) {
+        return None;
+    }
+    if !flaxative_core::desktop_tabs::conversation_channel(channel.r#type) {
         return None;
     }
     let right_state = local.split_messages.get(&right.id)?;
@@ -1204,7 +1199,7 @@ fn over_screen<'a>(
     let screen = main::modals::sudo::over(screen, app, &local.sudo, UiMessage::Sudo);
     // A session whose local storage keeps nothing says so above everything (review of
     // #1278, F4).
-    storage_notice::over(screen, app)
+    storage_notice::over(status_notice::over(screen, app), app)
 }
 
 /// The screen of store `app` with the guild rail `rail`, of the client `client` when there is
@@ -1322,7 +1317,8 @@ fn screen<'a>(
         | Auth::AwaitingTotp { .. }
         | Auth::Registering
         | Auth::Recovering
-        | Auth::Browser => login::view(
+        | Auth::Browser
+        | Auth::Identifying => login::view(
             &login::model(app),
             &login::register::model(app, login::today(app)),
             &local.login,
@@ -2398,6 +2394,13 @@ impl Shell {
                 _ => Task::none(),
             };
         }
+        // Reject old image/font generations before any shell side effects: cover fallback,
+        // font registration/refusal, banner clock changes, or follow-up image scans.
+        if let UiMessage::Images(completion) = &message
+            && !self.local.media.images.accepts(completion)
+        {
+            return Task::none();
+        }
         // What the screen shows can change with a snapshot, a hover and the window focus;
         // the images it then wants are asked for after the message is handled (and again when
         // a failed one's retry is due, or focus woke them).
@@ -2405,7 +2408,7 @@ impl Shell {
         // once, not at the next unrelated message (a refusal schedules no retry).
         let game_picture_failed = matches!(
             &message,
-            UiMessage::Images(crate::images::Message::Loaded { url, result: Err(_) })
+            UiMessage::Images(crate::images::Message::Loaded { url, result: Err(_), .. })
                 if url.path().contains("/game-icons/")
         );
         // DM hover only changes one animated avatar. Keep the normal channel
@@ -2882,6 +2885,7 @@ impl Shell {
                     crate::images::Message::FontLoaded {
                         url,
                         result: Ok(bytes),
+                        ..
                     } => Some((url.clone(), bytes.clone())),
                     crate::images::Message::FontLoaded {
                         result: Err(error), ..
@@ -2894,7 +2898,7 @@ impl Shell {
                 // A banner animation that arrives plays from its first frame from now, not
                 // from the hover's start (spec §5.9; PR #1489 review).
                 let banner = match &message {
-                    crate::images::Message::Loaded { url, result: Ok(_) }
+                    crate::images::Message::Loaded { url, result: Ok(_), .. }
                         if self.local.media.images.is_animated_banner(url) =>
                     {
                         Some(url.clone())
@@ -3100,7 +3104,17 @@ impl Shell {
                 let channel_before = self.local.account.messages.channel();
                 let editing_before = self.local.account.messages.composer.editing();
                 let shown_before = self.shown;
+                let tab_notice_before = self.client.machine.ui.ordinary_tab_notice;
+                let previous_call = main::call::pip::call_channel(&self.app);
                 self.show(client);
+                let ordinary_notice = self.client.machine.ui.ordinary_tab_notice
+                    .filter(|notice| Some(*notice) != tab_notice_before && notice.0 == self.shown)
+                    .map(|(_, _, notice)| notice);
+                use flaxative_core::desktop_tabs::OrdinaryRouteNotice;
+                if ordinary_notice == Some(OrdinaryRouteNotice::CapRefused) {
+                    self.show_toast("You can have up to 9 tabs open. Close one to open another.");
+                }
+                let ordinary_focus = ordinary_notice == Some(OrdinaryRouteNotice::FocusComposer);
                 // The window-wide drafts of the account that left go with it (#1379).
                 let left = if self.shown == shown_before {
                     Task::none()
@@ -3167,6 +3181,13 @@ impl Shell {
                 self.local.voice_keys.set_ring_elsewhere(ring_elsewhere);
                 let released = self.local.voice_keys.sync(&self.app);
                 let voice_released = Task::batch(self.voice_events(released));
+                if self.shown != shown_before {
+                    self.local.call.reset_stage();
+                }
+                let joined_chat = (self.shown == shown_before)
+                    .then(|| main::joined_voice_chat(&mut self.local, &self.app, previous_call))
+                    .flatten()
+                    .map(|action| self.send(CoreEvent::User(action)));
                 self.local.call.sync(&self.app);
                 self.local.soundboard.sync(&self.app);
                 self.local.account.friends.sync(&self.app);
@@ -3271,7 +3292,13 @@ impl Shell {
                     // typing goes to its composer.
                     self.local.expressions.close();
                     main::expression_buttons(&mut self.local);
-                    operation::focus(composer::EDITOR_ID)
+                    if ordinary_focus {
+                        keybinds::composer_editor(&self.app, &self.local).map_or(Task::none(), operation::focus)
+                    } else {
+                        operation::focus(composer::EDITOR_ID)
+                    }
+                } else if ordinary_focus {
+                    keybinds::composer_editor(&self.app, &self.local).map_or(Task::none(), operation::focus)
                 } else if self.local.account.messages.composer.editing() != editing_before {
                     // An inline edit opened (typing goes to its box) or closed (back to the
                     // composer).
@@ -3318,6 +3345,7 @@ impl Shell {
                 Task::batch(
                     [left, voice_released, window, focus]
                         .into_iter()
+                        .chain(joined_chat)
                         .chain(attachment_focus)
                         .chain(switcher_focus)
                         .chain(switcher_scroll)
@@ -3345,10 +3373,14 @@ impl Shell {
             UiMessage::Login(message) => {
                 let today = login::today(&self.app);
                 let actions = login::update(&mut self.local.login, message, &self.app, today);
-                Task::batch(
+                // Login actions are ordered: SetInstance must reach the runtime before
+                // Identify, browser sign-in or a registration/recovery request. When the
+                // queue is full, defer the remaining actions together, not in separate tasks.
+                self.send_all(
                     actions
                         .into_iter()
-                        .map(|action| self.send(CoreEvent::User(action))),
+                        .map(|action| ClientEvent::Account(self.shown, CoreEvent::User(action)))
+                        .collect(),
                 )
             }
             UiMessage::Main(main::Message::Voice(main::voice_panel::Message::CopyEndpoint(
@@ -3500,6 +3532,13 @@ impl Shell {
                 self.local.media.elapsed = self.started.elapsed();
                 self.local.media.videos.now = self.local.media.elapsed;
                 let previous = self.local.media.hovered;
+                // Only this explicit ordinary UI origin can acquire the shared tab intent.
+                // The same UserAction emitted by search, voice, notification or history is not it.
+                let ordinary_channel = match &message {
+                    main::Message::SelectChannel(channel) => Some(*channel),
+                    _ => None,
+                }.filter(|_| self.client.machine.settings.as_ref().is_some_and(|settings|
+                    settings.desktop_tabs.enabled && !settings.desktop_tabs.pending_new_tab));
                 let actions = main::update(&mut self.local, message, &self.app);
                 if previous != self.local.media.hovered {
                     self.local
@@ -3635,7 +3674,17 @@ impl Shell {
                 Task::batch(
                     actions
                         .into_iter()
-                        .map(|action| self.send(CoreEvent::User(action)))
+                        .map(|action| match action {
+                            UserAction::SelectChannel(channel) if ordinary_channel == Some(channel) => {
+                                self.send_client(ClientEvent::Client(ClientAction::DesktopTab(
+                                    flaxative_core::desktop_tabs::DesktopTabAction::NavigateOrdinary {
+                                        account: self.shown,
+                                        channel,
+                                    },
+                                )))
+                            }
+                            other => self.send(CoreEvent::User(other)),
+                        })
                         .chain(read)
                         .chain(pick)
                         .chain(outline)
@@ -5485,6 +5534,16 @@ impl Shell {
     /// just asked for another account to come to the front (a press in another group, a
     /// frame ago): then it brings this one back first, so the last press wins.
     fn in_account(&mut self, key: AccountKey, message: main::Message) -> Task<UiMessage> {
+        // A stale Favorites press must not bring a known-hidden account forward.
+        if matches!(
+            &message,
+            main::Message::SelectFavorites | main::Message::SelectFavoriteChannel(_)
+        ) && self.client.accounts.iter()
+            .find(|(listed, _)| *listed == key)
+            .is_some_and(|(_, app)| !main::rail_model::show_favorites(app))
+        {
+            return Task::none();
+        }
         let in_front = key == self.shown && self.asked_front.is_none_or(|asked| asked == key);
         match message {
             main::Message::Hover(_) | main::Message::Unhover(_) if key == self.shown => {
@@ -6076,6 +6135,12 @@ impl TestDaemon {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Credentials,
+    /// The password after the login field, on an instance asked how a login signs in.
+    Password,
+    /// "Email me a code" for a new account: nothing to type.
+    NewAccount,
+    /// The emailed code.
+    SignInCode,
     Totp,
     /// "Sign in with your browser"'s waiting card (#1534): nothing to type.
     Browser,
@@ -6108,11 +6173,22 @@ impl Step {
             {
                 Self::Registration
             }
+            Auth::LoggedOut { .. } | Auth::LoggingIn | Auth::Identifying
+                if app.session.identifier_first =>
+            {
+                match app.session.identify.step {
+                    IdentifyStep::Entry => Self::Credentials,
+                    IdentifyStep::Password => Self::Password,
+                    IdentifyStep::NewAccount { .. } => Self::NewAccount,
+                    IdentifyStep::Code { .. } => Self::SignInCode,
+                }
+            }
             Auth::LoggedOut { .. }
             | Auth::Discovering
             | Auth::LoggingIn
             | Auth::Registering
-            | Auth::Recovering => Self::Credentials,
+            | Auth::Recovering
+            | Auth::Identifying => Self::Credentials,
             Auth::AwaitingTotp { .. } => Self::Totp,
             Auth::Browser => Self::Browser,
             Auth::LoggedIn { .. } => Self::LoggedIn,
@@ -6124,10 +6200,12 @@ impl Step {
 fn focus_for(app: &App) -> Task<UiMessage> {
     match Step::of(app) {
         Step::Credentials => operation::focus(login::LOGIN_INPUT),
+        Step::Password => operation::focus(login::PASSWORD_INPUT),
+        Step::SignInCode => operation::focus(login::SIGN_IN_CODE_INPUT),
         Step::Totp => operation::focus(login::CODE_INPUT),
         Step::Registration => operation::focus(login::register::FIRST_INPUT),
         Step::Recovery(Some(_), _) => operation::focus(login::forgot::FIRST_INPUT),
-        Step::Recovery(None, _) | Step::Browser | Step::LoggedIn => Task::none(),
+        Step::Recovery(None, _) | Step::NewAccount | Step::Browser | Step::LoggedIn => Task::none(),
     }
 }
 

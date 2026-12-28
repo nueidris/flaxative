@@ -70,13 +70,14 @@ fn manual_gate(threshold_rms: f32) -> GateConfig {
 
 #[test]
 fn user_volume_curve_reference_points() {
-    // Review focus 5: the original's curve (`VoiceVolumeUtils.ts`) at its reference points.
-    assert_close(user_volume_gain(50.0), 10f32.powf(-0.6), 1e-4);
+    // The cubic quiet-side curve and the preserved above-unity points.
+    assert_close(user_volume_gain(50.0), 0.125, 1e-6);
+    assert_close(user_volume_gain(0.0), 0.0, 1e-6);
     assert_close(user_volume_gain(100.0), 1.0, 1e-4);
     assert_close(user_volume_gain(150.0), 2.0, 1e-4);
     assert_close(user_volume_gain(200.0), 4.0, 1e-4);
-    // The quiet half is 10^(((p-100)/100)*1.2): it approaches 10^-1.2 towards zero...
-    assert_close(user_volume_gain(0.001), 10f32.powf(-1.2), 1e-4);
+    // The cubic curve approaches zero continuously...
+    assert_close(user_volume_gain(0.001), 1e-15, 1e-20);
     // ...and exactly 0 % is silence, as in the original (`if (clamped === 0) return 0`).
     assert_eq!(user_volume_gain(0.0), 0.0);
 
@@ -85,11 +86,13 @@ fn user_volume_curve_reference_points() {
     assert_eq!(user_volume_gain(-5.0), 0.0);
     assert_close(user_volume_gain(f32::NAN), 1.0, 1e-4);
 
-    // The linear input-volume gain (`inputVoiceVolumePercentToGain`).
+    // The cubic and boosted input-volume gain (`inputVoiceVolumePercentToGain`).
     assert_close(gain::percent(0.0), 0.0, 1e-6);
+    assert_close(gain::percent(50.0), 0.125, 1e-6);
     assert_close(gain::percent(100.0), 1.0, 1e-6);
-    assert_close(gain::percent(200.0), 2.0, 1e-6);
-    assert_close(gain::percent(300.0), 2.0, 1e-6);
+    assert_close(gain::percent(150.0), 2.0, 1e-6);
+    assert_close(gain::percent(200.0), 4.0, 1e-6);
+    assert_close(gain::percent(300.0), 4.0, 1e-6);
     assert_close(gain::percent(f32::INFINITY), 1.0, 1e-6);
 }
 
@@ -532,7 +535,7 @@ fn chain_applies_input_volume_after_gate() {
         (last.expect("at least one frame"), frame)
     };
 
-    // RMS 0.014 at 200 %: boosted first it would be 0.028 and open the 0.02 gate. The gate
+    // RMS 0.014 at 200 %: boosted first it would be 0.056 and open the 0.02 gate. The gate
     // sees the unboosted signal and stays shut.
     let mut chain = CaptureChain::new(config(200.0));
     let (output, frame) = run(&mut chain, 0.02);
@@ -540,12 +543,12 @@ fn chain_applies_input_volume_after_gate() {
     assert_eq!(output.rms, 0.0);
     assert!(frame.samples.iter().all(|&s| s == 0));
 
-    // RMS 0.07 at 10 %: attenuated first it would be 0.007 and never open the gate. It
+    // RMS 0.07 at 50 %: attenuated first it would be about 0.009 and never open the gate. It
     // opens, and the volume is applied to what the gate lets through.
-    let mut chain = CaptureChain::new(config(10.0));
+    let mut chain = CaptureChain::new(config(50.0));
     let (output, frame) = run(&mut chain, 0.1);
     assert!(output.gate_open);
-    assert_close(output.rms, 0.007, 3e-4);
+    assert_close(output.rms, 0.1 / 2f32.sqrt() * 0.125, 3e-4);
     assert_close(frame.rms(), output.rms, 1e-6);
 
     // Above unity the soft clip bounds the result: a 0.9-peak tone at 200 % stays below
@@ -610,7 +613,7 @@ fn chain_runs_the_processor_first_and_keeps_it_across_settings() {
     assert_close(output.rms, 0.028, 1e-3);
     // A settings change keeps the processor; taking it away restores the plain chain.
     chain.set_config(config(50.0));
-    assert_close(run(&mut chain, 60).rms, 0.014, 1e-3);
+    assert_close(run(&mut chain, 60).rms, 0.028 * 0.125, 2e-4);
     chain.set_processor(None);
     chain.set_config(config(100.0));
     // (The gate, open now, holds on to the quieter signal: its close threshold is lower.)

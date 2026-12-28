@@ -344,7 +344,7 @@ pub(crate) fn is_group(channel: &Channel) -> bool {
     channel.guild_id.is_none() && channel.r#type == ChannelType::GroupDm
 }
 
-fn is_private(channel: &Channel) -> bool {
+pub(crate) fn is_private(channel: &Channel) -> bool {
     channel.guild_id.is_none()
         && matches!(
             channel.r#type,

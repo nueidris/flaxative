@@ -294,6 +294,19 @@ fn edit_asks_first() {
     assert!(patched(&accept(&mut app)).is_empty());
 }
 
+#[test]
+fn sed_correction_uses_the_existing_edit_token_guard() {
+    let mut app = app();
+    let command = format!("s/mine/{}/", token());
+    edit(&mut app, TEXT, &command);
+    assert!(patched(&send(&mut app, TEXT)).is_empty());
+    assert!(matches!(held(&app), Some(Held::Edit(_))));
+
+    assert_eq!(patched(&accept(&mut app)), [(MINE, Some(token()))]);
+    assert!(app.chat.composer.by_channel[&TEXT].edit.is_none());
+    assert!(app.chat.composer.by_channel[&TEXT].text.is_empty());
+}
+
 /// The answer about an edit that changed since saves nothing, with a token or without one; it
 /// takes another "Save".
 #[test]

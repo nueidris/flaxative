@@ -68,7 +68,7 @@ impl EnvSource for ProcessEnv {
 /// Whether the running app is a Velopack install, injectable for tests. The real one is
 /// `velopack::VelopackInstallProbe` on Windows.
 pub trait VelopackProbe {
-    /// `true` when Velopack's `UpdateManager` can be created for this process.
+    /// `true` when read-only evidence identifies this process as a Velopack install.
     fn is_installed(&self) -> bool;
 }
 

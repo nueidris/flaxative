@@ -53,6 +53,7 @@ pub fn health(app: &App) -> AccountHealth {
         | Auth::Discovering
         | Auth::LoggingIn
         | Auth::AwaitingTotp { .. }
+        | Auth::Identifying
         | Auth::Registering
         | Auth::Recovering
         | Auth::Browser => AccountHealth::Online,

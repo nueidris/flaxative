@@ -54,6 +54,7 @@ fn asset(kind: AssetKind) -> Asset {
         sha256: [7; 32],
         size: 10,
         kind,
+        velopack: None,
     }
 }
 

@@ -1076,6 +1076,7 @@ impl Messages {
                     id: provisional,
                     channel_id,
                     author: me.partial(),
+                    webhook_id: None,
                     r#type: if reference.is_some() {
                         MessageType::Reply
                     } else {

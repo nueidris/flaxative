@@ -11,17 +11,20 @@ use flaxative_core::voice::camera::{
     CameraAction, CameraCommand, CameraDeviceInfo, CameraEvent, CameraFailure, CameraNotice,
     LocalPublication, NoticeView, OwnCamera,
 };
+use flaxative_core::voice::stream::audio_sources::{device_audio, toggle_device_include};
 use flaxative_core::voice::stream::device::{
     AUDIO_DISCONNECTED, AUDIO_FAILED, DEVICE_STREAMED, IN_USE_AS_CAMERA, NO_PICTURE,
+    ROUTED_AUDIO_FAILED,
 };
 use flaxative_core::voice::stream::{
     AudioChoice, DeviceAudioSummary, DeviceNotice, GoLive, LineInput, audio_choice, audio_summary,
     devices, no_picture,
 };
 use flaxative_core::voice::{
-    AudioCommand, AudioDevice, AudioDevices, AudioEvent, CaptureCommand, CaptureEvent, DeviceId,
-    DisconnectReason, EndReason, SourceChoice, StoredValue, TrackSource, VoiceCommand,
-    VoiceConnection, VoiceEvent, VoiceSettingChange, VoiceSettings,
+    AppMatch, AudioCommand, AudioDevice, AudioDevices, AudioEvent, AudioMode, AudioRule,
+    AudioSourceMatch, CaptureCommand, CaptureEvent, DeviceId, DeviceShareAudioMode,
+    DisconnectReason, EndReason, SourceChoice, StoredValue, StreamingMode, TrackSource,
+    VoiceCommand, VoiceConnection, VoiceEvent, VoiceSettingChange, VoiceSettings,
 };
 use flaxative_core::{ApiResult, App, CoreConfig, CoreEvent, Effect, TimerId, UserAction};
 use fluxer_proto::{GatewayEvent, Snowflake};
@@ -513,6 +516,25 @@ fn audio_choice_prefers_chosen_then_paired_then_none() {
 }
 
 #[test]
+fn legacy_microphone_without_an_input_never_opens_the_pair_or_default() {
+    let mut app = connected_app();
+    set(
+        &mut app,
+        VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::Microphone),
+    );
+    assert_eq!(audio_choice(&app, &card()), AudioChoice::None);
+    assert_eq!(
+        audio_summary(&app, &card()),
+        DeviceAudioSummary::ChooseMicrophone
+    );
+    let effects = live_card(&mut app);
+    assert!(line_commands(&effects).is_empty());
+    assert!(updates(&effects).is_empty());
+    let effects = set(&mut app, VoiceSettingChange::DeviceAudioInput(None));
+    assert_eq!(line_commands(&effects), [open_line(card_input())]);
+}
+
+#[test]
 fn stored_input_that_is_gone_falls_back_to_pairing() {
     let mut app = connected_app();
     set(
@@ -695,6 +717,273 @@ fn a_device_share_leaves_the_microphone_alone() {
         )),
         "{effects:#?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Routed sound (Linux): applications or the system mix instead of an input
+
+fn app_source(name: &str) -> AudioSourceMatch {
+    AudioSourceMatch::from_props([("application.name", name)])
+}
+
+fn picked(name: &str) -> AudioMode {
+    AudioMode::Applications(vec![AppMatch::Props(app_source(name).0)])
+}
+
+fn pick_app(app: &mut App, name: &str) -> Vec<Effect> {
+    let changes = toggle_device_include(&app.machine.voice.settings.video, &app_source(name));
+    changes
+        .into_iter()
+        .flat_map(|change| set(app, change))
+        .collect()
+}
+
+/// The stream audio of every `Update` the capture was sent.
+fn updates(effects: &[Effect]) -> Vec<Option<AudioMode>> {
+    captures(effects)
+        .into_iter()
+        .filter_map(|command| match command {
+            CaptureCommand::Update { audio, .. } => Some(audio.map(|rule| rule.mode)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`connected_app`], on a backend that routes applications.
+fn routing_app() -> App {
+    let mut app = connected_app();
+    capture(&mut app, CaptureEvent::AudioTargets(Some(Vec::new())));
+    app
+}
+
+#[test]
+fn routed_sound_is_a_rule_of_a_live_share_and_no_line_input() {
+    let mut app = routing_app();
+    pick_app(&mut app, "mpv");
+    assert_eq!(audio_choice(&app, &card()), AudioChoice::None);
+    assert_eq!(audio_summary(&app, &card()).text(), "mpv");
+    // The start carries no rule; the share gets it once it is live.
+    user(
+        &mut app,
+        UserAction::OpenScreenSharePicker { switch: false },
+    );
+    let effects = user(
+        &mut app,
+        UserAction::StartScreenShare(SourceChoice::Device(card())),
+    );
+    assert!(
+        matches!(
+            captures(&effects).as_slice(),
+            [CaptureCommand::Start { audio: None, .. }]
+        ),
+        "{effects:#?}"
+    );
+    let effects = capture(
+        &mut app,
+        CaptureEvent::Started {
+            width: 1920,
+            height: 1080,
+        },
+    );
+    assert_eq!(updates(&effects), [Some(picked("mpv"))]);
+    assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+
+    // The sound switch stops it and brings it back.
+    let effects = set(&mut app, VoiceSettingChange::ShareDeviceAudio(false));
+    assert_eq!(updates(&effects), [None]);
+    let effects = set(&mut app, VoiceSettingChange::ShareDeviceAudio(true));
+    assert_eq!(updates(&effects), [Some(picked("mpv"))]);
+    // A change of the picture keeps it.
+    let effects = set(
+        &mut app,
+        VoiceSettingChange::StreamingMode(StreamingMode::Custom),
+    );
+    assert!(
+        updates(&effects)
+            .iter()
+            .all(|audio| *audio == Some(picked("mpv"))),
+        "{effects:#?}"
+    );
+    // Without a picked application the share is silent, not the system's or an input's.
+    let effects = pick_app(&mut app, "mpv");
+    assert_eq!(updates(&effects), [None]);
+    assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+    assert_eq!(audio_summary(&app, &card()), DeviceAudioSummary::NoApps);
+}
+
+/// Both feed the share's one sound track: each is let go of before the other starts.
+#[test]
+fn routed_sound_and_the_line_input_take_turns() {
+    let mut app = routing_app();
+    let effects = live_card(&mut app);
+    assert_eq!(line_commands(&effects), [open_line(card_input())]);
+
+    let effects = set(
+        &mut app,
+        VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::System),
+    );
+    let close = position(&effects, |effect| {
+        matches!(effect, Effect::Audio(AudioCommand::CloseLineInput))
+    });
+    let update = position(&effects, |effect| {
+        matches!(
+            effect,
+            Effect::Capture(CaptureCommand::Update { audio: Some(_), .. })
+        )
+    });
+    assert!(close < update, "{effects:#?}");
+    assert_eq!(updates(&effects), [Some(AudioMode::System)]);
+    assert_eq!(audio_summary(&app, &card()).text(), "Entire system");
+
+    let effects = set(
+        &mut app,
+        VoiceSettingChange::DeviceAudioInput(Some(MIC_INPUT.to_owned())),
+    );
+    let update = position(&effects, |effect| {
+        matches!(
+            effect,
+            Effect::Capture(CaptureCommand::Update { audio: None, .. })
+        )
+    });
+    let open = position(&effects, |effect| {
+        matches!(effect, Effect::Audio(AudioCommand::OpenLineInput { .. }))
+    });
+    assert!(update < open, "{effects:#?}");
+    assert_eq!(line_commands(&effects), [open_line(mic_input())]);
+}
+
+/// A backend that is not known to route applications gets no rule (Windows would send the
+/// whole system for it): it is asked once, and the share is silent until it answers, and
+/// for good when it cannot.
+#[test]
+fn a_backend_that_does_not_route_gets_no_rule() {
+    for answer in [None, Some(Vec::new())] {
+        let mut app = connected_app();
+        pick_app(&mut app, "mpv");
+        let effects = live_card(&mut app);
+        assert!(updates(&effects).is_empty(), "{effects:#?}");
+        assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+        let asked = captures(&effects)
+            .into_iter()
+            .filter(|command| *command == CaptureCommand::ListAudioTargets)
+            .count();
+        assert_eq!(asked, 1);
+        let effects = set(&mut app, VoiceSettingChange::HideStreamPreview(true));
+        assert!(captures(&effects).is_empty(), "{effects:#?}");
+
+        let routes = answer.is_some();
+        let effects = capture(&mut app, CaptureEvent::AudioTargets(answer));
+        assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+        if routes {
+            assert_eq!(updates(&effects), [Some(picked("mpv"))]);
+            // A listing that fails later takes nothing away.
+            let effects = capture(&mut app, CaptureEvent::AudioTargets(None));
+            assert!(updates(&effects).is_empty(), "{effects:#?}");
+        } else {
+            assert!(captures(&effects).is_empty(), "{effects:#?}");
+            assert_eq!(
+                audio_summary(&app, &card()),
+                DeviceAudioSummary::RoutingUnavailable
+            );
+            // "Device audio only" is the way back.
+            let effects = set(&mut app, VoiceSettingChange::DeviceAudioInput(None));
+            assert_eq!(line_commands(&effects), [open_line(card_input())]);
+        }
+    }
+}
+
+#[test]
+fn a_switch_gives_the_new_source_its_own_rule() {
+    let mut app = routing_app();
+    set(
+        &mut app,
+        VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::System),
+    );
+    user(
+        &mut app,
+        UserAction::OpenScreenSharePicker { switch: false },
+    );
+    user(
+        &mut app,
+        UserAction::StartScreenShare(SourceChoice::Source("screen-1".to_owned())),
+    );
+    capture(
+        &mut app,
+        CaptureEvent::Started {
+            width: 1920,
+            height: 1080,
+        },
+    );
+    // The capture drops its sound when it changes to or from a device: the rule is given
+    // again after the switch, although both kinds send the system's sound here.
+    for source in [
+        SourceChoice::Device(card()),
+        SourceChoice::Device(webcam()),
+        SourceChoice::Source("screen-1".to_owned()),
+    ] {
+        let effects = user(
+            &mut app,
+            UserAction::ChangeScreenShareSource(source.clone()),
+        );
+        let commands = captures(&effects);
+        assert_eq!(commands.first(), Some(&CaptureCommand::Switch { source }));
+        assert_eq!(updates(&effects), [Some(AudioMode::System)], "{effects:#?}");
+        assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+    }
+    // The device's applications are not the screen's.
+    pick_app(&mut app, "mpv");
+    let effects = user(
+        &mut app,
+        UserAction::ChangeScreenShareSource(SourceChoice::Device(card())),
+    );
+    assert_eq!(updates(&effects), [Some(picked("mpv"))]);
+    let effects = user(
+        &mut app,
+        UserAction::ChangeScreenShareSource(SourceChoice::Source("screen-1".to_owned())),
+    );
+    assert_eq!(updates(&effects), [Some(AudioMode::System)]);
+}
+
+#[test]
+fn routed_sound_failure_keeps_the_share_silent() {
+    let mut app = routing_app();
+    pick_app(&mut app, "mpv");
+    live_card(&mut app);
+    let effects = capture(&mut app, CaptureEvent::AudioFailed("no sink".to_owned()));
+    assert!(app.voice.streams.outgoing.is_published());
+    assert_eq!(updates(&effects), [None]);
+    assert!(
+        !captures(&effects).contains(&CaptureCommand::Stop),
+        "{effects:#?}"
+    );
+    assert!(line_commands(&effects).is_empty(), "{effects:#?}");
+    assert_eq!(
+        app.voice.streams.device.notice,
+        Some(DeviceNotice::RoutedAudioFailed)
+    );
+    assert_eq!(DeviceNotice::RoutedAudioFailed.text(), ROUTED_AUDIO_FAILED);
+    // Not tried again by itself, only for another choice.
+    let effects = capture(&mut app, CaptureEvent::AudioTargets(Some(Vec::new())));
+    assert!(captures(&effects).is_empty(), "{effects:#?}");
+    let effects = set(
+        &mut app,
+        VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::System),
+    );
+    assert_eq!(updates(&effects), [Some(AudioMode::System)]);
+}
+
+#[test]
+fn a_share_started_without_sound_gets_no_rule() {
+    let mut app = routing_app();
+    pick_app(&mut app, "mpv");
+    set(&mut app, VoiceSettingChange::ShareDeviceAudio(false));
+    let mut effects = live_card(&mut app);
+    effects.extend(set(&mut app, VoiceSettingChange::ShareDeviceAudio(true)));
+    assert!(
+        updates(&effects).iter().all(Option::is_none),
+        "{effects:#?}"
+    );
+    assert!(line_commands(&effects).is_empty(), "{effects:#?}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -911,7 +1200,8 @@ fn ports_print_device_ids_hashed() {
 }
 
 // ---------------------------------------------------------------------------------------
-// The property: no reachable state has a device or the line input open with no use.
+// The property: no reachable state has a device or the line input open with no use, and a
+// device share's sound is the line input or the chosen rule, never both.
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -936,6 +1226,10 @@ enum Step {
     LineFailed,
     ShareDeviceAudio(bool),
     ChooseInput(Option<bool>),
+    SoundFrom(DeviceShareAudioMode),
+    PickApp(bool),
+    AudioTargets(bool),
+    RuleFailed,
     InputsListed(bool),
     Pairs(bool),
     CameraSelect(bool),
@@ -971,6 +1265,10 @@ fn step() -> impl Strategy<Value = Step> {
         Just(Step::LineFailed),
         any::<bool>().prop_map(Step::ShareDeviceAudio),
         proptest::option::of(any::<bool>()).prop_map(Step::ChooseInput),
+        prop::sample::select(DeviceShareAudioMode::ALL).prop_map(Step::SoundFrom),
+        any::<bool>().prop_map(Step::PickApp),
+        any::<bool>().prop_map(Step::AudioTargets),
+        Just(Step::RuleFailed),
         any::<bool>().prop_map(Step::InputsListed),
         any::<bool>().prop_map(Step::Pairs),
         any::<bool>().prop_map(Step::CameraSelect),
@@ -989,6 +1287,9 @@ fn step() -> impl Strategy<Value = Step> {
 struct Backends {
     /// The share's capture: its source.
     share: Option<SourceChoice>,
+    /// The share's stream audio. A device starts without, and a switch from or to a device
+    /// drops it.
+    rule: Option<AudioRule>,
     /// The picker's preview.
     preview: Option<DeviceId>,
     /// The camera's device.
@@ -1005,7 +1306,7 @@ impl Backends {
     fn take(&mut self, effects: &[Effect]) -> Result<(), String> {
         for effect in effects {
             match effect {
-                Effect::Capture(CaptureCommand::Start { source, .. }) => {
+                Effect::Capture(CaptureCommand::Start { source, audio, .. }) => {
                     if self.share.is_some() {
                         return Err("a second share capture".to_owned());
                     }
@@ -1018,6 +1319,10 @@ impl Backends {
                         (Some(_), _) => return Err("the preview stayed open".to_owned()),
                         (None, _) => {}
                     }
+                    self.rule = match source {
+                        SourceChoice::Device(_) => None,
+                        _ => audio.clone(),
+                    };
                     self.share = Some(source.clone());
                 }
                 Effect::Capture(CaptureCommand::Switch { source }) => {
@@ -1029,11 +1334,28 @@ impl Backends {
                     if matches!(source, SourceChoice::Device(_)) {
                         self.preview = None;
                     }
-                    if self.share.is_some() {
+                    if let Some(current) = &self.share {
+                        if [current, source]
+                            .iter()
+                            .any(|source| matches!(source, SourceChoice::Device(_)))
+                        {
+                            self.rule = None;
+                        }
                         self.share = Some(source.clone());
                     }
                 }
-                Effect::Capture(CaptureCommand::Stop) => self.share = None,
+                Effect::Capture(CaptureCommand::Update { audio, .. }) => {
+                    if audio.is_some() && self.line.is_some() {
+                        return Err("a rule while the line input is open".to_owned());
+                    }
+                    if self.share.is_some() {
+                        self.rule.clone_from(audio);
+                    }
+                }
+                Effect::Capture(CaptureCommand::Stop) => {
+                    self.share = None;
+                    self.rule = None;
+                }
                 Effect::Capture(CaptureCommand::PreviewDevice(device)) => {
                     self.preview.clone_from(device);
                 }
@@ -1042,6 +1364,9 @@ impl Backends {
                 }
                 Effect::Camera(CameraCommand::Stop) => self.camera = None,
                 Effect::Audio(AudioCommand::OpenLineInput { device, .. }) => {
+                    if self.rule.is_some() {
+                        return Err("the line input opens beside a rule".to_owned());
+                    }
                     self.line = Some(device.clone());
                 }
                 Effect::Audio(AudioCommand::CloseLineInput) => self.line = None,
@@ -1121,6 +1446,7 @@ fn run(app: &mut App, backends: &mut Backends, step: &Step) -> Vec<Effect> {
         }
         Step::Ended if backends.share.is_some() => {
             backends.share = None;
+            backends.rule = None;
             capture(
                 app,
                 CaptureEvent::Ended {
@@ -1170,6 +1496,15 @@ fn run(app: &mut App, backends: &mut Backends, step: &Step) -> Vec<Effect> {
                 }
             })),
         ),
+        Step::SoundFrom(mode) => set(app, VoiceSettingChange::DeviceAudioMode(*mode)),
+        Step::PickApp(first) => pick_app(app, if *first { "mpv" } else { "Firefox" }),
+        Step::AudioTargets(routes) => {
+            capture(app, CaptureEvent::AudioTargets(routes.then(Vec::new)))
+        }
+        Step::RuleFailed if backends.rule.is_some() => {
+            backends.rule = None;
+            capture(app, CaptureEvent::AudioFailed("x".to_owned()))
+        }
         Step::InputsListed(with_card) => audio(app, AudioEvent::Devices(inputs(*with_card))),
         Step::Pairs(paired) => capture(
             app,
@@ -1257,6 +1592,16 @@ fn check(app: &App, backends: &Backends) -> Result<(), String> {
         }
         if !matches!(backends.share, Some(SourceChoice::Device(_))) {
             return Err("the line input is open with no device captured".to_owned());
+        }
+    }
+    // A device share's rule is the one chosen for device shares, on a backend that routes.
+    if matches!(backends.share, Some(SourceChoice::Device(_))) && backends.rule.is_some() {
+        let wanted = device_audio(&app.machine.voice.settings.video).and_then(|audio| audio.rule);
+        if backends.rule != wanted {
+            return Err("a device share sends sound that was not chosen for it".to_owned());
+        }
+        if app.voice.streams.routes_audio() != Some(true) {
+            return Err("a rule for a backend that does not route".to_owned());
         }
     }
     // No device is the camera's and the stream's at once.

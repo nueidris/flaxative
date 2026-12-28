@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# check-install.ps1 - what the Flaxative installer left on this Windows account (desktop shell
+# check-install.ps1 - what the Aurora installer left on this Windows account (desktop shell
 # spec §10.4; #544, #614). For Charles's hand check (docs/acceptance/shell.md) and for the
 # release workflow's installer smoke test.
 #
@@ -22,13 +22,14 @@
 
 [CmdletBinding()]
 param(
-    # The install folder; default: the uninstall entry's InstallLocation, else %LocalAppData%\Flaxative.
+    # The install folder; default: the uninstall entry's InstallLocation, else %LocalAppData%\AuroraFluxer.
     [string]$InstallRoot = '',
     # Missing shortcuts fail the check (exit 2) instead of being reported only.
     [switch]$RequireShortcuts,
     # Only print this one shortcut's target, arguments and AppUserModelID (e.g. a pinned
     # task bar shortcut); exits 1 when its AppUserModelID is not the expected one.
-    [string]$ShortcutFile = ''
+    [string]$ShortcutFile = '',
+    [switch]$Preview
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,12 +37,19 @@ Set-StrictMode -Version 2.0
 
 # The values `cargo xtask package --target windows` packs with (xtask/src/package/velopack.rs;
 # a test there checks this script names them).
-$ExpectedAumid = 'Forked.Flaxative'      # SHORTCUT_AUMID, flaxative_platform::WINDOWS_APP_USER_MODEL_ID
-$PackId = 'Flaxative'                    # PACK_ID: the install folder and the uninstall key
+$ExpectedAumid = 'AuroraContributors.AuroraFluxer'      # SHORTCUT_AUMID, flaxative_platform::WINDOWS_APP_USER_MODEL_ID
+$PackId = 'AuroraFluxer'                    # PACK_ID: the install folder and the uninstall key
 $ShortcutName = 'Aurora.lnk'          # PACK_TITLE + .lnk
 $MainExe = 'flaxative.exe'               # MAIN_EXE
-$LegacyFolder = 'Charles Daoust'         # PACK_AUTHORS: Velopack's `StartMenu` folder (before #614)
+$LegacyFolder = 'Charles Daoust'
+$Publisher = 'Aurora contributors'
 $Schemes = @('flaxative', 'fluxer')
+if ($Preview) {
+    $ExpectedAumid = 'AuroraContributors.AuroraFluxerPreview'
+    $PackId = 'AuroraFluxerPreview'
+    $ShortcutName = 'Aurora Preview.lnk'
+    $Schemes = @('flaxative-preview')
+}
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$PackId"
 
@@ -228,7 +236,7 @@ if (Test-Path -LiteralPath $currentExe) {
     $version = (Get-Item -LiteralPath $currentExe).VersionInfo.ProductVersion
     Write-Output "  $currentExe (version $version)"
 } else {
-    Write-Output "  FAIL: no $currentExe (is Flaxative installed?)"
+    Write-Output "  FAIL: no $currentExe (is Aurora installed?)"
     $failed = $true
 }
 foreach ($name in @('Update.exe', $MainExe)) {
@@ -275,6 +283,15 @@ foreach ($shortcut in $shortcuts) {
     $inRoot = Test-UnderRoot $link.Target $InstallRoot
     $note = if ($inRoot) { 'in the install folder' } else { 'NOT in the install folder' }
     Write-Output "    ($note)"
+    if (-not $inRoot) {
+        if ($shortcut.Required) {
+            Write-Output "    FAIL: required Aurora shortcut points outside $InstallRoot"
+            $failed = $true
+        } else {
+            Write-Output '    Existing shortcut for a different install; ignored.'
+        }
+        continue
+    }
     if ($link.Aumid -eq $ExpectedAumid) {
         Write-Output "    System.AppUserModel.ID: $($link.Aumid) (ok)"
     } else {
@@ -287,8 +304,13 @@ foreach ($shortcut in $shortcuts) {
 Write-Output ''
 Write-Output "Uninstall entry: $UninstallKey"
 if (Test-Path -LiteralPath $UninstallKey) {
+    Write-Output "  (expected publisher: $Publisher)"
     foreach ($name in @('DisplayName', 'DisplayVersion', 'Publisher', 'InstallLocation', 'UninstallString', 'DisplayIcon')) {
         Write-Output "  ${name}: $(Get-RegValue $UninstallKey $name)"
+    }
+    if ((Get-RegValue $UninstallKey 'Publisher') -cne $Publisher) {
+        Write-Output "  FAIL: expected publisher $Publisher"
+        $failed = $true
     }
 } else {
     Write-Output '  none'
@@ -316,7 +338,7 @@ foreach ($scheme in $Schemes) {
         Write-Output "  ${scheme}: nobody"
         continue
     }
-    $owner = if ($command.IndexOf($InstallRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'Flaxative' } else { 'another program' }
+    $owner = if ($command.IndexOf($InstallRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'Aurora' } else { 'another program' }
     Write-Output "  ${scheme}: $owner ($hive) $command"
 }
 

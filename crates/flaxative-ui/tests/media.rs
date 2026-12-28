@@ -175,6 +175,7 @@ fn avatar_placeholder_loaded_and_animated() {
     ));
     let _ = state.images.request(&image.still);
     state.images.update(flaxative_ui::images::Message::Loaded {
+        load_id: state.images.loading_id(&image.still).expect("load in flight"),
         url: image.still.clone(),
         result: Err(ImageError("404".to_owned())),
     });
@@ -192,7 +193,7 @@ fn avatar_placeholder_loaded_and_animated() {
         other => panic!("expected the picture, got {other:?}"),
     };
     let frame = |local: &Local| match local.media.avatar(&me, media::Animate::Hovered) {
-        avatar::Source::Image(handle) => handle.id(),
+        avatar::Source::AnimatedImage(handle) => handle.id(),
         other => panic!("expected a frame, got {other:?}"),
     };
     let first = frame(&local);

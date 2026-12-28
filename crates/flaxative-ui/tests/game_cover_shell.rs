@@ -134,6 +134,7 @@ fn a_failed_or_refused_cover_makes_the_shell_ask_for_the_icon_at_once() {
         let cover = covers[0].0.clone();
 
         daemon.update(UiMessage::Images(ImageMessage::Loaded {
+            load_id: daemon.local().media.images.loading_id(&cover).expect("load in flight"),
             url: cover,
             result: Err(error.clone()),
         }));

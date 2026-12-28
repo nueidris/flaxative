@@ -21,6 +21,8 @@ const READY: &str = include_str!("../../../fixtures/gateway/ready.json");
 const ME: u64 = 1_554_240_000_000_000_001;
 /// Another member: username "ada", display name "Ada L.", nickname "ada" in the guild.
 const ADA: u64 = 1_554_240_000_000_000_002;
+/// The guild of the `READY` fixture.
+const GUILD: Snowflake = Snowflake(1_554_245_914_976_059_392);
 /// Guild text channel "general" of the `READY` fixture.
 const TEXT: Snowflake = Snowflake(1_554_245_923_565_993_984);
 /// Guild text channel "staff" of the `READY` fixture.
@@ -168,6 +170,7 @@ fn mention_in_unselected_channel_notifies() {
             body: "ping".to_owned(),
             channel_id: TEXT,
             message_id: Snowflake(NEW),
+            scope: Some(flaxative_core::NotificationScope::Guild(GUILD)),
             icon: Some(AvatarSource::Default(default_avatar_index(Snowflake(ADA)))),
         }
     );
@@ -203,6 +206,7 @@ fn dm_notifies_even_without_mention() {
             body: "hello there".to_owned(),
             channel_id: DM,
             message_id: Snowflake(NEW),
+            scope: Some(flaxative_core::NotificationScope::DirectMessages),
             icon: Some(AvatarSource::Default(default_avatar_index(Snowflake(ADA)))),
         }
     );

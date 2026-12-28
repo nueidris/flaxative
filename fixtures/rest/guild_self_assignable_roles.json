@@ -2,6 +2,12 @@
   "id": "1533494601170563073",
   "name": "Fixture Guild",
   "owner_id": "1533771692336222210",
+  "system_channel_flags": 0,
+  "afk_timeout": 0,
+  "default_message_notifications": 0,
+  "verification_level": 0,
+  "mfa_level": 0,
+  "explicit_content_filter": 0,
   "features": ["SELF_ASSIGNABLE_ROLES", "SELF_ASSIGNABLE_ROLES_ENABLED"],
   "roles": [
     {

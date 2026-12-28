@@ -125,7 +125,7 @@ pub struct StoredClient {
     /// ([`AccountIdentity::released_token`]).
     pub released_tokens: BTreeSet<AccountKey>,
     /// The listed accounts whose `account.toml` does not name them as the list does (a file
-    /// of an earlier build, or none yet): their file is to be written again.
+    /// of an earlier build, or none yet), or whose migrated voice sliders need saving.
     pub identity_stale: BTreeSet<AccountKey>,
     /// The accounts listed again from their folders at this load (see the module
     /// documentation), for the log.
@@ -196,7 +196,7 @@ pub fn load_client(paths: &Paths) -> Option<StoredClient> {
 pub fn load_client_with(paths: &Paths, exclusive: bool) -> Option<StoredClient> {
     let past_folders = past_account_folders(paths);
     let mut settings_unreadable = false;
-    let (machine, mut accounts, mut removed, mut changed) = match settings::load_machine(paths) {
+    let (machine, mut accounts, mut removed, mut changed) = match settings::load_machine(paths, exclusive) {
         settings::MachineRead::Layout(loaded) => {
             let (machine, accounts, removed) = *loaded;
             (machine, accounts, removed, false)
@@ -400,7 +400,8 @@ pub fn load_client_with(paths: &Paths, exclusive: bool) -> Option<StoredClient> 
                 identity.record.same_identity(record)
                     && identity.released_token == released.contains(&record.key)
             });
-        if !names_it && !unreadable_locals.contains(&record.key) {
+        let migrated = exclusive && read.as_ref().is_some_and(|read| read.volume_curve_stale);
+        if (!names_it || migrated) && !unreadable_locals.contains(&record.key) {
             identity_stale.insert(record.key);
         }
         let local = read.map_or_else(

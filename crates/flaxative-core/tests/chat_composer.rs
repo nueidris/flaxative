@@ -350,6 +350,115 @@ fn member_updated(
 }
 
 #[test]
+fn webhook_replies_cannot_ping_but_plain_bot_replies_can() {
+    let mut app = guild_app();
+    app.messages
+        .by_channel
+        .get_mut(&TEXT)
+        .expect("channel")
+        .items
+        .get_mut(&ADAS)
+        .expect("message")
+        .message
+        .author
+        .bot = true;
+    app.apply(user(UserAction::StartReply {
+        channel_id: TEXT,
+        message_id: ADAS,
+        mention: true,
+    }));
+    let bot_reply = app.chat.composer.by_channel[&TEXT].reply.expect("reply");
+    assert!(bot_reply.can_mention, "ordinary bot without webhook_id stays eligible");
+    assert!(bot_reply.mention);
+
+    app.apply(user(UserAction::CancelReply(TEXT)));
+    app.messages
+        .by_channel
+        .get_mut(&TEXT)
+        .expect("channel")
+        .items
+        .get_mut(&ADAS)
+        .expect("message")
+        .message
+        .webhook_id = Some(ADA);
+    app.apply(user(UserAction::StartReply {
+        channel_id: TEXT,
+        message_id: ADAS,
+        mention: true,
+    }));
+    let webhook_reply = app.chat.composer.by_channel[&TEXT].reply.expect("reply");
+    assert!(!webhook_reply.can_mention);
+    assert!(!webhook_reply.mention, "default is forced off for webhook-authored messages");
+
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    assert!(!mention_on(&app, TEXT), "toggle is rejected");
+    app.chat.confirm = asks_about(true);
+    app.chat.composer.by_channel.get_mut(&TEXT).unwrap().reply.as_mut().unwrap().mention = true;
+    app.apply(user(UserAction::ConfirmReplyMention));
+    assert!(!mention_on(&app, TEXT), "stale confirmation is rejected");
+
+    edit(&mut app, TEXT, "reply without ping");
+    let (_, request) = sent(&send(&mut app, TEXT)).expect("sent");
+    assert_eq!(
+        request.allowed_mentions.map(|mentions| mentions.replied_user),
+        Some(false),
+        "stale mention=true never escapes the eligibility gate",
+    );
+}
+
+#[test]
+fn reply_send_rechecks_late_known_webhook_but_not_history_eviction() {
+    for (webhook, evicted, expected) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let mut app = guild_app();
+        assert!(reply_to_ada(&mut app, true));
+        if evicted {
+            app.messages.by_channel.get_mut(&TEXT).unwrap().items.remove(&ADAS);
+        } else {
+            let mut replacement = message(ADAS, TEXT, ADA, 0, "hi from ada");
+            replacement.author.bot = true;
+            replacement.webhook_id = webhook.then_some(Snowflake(99));
+            app.apply(CoreEvent::Gateway(GatewayEvent::MessageCreate(Box::new(replacement))));
+            assert_eq!(
+                app.messages.by_channel[&TEXT].items[&ADAS].message.webhook_id,
+                webhook.then_some(Snowflake(99))
+            );
+            let shown = composer::composer(&app, TEXT).reply.expect("reply is visible");
+            assert_eq!(shown.can_mention, expected);
+        }
+        // No toggle/confirm after replacement: exercise the actual send boundary.
+        edit(&mut app, TEXT, "hello");
+        let (_, request) = sent(&send(&mut app, TEXT)).expect("sent");
+        assert_eq!(request.message_reference.unwrap().message_id, ADAS);
+        assert_eq!(request.allowed_mentions.unwrap().replied_user, expected);
+    }
+}
+
+#[test]
+fn late_webhook_identity_rejects_stale_reply_mention_confirmation() {
+    let mut app = guild_app();
+    app.apply(ada_updated(&json!({"mention_flags": 2}), &json!({})));
+    assert!(!reply_to_ada(&mut app, true));
+    app.apply(user(UserAction::ToggleReplyMention(TEXT)));
+    assert_eq!(app.chat.confirm, asks_about(true));
+    let mut replacement = message(ADAS, TEXT, ADA, 0, "hi from ada");
+    replacement.webhook_id = Some(Snowflake(99));
+    app.apply(CoreEvent::Gateway(GatewayEvent::MessageCreate(Box::new(replacement))));
+    app.apply(user(UserAction::ConfirmReplyMention));
+    assert_eq!(app.chat.confirm, None);
+    let reply = app.chat.composer.by_channel[&TEXT].reply.unwrap();
+    assert!(!reply.can_mention && !reply.mention);
+    // Eviction must not re-enable a previously ineligible reply.
+    app.messages.by_channel.get_mut(&TEXT).unwrap().items.remove(&ADAS);
+    edit(&mut app, TEXT, "hello");
+    let (_, request) = sent(&send(&mut app, TEXT)).expect("sent");
+    assert!(!request.allowed_mentions.unwrap().replied_user);
+}
+
+#[test]
 fn reply_mention_follows_the_authors_preference() {
     let none = json!({});
     let mut app = guild_app();
@@ -527,10 +636,11 @@ fn own_messages_and_dms_never_ask() {
                 mention: true,
             }));
             assert!(!mention_on(&app, channel));
-            for on in [true, false] {
+            assert!(!app.chat.composer.by_channel[&channel].reply.unwrap().can_mention);
+            for _ in 0..2 {
                 app.apply(user(UserAction::ToggleReplyMention(channel)));
                 assert_eq!(app.chat.confirm, None);
-                assert_eq!(mention_on(&app, channel), on);
+                assert!(!mention_on(&app, channel));
             }
         }
     }
@@ -682,8 +792,8 @@ fn reply_and_pick_in_a_channel_not_selected() {
         mention: true,
     }));
     app.apply(user(UserAction::ToggleReplyMention(DM)));
-    // Off in a DM from the start, so the toggle turns it on; #general's stays on.
-    assert!(reply(&app, DM).expect("replying in the DM").mention);
+    // The DM has no mention toggle; a stale/direct event cannot turn it on.
+    assert!(!reply(&app, DM).expect("replying in the DM").mention);
     assert!(reply(&app, TEXT).expect("replying in #general").mention);
     app.apply(user(UserAction::CancelReply(DM)));
     assert_eq!(reply(&app, DM), None);
@@ -919,6 +1029,166 @@ fn up_on_empty_edits_last_own_editable() {
     let effects = app.apply(user(UserAction::SaveEdit(TEXT)));
     assert!(requests(&effects).is_empty(), "{effects:?}");
     assert!(app.chat.composer.by_channel[&TEXT].edit.is_none());
+}
+
+fn correction_patch(effects: &[Effect]) -> Option<(Snowflake, String)> {
+    assert!(
+        sent(effects).is_none(),
+        "the command itself must never be sent"
+    );
+    requests(effects).into_iter().find_map(|req| match req {
+        ApiRequest::PatchMessage {
+            channel_id,
+            message_id,
+            request,
+        } if *channel_id == TEXT => {
+            Some((*message_id, request.content.clone().expect("edit text")))
+        }
+        _ => None,
+    })
+}
+
+fn cooling_app() -> App {
+    let mut app = guild_app();
+    app.guilds
+        .by_id
+        .get_mut(&GUILD)
+        .expect("guild")
+        .guild
+        .owner_id = RELAY;
+    app.channels
+        .by_id
+        .get_mut(&TEXT)
+        .expect("channel")
+        .rate_limit_per_user = Some(30);
+    app.chat.composer.slowmode.insert(TEXT, 10);
+    assert!(composer(&app, TEXT).slowmode.expect("cooldown").active);
+    app
+}
+
+#[test]
+fn sed_command_edits_the_latest_eligible_own_message() {
+    let mut app = guild_app();
+    edit(&mut app, TEXT, "s/y/Y/g");
+    assert_eq!(
+        correction_patch(&send(&mut app, TEXT)),
+        Some((LAST_MINE, "mY replY".to_owned()))
+    );
+    assert!(app.chat.composer.by_channel[&TEXT].text.is_empty());
+    assert!(app.chat.composer.by_channel[&TEXT].edit.is_none());
+    edit(&mut app, TEXT, "s/older/new");
+    assert!(
+        requests(&send(&mut app, TEXT)).is_empty(),
+        "never search older messages for a match"
+    );
+}
+
+#[test]
+fn sed_keeps_the_wire_text_literal() {
+    let mut app = guild_app();
+    edit(&mut app, TEXT, "s/reply/:) $1 /");
+    assert_eq!(
+        correction_patch(&send(&mut app, TEXT)),
+        Some((LAST_MINE, "my :) $1 ".to_owned()))
+    );
+}
+
+#[test]
+fn sed_no_eligible_message_is_consumed() {
+    let mut app = app_in(TEXT, vec![message(ADAS, TEXT, ADA, 0, "other")]);
+    edit(&mut app, TEXT, "s/other/replaced");
+    assert!(requests(&send(&mut app, TEXT)).is_empty());
+    assert!(app.chat.composer.by_channel[&TEXT].text.is_empty());
+}
+
+#[test]
+fn sed_skips_forwarded_and_poll_messages_and_consumes_a_valid_noop() {
+    let mut forwarded = message(
+        Snowflake(1_554_250_000_000_000_020),
+        TEXT,
+        ME,
+        0,
+        "forwarded",
+    );
+    forwarded.message_snapshots = serde_json::from_value(json!([{
+        "content": "original",
+        "timestamp": "2026-11-11T14:02:07.120Z",
+        "type": 0
+    }]))
+    .expect("forward snapshot");
+    let mut poll = message(Snowflake(1_554_250_000_000_000_021), TEXT, ME, 0, "poll");
+    poll.poll = Some(Box::new(
+        serde_json::from_value(json!({
+            "question": {"text": "question"},
+            "answers": [],
+            "expiry": "2026-11-11T15:02:07.120Z"
+        }))
+        .expect("poll"),
+    ));
+    let mut items = vec![poll, forwarded];
+    items.extend(history(TEXT));
+    let mut app = app_in(TEXT, items);
+    edit(&mut app, TEXT, "s/y/Y/");
+    assert_eq!(
+        correction_patch(&send(&mut app, TEXT)),
+        Some((LAST_MINE, "mY reply".to_owned()))
+    );
+
+    edit(&mut app, TEXT, "s/not-present/replacement/");
+    let effects = send(&mut app, TEXT);
+    assert!(
+        requests(&effects).is_empty(),
+        "no match is a consumed no-op"
+    );
+    assert!(app.chat.composer.by_channel[&TEXT].text.is_empty());
+}
+
+#[test]
+fn malformed_sed_text_sends_normally_but_slowmode_blocks_malformed_and_ordinary_drafts() {
+    let mut malformed = guild_app();
+    edit(&mut malformed, TEXT, "s/search/replacement/x");
+    let effects = send(&mut malformed, TEXT);
+    assert_eq!(
+        sent(&effects).expect("ordinary send").1.content,
+        "s/search/replacement/x"
+    );
+
+    for text in ["s/search/replacement/x", "ordinary draft"] {
+        let mut cooling = cooling_app();
+        edit(&mut cooling, TEXT, text);
+        let effects = send(&mut cooling, TEXT);
+        assert!(requests(&effects).is_empty(), "{text:?}");
+        assert!(sent(&effects).is_none(), "{text:?}");
+        assert_eq!(cooling.chat.composer.by_channel[&TEXT].text, text);
+    }
+}
+
+#[test]
+fn valid_sed_correction_bypasses_slowmode_and_consumes_no_match() {
+    let mut cooling = cooling_app();
+    edit(&mut cooling, TEXT, "  s/y/$1\r\n");
+    assert_eq!(
+        correction_patch(&send(&mut cooling, TEXT)),
+        Some((LAST_MINE, "m$1 reply".to_owned()))
+    );
+    assert!(cooling.chat.composer.by_channel[&TEXT].text.is_empty());
+    assert_eq!(cooling.chat.composer.slowmode[&TEXT], 10);
+
+    // A valid correction is consumed under cooldown even when it has no target match.
+    edit(&mut cooling, TEXT, "s/not-present/replacement/");
+    let effects = send(&mut cooling, TEXT);
+    assert!(requests(&effects).is_empty());
+    assert!(sent(&effects).is_none());
+    assert!(cooling.chat.composer.by_channel[&TEXT].text.is_empty());
+}
+
+#[test]
+fn correction_syntax_in_a_reply_cannot_bypass_slowmode() {
+    let mut app = cooling_app();
+    reply_to_ada(&mut app, false);
+    edit(&mut app, TEXT, "s/y/Y/");
+    assert!(requests(&send(&mut app, TEXT)).is_empty());
+    assert_eq!(app.chat.composer.by_channel[&TEXT].text, "s/y/Y/");
 }
 
 #[test]

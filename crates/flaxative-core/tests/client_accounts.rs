@@ -212,6 +212,96 @@ fn cleared(effects: &Out, owner: AccountKey) -> Option<usize> {
     })
 }
 
+/// The ordinary direct-row intent is separate from expected tab selections and normal
+/// account events. These fixtures drive the actual Client and account reducers offline.
+#[test]
+fn ordinary_tab_routes_preserve_pin_right_holder_guild_context_and_drafts() {
+    use flaxative_core::desktop_tabs::{DesktopTabAction as Tab, DesktopTabSide, OrdinaryRouteNotice};
+    const NEWS: Snowflake = Snowflake(1_554_245_923_565_993_985);
+    const DM: Snowflake = Snowflake(1_554_246_065_299_914_752);
+    let mut client = two_worlds();
+    let a = key(1);
+    let b = key(2);
+    let act = |client: &mut Client, action| client.apply(ClientEvent::Client(ClientAction::DesktopTab(action)));
+    let select = |client: &mut Client, channel| act(client, Tab::NavigateOrdinary { account: a, channel });
+    client.apply(ClientEvent::Client(ClientAction::BringToFront(a)));
+    client.apply(ClientEvent::Account(a, CoreEvent::User(UserAction::SelectGuild(Some(GUILD)))));
+    client.apply(ClientEvent::Account(a, CoreEvent::User(UserAction::SelectChannel(CHANNEL))));
+    for (channel_id, text) in [(CHANNEL, "first draft"), (NEWS, "second draft"), (DM, "dm draft")] {
+        client.apply(ClientEvent::Account(a, CoreEvent::User(UserAction::DraftChanged { channel_id, text: text.to_owned() })));
+    }
+    let drafts = app(&client, 1).ui.drafts.clone();
+    let other_selected = app(&client, 2).ui.selected_channel;
+    act(&mut client, Tab::SetEnabled(true));
+    let left = client.machine().settings.as_ref().unwrap().desktop_tabs.active.unwrap();
+    act(&mut client, Tab::TogglePin(left));
+    act(&mut client, Tab::CreateGroup);
+    let group = client.machine().settings.as_ref().unwrap().desktop_tabs.tabs[0].group;
+    assert!(group.is_some());
+    select(&mut client, NEWS);
+    let tabs = &client.machine().settings.as_ref().unwrap().desktop_tabs;
+    assert_eq!(tabs.tabs.len(), 2);
+    assert_eq!(tabs.tabs[0].channel, CHANNEL);
+    assert!(tabs.tabs[0].pinned);
+    let right = tabs.active.unwrap();
+    assert_ne!(right, left);
+    assert_eq!(tabs.tabs[1].channel, NEWS);
+    assert_eq!(tabs.tabs[1].group, group);
+    assert!(!tabs.tabs[1].pinned);
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(NEWS));
+
+    act(&mut client, Tab::OpenSplit { left, right });
+    act(&mut client, Tab::FocusSplit(DesktopTabSide::Left));
+    select(&mut client, NEWS);
+    let tabs = &client.machine().settings.as_ref().unwrap().desktop_tabs;
+    assert_eq!(tabs.active, Some(left));
+    assert_eq!(tabs.focused_tab(), Some(right));
+    assert_eq!(tabs.tabs[0].channel, CHANNEL);
+    assert_eq!(tabs.tabs[1].channel, NEWS);
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(CHANNEL));
+    assert!(matches!(client.machine().ui.ordinary_tab_notice, Some((owner, _, OrdinaryRouteNotice::FocusComposer)) if owner == a));
+
+    act(&mut client, Tab::TogglePin(left));
+    select(&mut client, DM);
+    let tabs = &client.machine().settings.as_ref().unwrap().desktop_tabs;
+    assert_eq!(tabs.active, Some(left));
+    assert_eq!(tabs.tabs[0].channel, DM);
+    assert_eq!(tabs.tabs[1].channel, NEWS);
+    assert_eq!(tabs.split_focus, DesktopTabSide::Left);
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(DM));
+    assert_eq!(app(&client, 1).ui.selected_guild, None);
+    assert_eq!(app(&client, 1).ui.drafts, drafts);
+    let before = (*tabs).clone();
+    act(&mut client, Tab::NavigateOrdinary { account: b, channel: CHANNEL });
+    assert_eq!(&client.machine().settings.as_ref().unwrap().desktop_tabs, &before);
+    assert_eq!(app(&client, 2).ui.selected_channel, other_selected);
+    assert_eq!(client.front(), Some(a));
+}
+
+#[test]
+fn ordinary_tab_pin_at_cap_refuses_before_account_selection() {
+    use flaxative_core::desktop_tabs::{DesktopTabAction as Tab, OrdinaryRouteNotice, MAX_DESKTOP_TABS};
+    const NEWS: Snowflake = Snowflake(1_554_245_923_565_993_985);
+    let mut client = two_worlds();
+    let a = key(1);
+    let act = |client: &mut Client, action| client.apply(ClientEvent::Client(ClientAction::DesktopTab(action)));
+    client.apply(ClientEvent::Client(ClientAction::BringToFront(a)));
+    client.apply(ClientEvent::Account(a, CoreEvent::User(UserAction::SelectGuild(Some(GUILD)))));
+    client.apply(ClientEvent::Account(a, CoreEvent::User(UserAction::SelectChannel(CHANNEL))));
+    act(&mut client, Tab::SetEnabled(true));
+    let pinned = client.machine().settings.as_ref().unwrap().desktop_tabs.active.unwrap();
+    act(&mut client, Tab::TogglePin(pinned));
+    for _ in 1..MAX_DESKTOP_TABS { act(&mut client, Tab::OpenCurrent); }
+    act(&mut client, Tab::Select(pinned));
+    let before = client.machine().settings.as_ref().unwrap().desktop_tabs.clone();
+    assert_eq!(before.tabs.len(), MAX_DESKTOP_TABS);
+    let effects = act(&mut client, Tab::NavigateOrdinary { account: a, channel: NEWS });
+    assert_eq!(client.machine().settings.as_ref().unwrap().desktop_tabs, before);
+    assert_eq!(app(&client, 1).ui.selected_channel, Some(CHANNEL));
+    assert!(matches!(client.machine().ui.ordinary_tab_notice, Some((owner, _, OrdinaryRouteNotice::CapRefused)) if owner == a));
+    assert!(!effects.iter().any(|(_, effect)| matches!(effect, Effect::Persist(PersistOp::SaveMachineSettings(_)))));
+}
+
 #[test]
 fn disabled_location_tabs_do_not_redirect_account_switches_or_mutate_saved_tabs() {
     use flaxative_core::desktop_tabs::DesktopTabAction as Tab;
@@ -358,7 +448,7 @@ fn revoked(effects: &Out) -> Vec<(Option<AccountKey>, String)> {
         .iter()
         .filter_map(|(key, effect)| match effect {
             Effect::Api {
-                req: ApiRequest::RevokeLogin { token },
+                req: ApiRequest::RevokeLogin { token, .. },
                 ..
             } => Some((*key, token.expose_secret().to_owned())),
             _ => None,
@@ -600,6 +690,301 @@ fn garbage_for_b_never_panics_and_leaves_a_unchanged() {
                 "{name} on a2 changed a1"
             );
         }
+    }
+}
+
+// The historical first-world READY belongs to "charlie", not the "charles" login fixture.
+// Deletion eligibility deliberately checks the record and the current user's identity.
+fn deletion_ready(ready_fixture: &str, login_fixture: &str) -> CoreEvent {
+    let mut ready = payload(ready_fixture);
+    let login: Value = serde_json::from_str(login_fixture).expect("login fixture");
+    ready["user"] = login["user"].clone();
+    gateway("READY", ready)
+}
+
+fn assert_deletion_identity(client: &Client, key: AccountKey, fixture: &str) {
+    let expected = login_user(fixture).id;
+    let record = client.records().iter().find(|record| record.key == key).expect("listed");
+    let session = &client.account(key).expect("account").app.session;
+    assert_eq!(record.user_id, Some(expected), "record must name the signed-in user");
+    assert_eq!(session.user().expect("signed in").id, expected, "READY must match the login");
+    assert_eq!(record.instance, session.instance, "session must use the listed installation");
+}
+
+fn deletion_worlds() -> Client {
+    let mut client = empty_client();
+    let a = first_account(&mut client, &first(), LOGIN_CHARLES);
+    client.apply(ClientEvent::Account(a, deletion_ready(READY, LOGIN_CHARLES)));
+    let (b, _) = add(&mut client, &second(), LOGIN_OTTO);
+    client.apply(ClientEvent::Account(b, deletion_ready(SECOND_READY, LOGIN_OTTO)));
+    assert_eq!((a, b), (key(1), key(2)));
+    assert_deletion_identity(&client, a, LOGIN_CHARLES);
+    assert_deletion_identity(&client, b, LOGIN_OTTO);
+    client
+}
+
+fn deletion_requested(client: &mut Client, owner: AccountKey) -> EffectId {
+    use flaxative_core::settings::{AccountAction, SettingsAction};
+    client.apply(ClientEvent::Account(
+        owner,
+        CoreEvent::Gateway(GatewayEvent::GuildDelete {
+            id: GUILD,
+            unavailable: false,
+        }),
+    ));
+    let action = |step| {
+        ClientEvent::Account(
+            owner,
+            CoreEvent::User(UserAction::Settings(SettingsAction::Account(step))),
+        )
+    };
+    client.apply(action(AccountAction::OpenDelete));
+    let effects = client.apply(action(AccountAction::ConfirmDelete));
+    effects
+        .iter()
+        .find_map(|(key, effect)| match effect {
+            Effect::Api {
+                id,
+                req: ApiRequest::DeleteAccount { .. },
+                ..
+            } if *key == Some(owner) => Some(*id),
+            _ => None,
+        })
+        .expect("confirmed delete request")
+}
+
+fn deletion_success(owner: AccountKey) -> ClientEvent {
+    ClientEvent::Account(
+        owner,
+        CoreEvent::Api(ApiResult::AccountDeleted(Default::default())),
+    )
+}
+
+fn pending_deletion(owner: AccountKey, fixture: &str) -> ClientEvent {
+    let mut me = login_user(fixture);
+    me.pending_deletion_at = Some("2026-12-30T12:00:00Z".parse().expect("timestamp"));
+    ClientEvent::Account(
+        owner,
+        CoreEvent::Gateway(GatewayEvent::UserUpdate(Box::new(me))),
+    )
+}
+
+#[test]
+fn deletion_gateway_forgets_only_the_own_record_and_ignores_late_success() {
+    let mut client = deletion_worlds();
+    let a = key(1);
+    let b = key(2);
+    deletion_requested(&mut client, a);
+    let before = account_state(app(&client, 2));
+    let foreign = client.apply(pending_deletion(a, LOGIN_DORA));
+    assert!(cleared(&foreign, a).is_none());
+    assert!(app(&client, 1).session.user().is_some());
+    let effects = client.apply(pending_deletion(a, LOGIN_CHARLES));
+    assert_eq!(keys(&client), vec![b]);
+    assert_eq!(client.front(), Some(b));
+    assert_eq!(account_state(app(&client, 2)), before);
+    assert!(cleared(&effects, a).is_some());
+    assert!(cleared(&effects, b).is_none());
+    assert!(requested(&effects, a, &ApiRequest::Logout).is_none());
+    assert_eq!(saved(&effects).len(), 1);
+    assert!(client.apply(deletion_success(a)).is_empty());
+    assert!(client.apply(pending_deletion(a, LOGIN_CHARLES)).is_empty());
+}
+
+#[test]
+fn server_deletion_of_background_account_preserves_other_accounts_focused_split() {
+    use flaxative_core::desktop_tabs::{DesktopTabAction as Tab, DesktopTabSide};
+    const NOTES: Snowflake = Snowflake(1_554_296_000_000_000_010);
+    let mut client = deletion_worlds();
+    let a = key(1);
+    let b = key(2);
+    client.apply(ClientEvent::Account(
+        b,
+        CoreEvent::User(UserAction::SelectGuild(Some(GUILD))),
+    ));
+    client.apply(ClientEvent::Account(
+        b,
+        CoreEvent::User(UserAction::SelectChannel(CHANNEL)),
+    ));
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(Tab::SetEnabled(true))));
+    let left = client.machine().settings.as_ref().unwrap().desktop_tabs.active.unwrap();
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(Tab::TogglePin(left))));
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::NavigateOrdinary { account: b, channel: NOTES },
+    )));
+    let right = client.machine().settings.as_ref().unwrap().desktop_tabs.active.unwrap();
+    assert_ne!(right, left);
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::OpenSplit { left, right },
+    )));
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::FocusSplit(DesktopTabSide::Right),
+    )));
+    let before = client.machine().settings.as_ref().unwrap().desktop_tabs.clone();
+    assert_eq!(before.split_focus, DesktopTabSide::Right);
+    assert!(before.shown_split().is_some());
+
+    let effects = client.apply(pending_deletion(a, LOGIN_CHARLES));
+    let after = client.machine().settings.as_ref().unwrap().desktop_tabs.clone();
+    assert_eq!(keys(&client), vec![b]);
+    assert_eq!(after, before);
+    assert!(after.shown_split().is_some());
+    assert!(cleared(&effects, b).is_none());
+}
+
+#[test]
+fn deletion_legacy_success_removes_last_account_without_logout() {
+    let mut client = empty_client();
+    let a = first_account(&mut client, &first(), LOGIN_CHARLES);
+    client.apply(ClientEvent::Account(a, deletion_ready(READY, LOGIN_CHARLES)));
+    assert_deletion_identity(&client, a, LOGIN_CHARLES);
+    deletion_requested(&mut client, a);
+    let effects = client.apply(deletion_success(a));
+    assert!(keys(&client).is_empty());
+    assert_eq!(client.shown().app.session.instance, first());
+    assert!(cleared(&effects, a).is_some());
+    assert!(requested(&effects, a, &ApiRequest::Logout).is_none());
+    assert!(saved(&effects).last().expect("saved").accounts.is_empty());
+}
+
+#[test]
+fn deletion_success_after_revocation_is_scoped_to_the_pending_request() {
+    let mut client = deletion_worlds();
+    let a = key(1);
+    deletion_requested(&mut client, a);
+    let revoked = client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::GatewayState(GatewayState::AuthFailed),
+    ));
+    assert!(cleared(&revoked, a).is_some());
+    assert_eq!(keys(&client), vec![a, key(2)]);
+    let effects = client.apply(deletion_success(a));
+    assert_eq!(keys(&client), vec![key(2)]);
+    assert!(cleared(&effects, a).is_none());
+    assert!(requested(&effects, a, &ApiRequest::Logout).is_none());
+}
+
+#[test]
+fn deletion_failure_disable_and_unsolicited_success_keep_the_record() {
+    let mut client = deletion_worlds();
+    let a = key(1);
+    client.apply(deletion_success(a));
+    assert!(app(&client, 1).session.user().is_some());
+    let id = deletion_requested(&mut client, a);
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::EffectFailed {
+            id,
+            error: CoreError::Unauthorized,
+        },
+    ));
+    client.apply(deletion_success(a));
+    client.apply(ClientEvent::Account(
+        key(2),
+        CoreEvent::Api(ApiResult::AccountDisabled),
+    ));
+    assert_eq!(keys(&client), vec![a, key(2)]);
+    assert!(app(&client, 2).session.user().is_none());
+}
+
+#[test]
+fn deletion_gateway_without_local_request_preserves_other_tabs_and_pending_choice() {
+    use flaxative_core::desktop_tabs::DesktopTabAction as Tab;
+    let mut client = deletion_worlds();
+    let a = key(1);
+    let b = key(2);
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+        Tab::SetEnabled(true),
+    )));
+    for owner in [a, b] {
+        client.apply(ClientEvent::Client(ClientAction::BringToFront(owner)));
+        if owner == b {
+            client.apply(ClientEvent::Client(ClientAction::DesktopTab(Tab::BeginNew)));
+        }
+        client.apply(ClientEvent::Account(
+            owner,
+            CoreEvent::User(UserAction::SelectChannel(CHANNEL)),
+        ));
+    }
+    client.apply(ClientEvent::Client(ClientAction::DesktopTab(Tab::BeginNew)));
+    let before = client
+        .machine()
+        .settings
+        .as_ref()
+        .unwrap()
+        .desktop_tabs
+        .clone();
+    assert!(before.tabs.iter().any(|tab| tab.account == a));
+    assert!(before.tabs.iter().any(|tab| tab.account == b));
+    assert!(before.pending_new_tab);
+    let effects = client.apply(pending_deletion(a, LOGIN_CHARLES));
+    let after = client
+        .machine()
+        .settings
+        .as_ref()
+        .unwrap()
+        .desktop_tabs
+        .clone();
+    assert_eq!(keys(&client), vec![b]);
+    assert!(cleared(&effects, b).is_none());
+    assert_eq!(after.active, before.active);
+    assert!(after.pending_new_tab);
+    assert_eq!(
+        after.tabs,
+        before
+            .tabs
+            .into_iter()
+            .filter(|tab| tab.account == b)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn deletion_success_after_changing_instance_and_back_is_stale() {
+    let mut client = deletion_worlds();
+    let a = key(1);
+    deletion_requested(&mut client, a);
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::GatewayState(GatewayState::AuthFailed),
+    ));
+    for instance in [second(), first()] {
+        client.apply(ClientEvent::Account(
+            a,
+            CoreEvent::User(UserAction::SetInstance(instance)),
+        ));
+        client.apply(deletion_success(a));
+        assert_eq!(keys(&client), vec![a, key(2)]);
+    }
+}
+
+#[test]
+fn deletion_with_mismatched_ready_identity_keeps_the_record() {
+    // Deliberately keep the historic mismatched fixture as a negative control.
+    let mut client = two_worlds();
+    let a = key(1);
+    let recorded = login_user(LOGIN_CHARLES).id;
+    let current = app(&client, 1).session.user().expect("signed in").clone();
+    let record = client.records().iter().find(|record| record.key == a).expect("listed");
+    assert_eq!(record.user_id, Some(recorded));
+    assert_ne!(recorded, current.id, "this fixture must have mismatched identities");
+    let mut current_pending = current.clone();
+    current_pending.pending_deletion_at = Some("2026-12-30T12:00:00Z".parse().expect("timestamp"));
+    let before = account_state(app(&client, 2));
+    deletion_requested(&mut client, a);
+    for event in [
+        pending_deletion(a, LOGIN_CHARLES),
+        ClientEvent::Account(a, CoreEvent::Gateway(GatewayEvent::UserUpdate(Box::new(current_pending)))),
+        deletion_success(a),
+    ] {
+        let effects = client.apply(event);
+        assert_eq!(keys(&client), vec![a, key(2)]);
+        let record = client.records().iter().find(|record| record.key == a).expect("listed");
+        assert_eq!(record.user_id, Some(recorded));
+        assert_eq!(app(&client, 1).session.user().expect("still signed in").id, current.id);
+        assert_eq!(account_state(app(&client, 2)), before);
+        assert!(cleared(&effects, a).is_none());
+        assert!(cleared(&effects, key(2)).is_none());
     }
 }
 
@@ -1229,11 +1614,17 @@ fn relogin_as_a_user_signed_in_elsewhere_fronts_that_account() {
 }
 
 #[test]
-fn a_record_compares_instances_by_origin() {
-    // The same user, on the same origin under another path: the same account.
+fn a_record_takes_a_login_only_on_its_own_base_url() {
+    // The same user id on the same origin under another path may be another installation's
+    // (#29): refused, and the record stays on its own.
     let mut client = rejected();
     let with_path = Url::parse("http://localhost:4568/app").expect("url");
     sign_in(&mut client, key(2), &with_path, LOGIN_OTTO);
+    assert_eq!(keys(&client), vec![key(1), key(2)]);
+    assert!(app(&client, 2).session.user().is_none());
+    assert_eq!(client.records()[1].instance, second());
+
+    sign_in(&mut client, key(2), &second(), LOGIN_OTTO);
     assert_eq!(keys(&client), vec![key(1), key(2)]);
     assert!(app(&client, 2).session.user().is_some());
 }

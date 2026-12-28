@@ -47,6 +47,7 @@ pub struct ComposerModel {
 pub struct ReplyModel {
     pub message_id: Snowflake,
     pub author_id: Snowflake,
+    pub can_mention: bool,
     /// The author's name as the message list shows it.
     pub author_name: String,
     pub mention: bool,
@@ -211,6 +212,7 @@ fn reply(app: &App, draft: &Draft) -> Option<ReplyModel> {
     Some(ReplyModel {
         message_id: reply.message_id,
         author_id: author.id,
+        can_mention: reply.can_mention && record.message.webhook_id.is_none(),
         author_name,
         mention: reply.mention,
     })

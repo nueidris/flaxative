@@ -521,6 +521,7 @@ fn send_with_files_emits_upload_job_multipart() {
         draft.text = "  look at these  ".to_owned();
         draft.reply = Some(ReplyTo {
             message_id: REPLIED,
+            can_mention: true,
             mention: false,
         });
     }
@@ -774,6 +775,7 @@ fn cancel_emits_cancel_and_restores_draft() {
         draft.text = "caption".to_owned();
         draft.reply = Some(ReplyTo {
             message_id: REPLIED,
+            can_mention: true,
             mention: true,
         });
     }
@@ -1097,6 +1099,76 @@ fn done(app: &mut App, nonce: &str, channel_id: Snowflake, id: u64) -> Vec<Effec
         nonce: nonce.to_owned(),
         message: Box::new(message),
     }))
+}
+
+/// A real loaded fixture target, not a hand-inserted ReplyTo.
+fn reply_target(app: &mut App, webhook: bool) {
+    let mut target: Message = serde_json::from_str(MESSAGE_ATTACHMENTS).unwrap();
+    target.id = REPLIED;
+    target.channel_id = TEXT;
+    target.author.id = ADA;
+    target.author.bot = true;
+    target.webhook_id = webhook.then_some(Snowflake(99));
+    target.nonce = None;
+    app.apply(CoreEvent::Gateway(GatewayEvent::MessageCreate(Box::new(target))));
+}
+
+fn start_upload_reply(app: &mut App) {
+    reply_target(app, false);
+    app.apply(user(UserAction::StartReply {
+        channel_id: TEXT,
+        message_id: REPLIED,
+        mention: true,
+    }));
+    assert!(app.chat.composer.by_channel[&TEXT].reply.unwrap().mention);
+}
+
+#[test]
+fn upload_reply_rechecks_late_known_webhook_at_preparation() {
+    let mut app = logged_in();
+    start_upload_reply(&mut app);
+    reply_target(&mut app, true);
+    add(&mut app, TEXT, vec![png(1, "a.png")]);
+    let spec = send(&mut app, TEXT);
+    assert_eq!(spec.request.message_reference.unwrap().message_id, REPLIED);
+    assert!(!spec.request.allowed_mentions.unwrap().replied_user);
+}
+
+#[test]
+fn queued_upload_reply_rechecks_late_known_webhook_at_dispatch() {
+    let mut app = logged_in();
+    send_in_order(&mut app, true);
+    let (first, _) = send_file(&mut app, TEXT, png(1, "a.png"));
+    start_upload_reply(&mut app);
+    let (second, started) = send_file(&mut app, TEXT, png(2, "b.png"));
+    assert!(started.is_empty());
+    assert!(app.chat.uploads.jobs[&second].spec.request.allowed_mentions.as_ref().unwrap().replied_user);
+    reply_target(&mut app, true);
+    let effects = done(&mut app, &first, TEXT, 1_569_900_000_000_000_001);
+    let jobs = starts(&effects);
+    let [job] = jobs.as_slice() else { panic!("{jobs:?}"); };
+    assert_eq!(job.nonce, second);
+    assert_eq!(job.request.message_reference.as_ref().unwrap().message_id, REPLIED);
+    assert!(!job.request.allowed_mentions.as_ref().unwrap().replied_user);
+}
+
+#[test]
+fn retried_upload_reply_rechecks_late_known_webhook_at_dispatch() {
+    let mut app = logged_in();
+    start_upload_reply(&mut app);
+    let (nonce, started) = send_file(&mut app, TEXT, png(1, "a.png"));
+    assert!(started[0].request.allowed_mentions.as_ref().unwrap().replied_user);
+    app.apply(CoreEvent::Upload(UploadEvent::Failed {
+        nonce: nonce.clone(),
+        error: CoreError::Network("connection reset".to_owned()),
+    }));
+    reply_target(&mut app, true);
+    let effects = app.apply(user(UserAction::RetrySend { nonce: nonce.clone() }));
+    let jobs = starts(&effects);
+    let [job] = jobs.as_slice() else { panic!("{jobs:?}"); };
+    assert_eq!(job.nonce, nonce);
+    assert_eq!(job.request.message_reference.as_ref().unwrap().message_id, REPLIED);
+    assert!(!job.request.allowed_mentions.as_ref().unwrap().replied_user);
 }
 
 #[test]

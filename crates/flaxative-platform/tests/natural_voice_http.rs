@@ -35,6 +35,7 @@ fn asset(url: Url, bytes: &[u8]) -> Asset {
         sha256: Sha256::digest(bytes).into(),
         size: bytes.len() as u64,
         kind: AssetKind::AppImage,
+        velopack: None,
     }
 }
 

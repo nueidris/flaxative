@@ -89,8 +89,8 @@ pub enum ApplyError {
     Unsupported,
 }
 
-/// Whether the running app is a Velopack install: Velopack's `UpdateManager` can be created
-/// for it (on Windows); never elsewhere.
+/// Whether the running app has the expected Velopack installation identity (Windows only).
+/// Do not instantiate the SDK locator: its constructor can create or copy updater files.
 #[derive(Debug, Clone, Default)]
 pub struct VelopackInstallProbe;
 
@@ -107,16 +107,26 @@ impl VelopackProbe for VelopackInstallProbe {
     }
 }
 
-/// Velopack's startup hook, the very first call in `main` (Text chat 74): handles the
-/// installer's hook arguments (it may exit or restart the process) and, with
-/// `set_auto_apply_on_startup(false)`, never applies a pending update by itself — updates are
-/// applied only by [`VelopackUpdater::apply_on_exit`], so "install on quit" off means off.
-/// Does nothing off Windows.
-pub fn startup_hook() {
-    #[cfg(windows)]
-    velopack::VelopackApp::build()
-        .set_auto_apply_on_startup(false)
-        .run();
+/// Acknowledge only the pinned Velopack fast-callback protocol. No app callbacks are
+/// registered. The SDK exits 0 for these requests before opening its locator (1.2.161
+/// `app.rs::call_fast_hook`); preserve that existing inert contract, not an update operation.
+/// Ordinary startup, diagnostics, first run and restart never enter SDK startup while
+/// managed updating is disabled: even auto_apply=false still enumerates and deletes packages.
+/// Return true on Windows for an acknowledged callback so main exits without starting UI.
+#[must_use]
+pub fn startup_hook(args: &[String]) -> bool {
+    cfg!(windows) && fast_callback(args)
+}
+
+fn fast_callback(args: &[String]) -> bool {
+    args.len() >= 2
+        && matches!(
+            args[0].to_ascii_lowercase().as_str(),
+            "--veloapp-install"
+                | "--veloapp-updated"
+                | "--veloapp-obsolete"
+                | "--veloapp-uninstall"
+        )
 }
 
 #[cfg(windows)]
@@ -125,6 +135,8 @@ pub use imp::{PendingUpdate, VelopackUpdater, abandoned_download_running};
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsString;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
     use std::sync::{Mutex, PoisonError, mpsc};
     use std::time::Duration;
 
@@ -135,7 +147,12 @@ mod imp {
 
     use super::{ApplyError, VelopackOptions, check_agrees, progress_to_bytes, update_options};
     use crate::update::download::{CancelToken, DownloadError};
-    use crate::update::http::FEED_BASE;
+
+    /// The package id the installer is packed with (`xtask package`; a test there compares them).
+    #[cfg(not(feature = "preview"))]
+    pub(super) const PACK_ID: &str = "AuroraFluxer";
+    #[cfg(feature = "preview")]
+    pub(super) const PACK_ID: &str = "AuroraFluxerPreview";
 
     /// How often a running download looks at its cancel token.
     const POLL: Duration = Duration::from_millis(100);
@@ -168,8 +185,56 @@ mod imp {
     }
 
     pub(super) fn is_installed() -> bool {
-        // No request is made: creating the manager only reads the install's own manifest.
-        UpdateManager::new(HttpSource::new(FEED_BASE), None, None).is_ok()
+        std::env::current_exe().is_ok_and(|exe| readonly_installed_at(&exe))
+    }
+
+    // FILE_ATTRIBUTE_REPARSE_POINT includes junctions as well as symbolic links.
+    pub(super) const fn has_reparse_point(attributes: u32) -> bool {
+        attributes & 0x400 != 0
+    }
+
+    fn plain_metadata(path: &Path) -> Option<std::fs::Metadata> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        (!has_reparse_point(metadata.file_attributes())).then_some(metadata)
+    }
+
+    /// Read-only evidence of the exact packaged current directory, not permission to use
+    /// the updater. No ancestor search, packages enumeration or SDK locator construction.
+    pub(super) fn readonly_installed_at(exe: &Path) -> bool {
+        let (Some(current), Some(exe_name)) =
+            (exe.parent(), exe.file_name().and_then(|s| s.to_str()))
+        else {
+            return false;
+        };
+        let Some(root) = current.parent() else {
+            return false;
+        };
+        if !current
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("current"))
+            || !plain_metadata(root).is_some_and(|m| m.is_dir())
+            || !plain_metadata(current).is_some_and(|m| m.is_dir())
+            || !plain_metadata(exe).is_some_and(|m| m.is_file())
+            || !plain_metadata(&root.join("Update.exe")).is_some_and(|m| m.is_file())
+        {
+            return false;
+        }
+        let manifest_path = current.join("sq.version");
+        if !plain_metadata(&manifest_path).is_some_and(|m| m.is_file() && m.len() <= 1024 * 1024) {
+            return false;
+        }
+        // This method reads/parses only this one manifest, unlike constructing a locator.
+        // Require this build's pack ID and also the packaged AUMID.
+        let config = velopack::locator::VelopackLocatorConfig {
+            ManifestPath: manifest_path,
+            ..Default::default()
+        };
+        config.load_manifest().is_ok_and(|manifest| {
+            manifest.id.eq_ignore_ascii_case(PACK_ID)
+                && manifest.main_exe.eq_ignore_ascii_case(exe_name)
+                && manifest.shortcut_aumid == crate::WINDOWS_APP_USER_MODEL_ID
+        })
     }
 
     /// A downloaded package that waits to be applied.
@@ -446,6 +511,130 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("\";"))
             .expect("VPK_VERSION");
         assert_eq!(locked, vpk);
+    }
+
+    #[test]
+    fn startup_acknowledges_only_pinned_fast_callback_protocol() {
+        // The SDK exits 0 even without a registered callback or parsable version; the
+        // app itself performs no install/update. VELOPACK_DEBUG cannot bypass our guard.
+        for flag in [
+            "--veloapp-install",
+            "--VELOAPP-UPDATED",
+            "--veloapp-obsolete",
+            "--veloapp-uninstall",
+        ] {
+            for value in ["2026.1227.1", "not-a-version"] {
+                let args = vec![flag.to_owned(), value.to_owned()];
+                assert!(fast_callback(&args));
+                assert_eq!(startup_hook(&args), cfg!(windows));
+            }
+            assert!(!fast_callback(&[flag.to_owned()]));
+        }
+        for args in [
+            vec![],
+            vec!["--debug-info".to_owned()],
+            vec!["--help".to_owned()],
+            vec!["--veloapp-unknown".to_owned(), "1.0.0".to_owned()],
+            vec!["--version".to_owned(), "--veloapp-install".to_owned()],
+        ] {
+            assert!(!startup_hook(&args));
+            assert!(!fast_callback(&args));
+        }
+    }
+
+    #[cfg(windows)]
+    fn installed_fixture(
+        root: &std::path::Path,
+        id: &str,
+        main_exe: &str,
+        aumid: &str,
+    ) -> std::path::PathBuf {
+        let current = root.join("current");
+        std::fs::create_dir_all(&current).expect("fixture current");
+        let exe = current.join("flaxative.exe");
+        std::fs::write(&exe, b"fixture exe").unwrap();
+        std::fs::write(root.join("Update.exe"), b"fixture updater").unwrap();
+        std::fs::write(current.join("sq.version"), format!(
+            "<package><metadata><id>{id}</id><version>2026.1227.1</version><title>Fixture</title><authors>Fixture</authors><description>Fixture</description><mainExe>{main_exe}</mainExe><shortcutAumid>{aumid}</shortcutAumid></metadata></package>"
+        )).unwrap();
+        exe
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabled_managed_detection_leaves_missing_and_foreign_packages_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = installed_fixture(
+            root,
+            imp::PACK_ID,
+            "flaxative.exe",
+            crate::WINDOWS_APP_USER_MODEL_ID,
+        );
+        assert!(!startup_hook(&[]));
+        assert!(!startup_hook(&["--debug-info".to_owned()]));
+        assert!(imp::readonly_installed_at(&exe));
+        assert!(!root.join("packages").exists());
+        assert!(!root.join(".velopack_dir_test").exists());
+        let packages = root.join("packages");
+        std::fs::create_dir(&packages).unwrap();
+        let unrelated = packages.join("Foreign-1.0.0-full.nupkg");
+        std::fs::write(&unrelated, b"foreign package sentinel").unwrap();
+        std::fs::write(root.join(".velopack_dir_test"), b"probe sentinel").unwrap();
+        assert!(imp::readonly_installed_at(&exe));
+        assert_eq!(
+            std::fs::read(&unrelated).unwrap(),
+            b"foreign package sentinel"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".velopack_dir_test")).unwrap(),
+            b"probe sentinel"
+        );
+        assert_eq!(std::fs::read_dir(&packages).unwrap().count(), 1);
+        for (bad_id, bad_exe, bad_aumid) in [
+            ("Foreign", "flaxative.exe", crate::WINDOWS_APP_USER_MODEL_ID),
+            (imp::PACK_ID, "other.exe", crate::WINDOWS_APP_USER_MODEL_ID),
+            (imp::PACK_ID, "flaxative.exe", "foreign.AUMID"),
+        ] {
+            let foreign = installed_fixture(root, bad_id, bad_exe, bad_aumid);
+            assert!(!imp::readonly_installed_at(&foreign));
+            assert_eq!(
+                std::fs::read(&unrelated).unwrap(),
+                b"foreign package sentinel"
+            );
+        }
+        std::fs::remove_file(root.join("current").join("sq.version")).unwrap();
+        assert!(!imp::readonly_installed_at(&exe));
+        let loose = root.join("loose.exe");
+        std::fs::write(&loose, b"fixture").unwrap();
+        assert!(!imp::readonly_installed_at(&loose));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_install_probe_rejects_reparse_metadata() {
+        assert!(imp::has_reparse_point(0x400));
+        assert!(imp::has_reparse_point(0x410));
+        assert!(!imp::has_reparse_point(0x20));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("real");
+        let exe = installed_fixture(
+            &root,
+            imp::PACK_ID,
+            "flaxative.exe",
+            crate::WINDOWS_APP_USER_MODEL_ID,
+        );
+        assert!(imp::readonly_installed_at(&exe));
+        let alias = dir.path().join("alias");
+        match std::os::windows::fs::symlink_dir(&root, &alias) {
+            Ok(()) => assert!(!imp::readonly_installed_at(
+                &alias.join("current").join("flaxative.exe")
+            )),
+            Err(error)
+                if error.raw_os_error() == Some(1314)
+                    || error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => panic!("fixture symlink failed: {error}"),
+        }
     }
 
     #[cfg(windows)]

@@ -1,6 +1,6 @@
 //! The Windows package: a Velopack installer (`vpk pack`) of the staged app folder.
 //!
-//! Auto-update spec §5.3 (decision 3): a per-user install under `%LocalAppData%\Flaxative`,
+//! Auto-update spec §5.3 (decision 3): a per-user install under `%LocalAppData%\AuroraFluxer`,
 //! shortcuts on the Desktop and in the Start menu (desktop shell spec §10.4, #614) and an
 //! uninstall entry; the install folder holds `flaxative.exe`, the
 //! FFmpeg DLLs next to it (the LGPL lets a user replace them) and `licenses\`. `vpk` (the
@@ -20,14 +20,14 @@ use super::Variant;
 /// The `vpk` CLI version (nuget.org) the installer is packed with; Text chat 72 pins the
 /// `velopack` crate to the same version.
 pub const VPK_VERSION: &str = "1.2.161";
-/// Velopack's package id: the install folder (`%LocalAppData%\Flaxative`) and the prefix of
+/// Velopack's package id: the install folder (`%LocalAppData%\AuroraFluxer`) and the prefix of
 /// the files `vpk` writes.
-pub const PACK_ID: &str = "Flaxative";
+pub const PACK_ID: &str = "AuroraFluxer";
 /// The installer's and the uninstall entry's title: `flaxative_platform::APP_DISPLAY_NAME` (a
 /// test compares them; xtask does not depend on the client's crates).
 pub const PACK_TITLE: &str = super::branding::name(false);
 /// The installer's publisher.
-pub const PACK_AUTHORS: &str = "Charles Daoust";
+pub const PACK_AUTHORS: &str = "Aurora contributors";
 /// Where the installer puts its shortcuts (`vpk pack --shortcuts`, Velopack's
 /// `ShortcutLocation` names as `vpk [win] pack -H` of [`VPK_VERSION`] lists them): the
 /// Desktop, and the Start menu's own folder (`StartMenuRoot`; `StartMenu` is a subfolder named
@@ -40,7 +40,7 @@ pub const MAIN_EXE: &str = "flaxative.exe";
 /// the process and its toasts use (a test compares them). Without it Velopack gives the
 /// shortcut and the process `velopack.<packId>`, and Windows may drop toasts raised under
 /// the client's own id (#544).
-pub const SHORTCUT_AUMID: &str = "Forked.Flaxative";
+pub const SHORTCUT_AUMID: &str = "AuroraContributors.AuroraFluxer";
 
 /// What `vpk pack` packs.
 pub struct PackInput<'a> {
@@ -384,7 +384,7 @@ mod tests {
 
     /// The fixture feed's release version and its full package's file name.
     const VERSION: &str = "2026.1113.412";
-    const NUPKG: &str = "Flaxative-2026.1113.412-nightly-full.nupkg";
+    const NUPKG: &str = "AuroraFluxer-2026.1113.412-nightly-full.nupkg";
 
     fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/velopack")
@@ -401,11 +401,11 @@ mod tests {
         .expect("copy the feed fixture");
         fs::copy(fixtures().join("fake-full.nupkg"), dir.path().join(NUPKG))
             .expect("copy the package fixture");
-        fs::write(dir.path().join("Flaxative-nightly-Setup.exe"), b"MZ").expect("setup");
+        fs::write(dir.path().join("AuroraFluxer-nightly-Setup.exe"), b"MZ").expect("setup");
         fs::write(dir.path().join("assets.nightly.json"), b"[]").expect("assets");
         fs::write(dir.path().join("RELEASES-nightly"), b"").expect("RELEASES");
         if portable {
-            fs::write(dir.path().join("Flaxative-nightly-Portable.zip"), b"PK").expect("zip");
+            fs::write(dir.path().join("AuroraFluxer-nightly-Portable.zip"), b"PK").expect("zip");
         }
         dir
     }
@@ -563,9 +563,9 @@ mod tests {
         assert_eq!(value(&args, "--packVersion"), "2026.105.412");
         assert_eq!(value(&args, "--packDir"), "stage/app");
         assert_eq!(value(&args, "--packTitle"), "Aurora");
-        assert_eq!(value(&args, "--packAuthors"), "Charles Daoust");
+        assert_eq!(value(&args, "--packAuthors"), "Aurora contributors");
         assert_eq!(value(&args, "--shortcuts"), "Desktop,StartMenuRoot");
-        assert_eq!(value(&args, "--aumid"), "Forked.Flaxative");
+        assert_eq!(value(&args, "--aumid"), "AuroraContributors.AuroraFluxer");
         assert_eq!(value(&args, "--runtime"), "win-x64");
         assert_eq!(value(&args, "--icon"), "packaging/windows/flaxative.ico");
         assert_eq!(value(&args, "--delta"), "None");
@@ -590,7 +590,7 @@ mod tests {
                 "--yes",
                 "pack",
                 "--packId",
-                "Flaxative",
+                "AuroraFluxer",
                 "--packVersion",
                 "2026.105.412",
                 "--packDir",
@@ -600,11 +600,11 @@ mod tests {
                 "--packTitle",
                 "Aurora",
                 "--packAuthors",
-                "Charles Daoust",
+                "Aurora contributors",
                 "--shortcuts",
                 "Desktop,StartMenuRoot",
                 "--aumid",
-                "Forked.Flaxative",
+                "AuroraContributors.AuroraFluxer",
                 "--runtime",
                 "win-x64",
                 "--icon",
@@ -626,9 +626,12 @@ mod tests {
             variant: Variant::Preview,
             ..input(&paths, "nightly")
         });
-        assert_eq!(value(&preview, "--packId"), "FlaxativePreview");
+        assert_eq!(value(&preview, "--packId"), "AuroraFluxerPreview");
         assert_eq!(value(&preview, "--packTitle"), "Aurora Preview");
-        assert_eq!(value(&preview, "--aumid"), "Forked.FlaxativePreview");
+        assert_eq!(
+            value(&preview, "--aumid"),
+            "AuroraContributors.AuroraFluxerPreview"
+        );
         // Everything else is the standard package's, in the same order.
         let standard = args(&input(&paths, "nightly"));
         let expected: Vec<String> = standard
@@ -636,9 +639,9 @@ mod tests {
             .enumerate()
             .map(
                 |(at, arg)| match at.checked_sub(1).map(|flag| standard[flag].as_str()) {
-                    Some("--packId") => "FlaxativePreview".to_owned(),
+                    Some("--packId") => "AuroraFluxerPreview".to_owned(),
                     Some("--packTitle") => "Aurora Preview".to_owned(),
-                    Some("--aumid") => "Forked.FlaxativePreview".to_owned(),
+                    Some("--aumid") => "AuroraContributors.AuroraFluxerPreview".to_owned(),
                     _ => arg.clone(),
                 },
             )
@@ -652,13 +655,14 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/flaxative-platform/src/lib.rs"),
         )
         .expect("read flaxative-platform's lib.rs");
-        assert_eq!(Variant::Preview.pack_title(), super::super::branding::name(true));
-        for line in [
-            format!(
-                "pub const WINDOWS_APP_USER_MODEL_ID: &str = \"{}\";",
-                Variant::Preview.shortcut_aumid()
-            ),
-        ] {
+        assert_eq!(
+            Variant::Preview.pack_title(),
+            super::super::branding::name(true)
+        );
+        for line in [format!(
+            "pub const WINDOWS_APP_USER_MODEL_ID: &str = \"{}\";",
+            Variant::Preview.shortcut_aumid()
+        )] {
             assert!(
                 lib.contains(&line),
                 "{line} not in flaxative-platform's lib.rs"
@@ -672,11 +676,11 @@ mod tests {
         let message = format!(
             "{:#}",
             check_output(dir.path(), VERSION, "nightly", Variant::Preview)
-                .expect_err("a Flaxative package is not a Preview package")
+                .expect_err("a standard package is not a Preview package")
         );
-        assert!(message.contains("FlaxativePreview"), "{message}");
+        assert!(message.contains("AuroraFluxerPreview"), "{message}");
         edit_feed(dir.path(), |asset| {
-            asset["PackageId"] = "FlaxativePreview".into();
+            asset["PackageId"] = "AuroraFluxerPreview".into();
         });
         check_output(dir.path(), VERSION, "nightly", Variant::Preview).expect("a Preview package");
         assert!(check_output(dir.path(), VERSION, "nightly", Variant::Standard).is_err());
@@ -693,11 +697,11 @@ mod tests {
     }
 
     #[test]
-    fn branded_installer_title_keeps_package_identity_stable() {
+    fn aurora_installer_keeps_the_runtime_executable_name() {
         assert_eq!(PACK_TITLE, "Aurora");
-        assert_eq!(PACK_ID, "Flaxative");
+        assert_eq!(PACK_ID, "AuroraFluxer");
         assert_eq!(MAIN_EXE, "flaxative.exe");
-        assert_eq!(SHORTCUT_AUMID, "Forked.Flaxative");
+        assert_eq!(SHORTCUT_AUMID, "AuroraContributors.AuroraFluxer");
     }
 
     #[test]
@@ -715,12 +719,35 @@ mod tests {
     }
 
     #[test]
+    fn pack_ids_are_the_ones_the_install_probe_expects() {
+        let probe = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/flaxative-platform/src/update/velopack.rs"),
+        )
+        .expect("read flaxative-platform's update/velopack.rs")
+        .replace("\r\n", "\n");
+        for (cfg, variant) in [
+            ("#[cfg(not(feature = \"preview\"))]", Variant::Standard),
+            ("#[cfg(feature = \"preview\")]", Variant::Preview),
+        ] {
+            let constant = format!(
+                "    {cfg}\n    pub(super) const PACK_ID: &str = \"{}\";",
+                variant.pack_id()
+            );
+            assert!(probe.contains(&constant), "{constant}");
+        }
+    }
+
+    #[test]
     fn check_output_accepts_one_full_package() {
         let dir = vpk_output(false);
         let output =
             check_output(dir.path(), VERSION, "nightly", Variant::Standard).expect("valid output");
         let nupkg = fs::read(fixtures().join("fake-full.nupkg")).unwrap();
-        assert_eq!(output.setup, dir.path().join("Flaxative-nightly-Setup.exe"));
+        assert_eq!(
+            output.setup,
+            dir.path().join("AuroraFluxer-nightly-Setup.exe")
+        );
         assert_eq!(output.full_nupkg, dir.path().join(NUPKG));
         assert_eq!(output.feed_json, dir.path().join("releases.nightly.json"));
         assert_eq!(
@@ -768,10 +795,10 @@ mod tests {
     #[test]
     fn check_output_refuses_a_path_in_file_name() {
         for name in [
-            "../Flaxative-2026.1113.412-nightly-full.nupkg",
-            "sub/Flaxative-2026.1113.412-nightly-full.nupkg",
-            "sub\\Flaxative-2026.1113.412-nightly-full.nupkg",
-            "C:Flaxative-2026.1113.412-nightly-full.nupkg",
+            "../AuroraFluxer-2026.1113.412-nightly-full.nupkg",
+            "sub/AuroraFluxer-2026.1113.412-nightly-full.nupkg",
+            "sub\\AuroraFluxer-2026.1113.412-nightly-full.nupkg",
+            "C:AuroraFluxer-2026.1113.412-nightly-full.nupkg",
             "..",
             "",
         ] {
@@ -826,7 +853,7 @@ mod tests {
     #[test]
     fn check_output_requires_one_setup_exe() {
         let dir = vpk_output(false);
-        fs::remove_file(dir.path().join("Flaxative-nightly-Setup.exe")).unwrap();
+        fs::remove_file(dir.path().join("AuroraFluxer-nightly-Setup.exe")).unwrap();
         assert!(
             error(check_output(
                 dir.path(),
@@ -839,7 +866,7 @@ mod tests {
 
         let dir = vpk_output(false);
         fs::write(
-            dir.path().join("Flaxative-2026.1113.412-win-x64-Setup.exe"),
+            dir.path().join("Aurora-2026.1113.412-win-x64-Setup.exe"),
             b"MZ",
         )
         .unwrap();
@@ -855,12 +882,12 @@ mod tests {
 
         // The renamed installer is the one.
         let dir = vpk_output(false);
-        let setup = rename_setup(dir.path(), "Flaxative-2026.1113.412-win-x64-Setup.exe").unwrap();
+        let setup = rename_setup(dir.path(), "Aurora-2026.1113.412-win-x64-Setup.exe").unwrap();
         assert_eq!(
             setup,
-            dir.path().join("Flaxative-2026.1113.412-win-x64-Setup.exe")
+            dir.path().join("Aurora-2026.1113.412-win-x64-Setup.exe")
         );
-        assert!(!dir.path().join("Flaxative-nightly-Setup.exe").exists());
+        assert!(!dir.path().join("AuroraFluxer-nightly-Setup.exe").exists());
         assert_eq!(
             check_output(dir.path(), VERSION, "nightly", Variant::Standard)
                 .unwrap()
@@ -880,7 +907,11 @@ mod tests {
         ));
         assert!(message.contains("Portable.zip"), "{message}");
         remove_portable(dir.path()).unwrap();
-        assert!(!dir.path().join("Flaxative-nightly-Portable.zip").exists());
+        assert!(
+            !dir.path()
+                .join("AuroraFluxer-nightly-Portable.zip")
+                .exists()
+        );
         check_output(dir.path(), VERSION, "nightly", Variant::Standard)
             .expect("valid without the zip");
         // Nothing to remove is not an error.
@@ -941,13 +972,59 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         remove_portable(&out).unwrap();
-        let setup = rename_setup(&out, "Flaxative-2026.1113.412-win-x64-Setup.exe").unwrap();
+        let setup = rename_setup(&out, "Aurora-2026.1113.412-win-x64-Setup.exe").unwrap();
         let checked =
             check_output(&out, VERSION, "nightly", Variant::Standard).expect("vpk's output passes");
         assert_eq!(checked.setup, setup);
         assert_eq!(
             checked.package.name,
-            "Flaxative-2026.1113.412-nightly-full.nupkg"
+            "AuroraFluxer-2026.1113.412-nightly-full.nupkg"
         );
+        if cfg!(windows) {
+            assert_packed_identity(&checked.full_nupkg);
+        }
+    }
+
+    /// Prints a real package's entry names and its `.nuspec`, the evidence of vpk's layout,
+    /// and checks only the identity in that `.nuspec`.
+    fn assert_packed_identity(nupkg: &Path) {
+        // Windows' own tar reads ZIP; a GNU tar that Git put on PATH does not.
+        let tar = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32/tar.exe");
+        let run = |mode: &str, entry: Option<&str>| {
+            let output = Command::new(&tar)
+                .arg(mode)
+                .arg(nupkg)
+                .args(entry)
+                .output()
+                .expect("run tar");
+            assert!(
+                output.status.success(),
+                "tar {mode} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).expect("UTF-8 from tar")
+        };
+        let listing = run("-tf", None);
+        let mut names: Vec<&str> = listing.lines().collect();
+        names.sort_unstable();
+        println!("{}", names.join("\n"));
+        let nuspecs: Vec<&str> = names
+            .into_iter()
+            .filter(|name| name.ends_with(".nuspec"))
+            .collect();
+        let [nuspec] = nuspecs.as_slice() else {
+            panic!("expected one .nuspec, found {nuspecs:?}");
+        };
+        let nuspec = run("-xOf", Some(nuspec));
+        println!("{nuspec}");
+        for element in [
+            format!("<id>{PACK_ID}</id>"),
+            format!("<version>{VERSION}</version>"),
+            format!("<mainExe>{MAIN_EXE}</mainExe>"),
+            format!("<shortcutAumid>{SHORTCUT_AUMID}</shortcutAumid>"),
+        ] {
+            assert!(nuspec.contains(&element), "{element} not in {nuspec}");
+        }
     }
 }

@@ -133,6 +133,13 @@ pub fn stream_gain(volume_percent: u8, muted: bool, output_percent: u8) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stream_gain_uses_both_sliders_unless_muted() {
+        assert_eq!(stream_gain(50, false, 150), 0.25);
+        assert_eq!(stream_gain(200, false, 50), 0.5);
+        assert_eq!(stream_gain(200, true, 200), 0.0);
+    }
+
     fn key(connection: &str) -> StreamKey {
         StreamKey::new(None, Some(fluxer_proto::Snowflake(1)), connection)
     }

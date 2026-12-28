@@ -293,6 +293,7 @@ fn a_picture_that_failed_to_load_says_so() {
     drop(frame);
 
     local.media.images.update(images::Message::Loaded {
+        load_id: local.media.images.loading_id(&url).expect("load in flight"),
         url,
         result: Err(ImageError("not a decodable image".to_owned())),
     });

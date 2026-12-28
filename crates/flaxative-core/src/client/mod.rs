@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::app::{App, CoreConfig};
+use crate::app::{App, CoreConfig, same_installation};
 use crate::effect::Effect;
 use crate::event::{CoreEvent, UserAction};
 use crate::machine::settings::AccountRecord;
@@ -110,6 +110,12 @@ pub struct Client {
     default_instance: Url,
     /// The accounts whose token the startup load could not read (the keyring failed).
     token_unreadable: std::collections::BTreeSet<AccountKey>,
+    /// While delivering one expected location synchronously, its recursive guild/channel
+    /// follow-ups must not rewrite the tab that the explicit route has already chosen.
+    expected_tab_route_owner: Option<AccountKey>,
+    /// The accounts signed out while the deletion the user asked for was unanswered: its
+    /// success may arrive after the gateway or another request said the session is gone.
+    awaiting_deletion: std::collections::BTreeSet<AccountKey>,
 }
 
 /// Keys and counts only: the stores' `Debug` would show who is signed in.
@@ -155,6 +161,8 @@ impl Client {
             stored: None,
             default_instance,
             token_unreadable: std::collections::BTreeSet::new(),
+            expected_tab_route_owner: None,
+            awaiting_deletion: std::collections::BTreeSet::new(),
         };
         // Its one account's brief, before anything reads the machine.
         let briefs = client.briefs();
@@ -214,6 +222,7 @@ impl Client {
                 | ClientEvent::Front(CoreEvent::User(_))
                 | ClientEvent::Client(
                     ClientAction::BringToFront(_) | ClientAction::NotificationClicked { .. }
+                        | ClientAction::DesktopTab(crate::desktop_tabs::DesktopTabAction::NavigateOrdinary { .. })
                 )
         );
         let selection_before = navigation.then(|| self.front_selection());
@@ -412,6 +421,7 @@ impl Client {
         key: AccountKey,
         channel_id: fluxer_proto::Snowflake,
         message_id: fluxer_proto::Snowflake,
+        scope: Option<crate::NotificationScope>,
         out: &mut Vec<(Option<AccountKey>, Effect)>,
     ) {
         let Some(account) = self.accounts.iter().find(|account| account.key == key) else {
@@ -433,6 +443,7 @@ impl Client {
             CoreEvent::User(UserAction::NotificationClicked {
                 channel_id,
                 message_id,
+                scope,
             }),
             out,
         );
@@ -520,9 +531,9 @@ impl Client {
     /// updater's check, the rejoin's expiry), and ids are never shared, so no other account
     /// takes it for one of its own (review of plan Task 10). "Log out" is the account's own:
     /// it signs the account out and keeps its record and its data (Charles, 2026-11-25;
-    /// only [`ClientAction::Remove`] forgets an account). An answer that would sign an
-    /// account in as a user it does not belong to is diverted first
-    /// ([`Client::divert_login`]).
+    /// only [`ClientAction::Remove`] and a deletion on the server forget an account,
+    /// [`Client::confirms_deletion`]). An answer that would sign an account in as a user it
+    /// does not belong to is diverted first ([`Client::divert_login`]).
     pub(super) fn account_event(
         &mut self,
         key: AccountKey,
@@ -549,6 +560,12 @@ impl Client {
         if self.invite_elsewhere(key, &event, out) {
             return;
         }
+        // Reject a mismatched deletion before even the session reducer can sign out.
+        let deleted = match self.confirms_deletion(key, &event) {
+            Some(false) => return,
+            Some(true) => true,
+            None => false,
+        };
         let tray_status = tray_status(&event);
         let tray_accounts_row = tray_accounts(&event);
         // One call for the client (spec §8, `call.rs`).
@@ -571,6 +588,9 @@ impl Client {
         }
         if let Some(action) = tray_accounts_row {
             self.tray_accounts(action, out);
+        }
+        if deleted {
+            self.forget(key, out);
         }
     }
 
@@ -634,6 +654,8 @@ impl Client {
         event: CoreEvent,
         out: &mut Vec<(Option<AccountKey>, Effect)>,
     ) {
+        // Read first: a sign-out forgets the requests on their way.
+        let deleting = self.deletion_pending(key, &event);
         let Some(account) = self
             .accounts
             .iter_mut()
@@ -647,7 +669,14 @@ impl Client {
         if !Arc::ptr_eq(&app.machine, &self.machine) {
             app.machine = Arc::clone(&self.machine);
         }
+        let moving = matches!(&event, CoreEvent::User(UserAction::SetInstance(next))
+            if next != &app.session.instance);
         let output = app.apply_account(event, &mut self.next_id);
+        if moving || !matches!(app.session.auth, crate::session::Auth::LoggedOut { .. }) {
+            self.awaiting_deletion.remove(&key);
+        } else if deleting {
+            self.awaiting_deletion.insert(key);
+        }
         let from = out.len();
         out.extend(output.effects.into_iter().map(|effect| (Some(key), effect)));
         let follow_ups = self.apply_requests(key, output.requests, out);
@@ -1094,11 +1123,13 @@ impl Client {
 
     /// Keeps the record of the account `key` in step with its signed-in user (plan Task
     /// 14): the first user it learns (its live `READY` or `Me`, or the login) fills a record
-    /// without a user on the same origin, saves the list and asks for the token to be filed
+    /// without a user on the same instance, saves the list and asks for the token to be filed
     /// under the user id; a new username or avatar saves the list again. A user the record
-    /// does not name, or one on another origin, leaves the record as it is (a login of one
+    /// does not name, or one on another instance, leaves the record as it is (a login of one
     /// became an account of its own before it got here, [`Client::divert_login`]). The
-    /// account being added, once its user is known, is recorded and comes to the front.
+    /// account being added, once its user is known, is recorded and comes to the front. A user
+    /// listed on another path of the same origin is not recorded a second time: its token
+    /// would be filed over the listed one's ([`Client::other_installation`], #29).
     /// Nothing for a client without records.
     fn follow_record(&mut self, key: AccountKey, out: &mut Vec<(Option<AccountKey>, Effect)>) {
         let Some(stored) = self.stored.as_ref() else {
@@ -1112,19 +1143,33 @@ impl Client {
         };
         let (user_id, username, avatar) = (user.id, user.username.clone(), user.avatar.clone());
         let instance = account.app.session.instance.clone();
-        let same_origin = |recorded: &url::Url| recorded.origin() == instance.origin();
+        let unnamed = stored
+            .accounts
+            .iter()
+            .find(|record| record.key == key)
+            .is_none_or(|record| record.user_id.is_none());
+        if unnamed && let Some(other) = self.other_installation(&instance, user_id) {
+            tracing::debug!(
+                account = %key,
+                listed = %other,
+                "that user is listed on another path of this origin; not recorded again"
+            );
+            return;
+        }
         let rekey = match stored.accounts.iter().find(|record| record.key == key) {
             Some(record) => match record.user_id {
                 // No user yet: the record takes its user, on the instance its token is for
                 // (the record followed its login screen there, `follow_unnamed_record`).
                 None => true,
-                Some(known) if known == user_id && same_origin(&record.instance) => {
+                Some(known)
+                    if known == user_id && same_installation(&record.instance, &instance) =>
+                {
                     if record.username.as_ref() == Some(&username) && record.avatar == avatar {
                         return;
                     }
                     false
                 }
-                // Another user on this account's session, or a user on another origin than
+                // Another user on this account's session, or a user on another instance than
                 // the record's (ids are per instance): the record is kept.
                 _ => {
                     tracing::debug!(

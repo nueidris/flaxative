@@ -18,6 +18,11 @@
 //!   microphone by default ([`audio_choice`]). It is closed before the share is
 //!   unpublished. An input that fails or is lost leaves the share live and silent, with a
 //!   toast; it is opened again only when the choice changes or the input comes back.
+//! - **Routed sound** (Linux, [`DeviceShareAudioMode`]): instead of an input, the share can
+//!   carry picked applications or the system mix. The capture then gets an
+//!   [`AudioRule`](crate::voice::port::AudioRule) as a screen share's does, from lists of
+//!   the device share's own, and no line input is open. A rule that fails, or a backend
+//!   that does not route, leaves the share live and silent.
 //! - **No picture**: a device share (or the preview) whose frames stop for 3 s
 //!   ([`CaptureEvent::Stalled`]) shows the notice until they come back.
 //!
@@ -37,7 +42,8 @@ use crate::voice::camera::ports::HashedId;
 use crate::voice::port::{
     AudioCommand, AudioEvent, CaptureCommand, CaptureEvent, DeviceId, SourceChoice,
 };
-use crate::voice::settings::VoiceSettingChange;
+use crate::voice::settings::{DeviceShareAudioMode, VoiceSettingChange};
+use crate::voice::stream::audio_sources::{AudioSummary, sources_summary};
 use crate::voice::stream::golive::GoLive;
 
 /// **New string** (Capture card spec §3): the subtitle of a device that is the camera.
@@ -55,8 +61,12 @@ pub const HDCP_HINT: &str =
 pub const AUDIO_DISCONNECTED: &str = "The stream's audio device was disconnected.";
 /// **New string** (§5.2): the line input could not be opened.
 pub const AUDIO_FAILED: &str = "Could not open the stream's audio device.";
+/// **New string**: the picked applications' or the system's sound could not be captured.
+pub const ROUTED_AUDIO_FAILED: &str =
+    "Could not capture the chosen audio sources. The stream goes on without sound.";
 /// **New string** (§4.2): the device offers no mode the capture can read.
-pub const NO_READABLE_FORMAT: &str = crate::product_text!("This device has no video format ", " can read.");
+pub const NO_READABLE_FORMAT: &str =
+    crate::product_text!("This device has no video format ", " can read.");
 /// **New string** (§5.4): the monitoring switch of the "Audio device" submenu.
 pub const LISTEN_TO_DEVICE: &str = "Listen to this device";
 /// **New string** (§5.4): its subtext.
@@ -156,6 +166,8 @@ pub enum DeviceNotice {
     AudioDisconnected,
     /// The line input could not be opened.
     AudioFailed,
+    /// The picked applications' or the system's sound could not be captured.
+    RoutedAudioFailed,
 }
 
 impl DeviceNotice {
@@ -165,6 +177,7 @@ impl DeviceNotice {
         match self {
             Self::AudioDisconnected => AUDIO_DISCONNECTED,
             Self::AudioFailed => AUDIO_FAILED,
+            Self::RoutedAudioFailed => ROUTED_AUDIO_FAILED,
         }
     }
 }
@@ -214,7 +227,7 @@ pub enum AudioChoice {
     Chosen(DeviceId),
     /// The input paired with the video device.
     Paired(DeviceId),
-    /// None: no sound.
+    /// None: no sound, or applications or the system mix instead of an input.
     None,
 }
 
@@ -240,8 +253,8 @@ impl AudioChoice {
 }
 
 /// The input a share of `video` takes its sound from: the chosen one while it is listed,
-/// else the one paired with `video`, else none (spec §5.1, §12 Q2). The switch "Capture
-/// device audio" is not read here.
+/// else the one paired with `video`, else none (spec §5.1, §12 Q2); none when the sound is
+/// applications or the system mix. The switch "Capture device audio" is not read here.
 #[must_use]
 pub fn audio_choice(app: &App, video: &DeviceId) -> AudioChoice {
     let machine = &app.machine.voice;
@@ -262,6 +275,15 @@ pub enum DeviceAudioSummary {
     DeviceAudioOnly,
     /// The device has no input of its own: "No audio from this device".
     NoAudio,
+    /// A migrated microphone has no explicit input yet.
+    ChooseMicrophone,
+    /// Picked applications or the system mix: "Entire system", an application's name, …
+    Routed(AudioSummary),
+    /// Applications, with none picked: "No apps selected".
+    NoApps,
+    /// Applications or the system mix, which this system cannot route: "Audio sources
+    /// unavailable".
+    RoutingUnavailable,
 }
 
 impl DeviceAudioSummary {
@@ -276,6 +298,10 @@ impl DeviceAudioSummary {
             Self::DeviceAudio(name) => format!("Device audio ({name})"),
             Self::DeviceAudioOnly => DEVICE_AUDIO_ONLY.to_owned(),
             Self::NoAudio => "No audio from this device".to_owned(),
+            Self::ChooseMicrophone => "Select a microphone".to_owned(),
+            Self::Routed(sources) => sources.label(),
+            Self::NoApps => "No apps selected".to_owned(),
+            Self::RoutingUnavailable => "Audio sources unavailable".to_owned(),
         }
     }
 }
@@ -287,6 +313,12 @@ pub fn audio_summary(app: &App, video: &DeviceId) -> DeviceAudioSummary {
     let voice = &app.voice;
     if !machine.settings.video.share_device_audio {
         return DeviceAudioSummary::Muted;
+    }
+    if machine.settings.video.needs_device_microphone() {
+        return DeviceAudioSummary::ChooseMicrophone;
+    }
+    if let Some(routed) = routed_summary(app) {
+        return routed;
     }
     let name_of = |id: &DeviceId| {
         machine
@@ -312,6 +344,24 @@ pub fn audio_summary(app: &App, video: &DeviceId) -> DeviceAudioSummary {
         }
         AudioChoice::None => DeviceAudioSummary::NoAudio,
     }
+}
+
+/// The summary of applications or the system mix as a device share's sound; `None` while it
+/// comes from an input.
+#[must_use]
+pub fn routed_summary(app: &App) -> Option<DeviceAudioSummary> {
+    let video = &app.machine.voice.settings.video;
+    if !video.device_audio_mode.is_routed() {
+        return None;
+    }
+    Some(if app.voice.streams.routes_audio == Some(false) {
+        DeviceAudioSummary::RoutingUnavailable
+    } else if video.device_audio_mode == DeviceShareAudioMode::System {
+        DeviceAudioSummary::Routed(AudioSummary::EntireSystem)
+    } else {
+        sources_summary(&video.device_audio_include_sources)
+            .map_or(DeviceAudioSummary::NoApps, DeviceAudioSummary::Routed)
+    })
 }
 
 /// Whether the "no picture" notice shows: a device share or the preview gets no frame.
@@ -344,6 +394,10 @@ impl Voice {
         machine: &MachineVoice,
         video: &DeviceId,
     ) -> AudioChoice {
+        let settings = &machine.settings.video;
+        if settings.device_audio_mode.is_routed() || settings.needs_device_microphone() {
+            return AudioChoice::None;
+        }
         let inputs = &machine.devices.inputs;
         if let Some(chosen) = &machine.settings.video.device_audio_input
             && let Some(input) = inputs.iter().find(|input| input.id.0 == *chosen)
@@ -478,6 +532,21 @@ impl Voice {
             _ => {}
         }
         self.sync_device_preview(effects);
+        // Rebuild rules only when the share, source, settings or backend changes.
+        if matches!(
+            event,
+            CoreEvent::User(
+                UserAction::SetVoiceSetting(_)
+                    | UserAction::ChangeScreenShareSource(_)
+                    | UserAction::StartScreenShare(_)
+            ) | CoreEvent::Capture(
+                CaptureEvent::Started { .. }
+                    | CaptureEvent::AudioTargets(_)
+                    | CaptureEvent::AudioFailed(_)
+            )
+        ) {
+            self.sync_device_audio(machine, effects);
+        }
         self.sync_line_input(machine, effects);
     }
 

@@ -31,7 +31,7 @@ use crate::Element;
 use crate::files::FileError;
 use crate::theme::user_fonts::InUse;
 use crate::theme::{DARK, Theme, palette};
-use crate::user_theme::{DownloadError, Without};
+use crate::user_theme::{DownloadError, NotShown, Without};
 use crate::widgets::form::section_with_action;
 use crate::widgets::wallpaper::{Backdrop, Layer};
 use crate::widgets::{button, slider};
@@ -106,8 +106,10 @@ pub enum Message {
     Prepared {
         layer: Layer,
         version: u32,
-        backdrop: Option<Backdrop>,
+        backdrop: Result<Backdrop, NotShown>,
     },
+    /// The player refused the kept video a moment ago.
+    Retry,
     ChooseFonts,
     /// The contents of the font files picked; empty when none was.
     FontsRead(Vec<Result<SoundBytes, FileError>>),
@@ -132,7 +134,11 @@ pub enum Message {
     ToggleReport,
     /// The window has had another size for a moment.
     Resized,
-    Saved(Result<(), FileError>),
+    /// The result of the particular save currently running.
+    Saved {
+        version: u64,
+        result: Result<(), FileError>,
+    },
 }
 
 /// What the section shows.

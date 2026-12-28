@@ -32,10 +32,12 @@
 //! `PreviewDevice(None)`, the share's stop, a start of anything else, the device's loss and
 //! the shutdown. Its mode is the stream's rule ([`camera::format::choose_for_stream`] over
 //! the device's modes and the share's box), reported as `CaptureEvent::DeviceMode`; a share
-//! of the previewed device keeps the preview's capture when the mode is the same. Its sound
-//! is not here: the store opens the audio engine's line input (`audio_rt`), and the stream
-//! audio capturer never runs for a device share. Listing and pairing open nothing; logs
-//! carry device names, the chosen mode and counts, ids only as `camera::id_hash`.
+//! of the previewed device keeps the preview's capture when the mode is the same. An audio
+//! input as its sound is not here: the store opens the audio engine's line input
+//! (`audio_rt`). The stream audio capturer runs for a live device share only while the
+//! store's `Update` gives a rule (picked applications or the system mix, Linux). Listing and
+//! pairing open nothing; logs carry device names, the chosen mode and counts, ids only as
+//! `camera::id_hash`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -583,8 +585,8 @@ impl Worker {
             CaptureCommand::Start {
                 source: SourceChoice::Device(device),
                 target,
-                // A device's sound is the audio engine's line input, never the stream
-                // audio capturer (Capture card spec §5).
+                // A device starts without stream audio: the store opens its line input, or
+                // gives a rule with an `Update`, once the share is live.
                 audio: _,
             } => {
                 self.stop();
@@ -622,12 +624,14 @@ impl Worker {
                 {
                     // From a device back to a screen or window: its sound follows with the
                     // store's `Update`.
+                    self.stop_audio();
                     self.close_device();
                     self.start(&source, target, None);
                 }
             }
             CaptureCommand::Update { target, audio } => {
                 if self.device_is_live() {
+                    self.update_audio(audio.as_ref());
                     self.update_device(target);
                     return;
                 }
@@ -637,15 +641,7 @@ impl Worker {
                 self.target = Some(target);
                 self.fps.store(target.fps.max(1), Ordering::Relaxed);
                 self.screen.update(capture_target(target));
-                match audio {
-                    None => self.stop_audio(),
-                    Some(rule) if self.audio_running => {
-                        if let Err(error) = self.audio.set_rule(&audio_rule(&rule)) {
-                            tracing::warn!(%error, "screen share: the stream audio rule failed");
-                        }
-                    }
-                    Some(rule) => self.start_audio(&rule),
-                }
+                self.update_audio(audio.as_ref());
             }
             CaptureCommand::Stop => {
                 self.stop();
@@ -760,6 +756,25 @@ impl Worker {
         }
     }
 
+    /// Brings the stream audio of the running share in line with the store's rule.
+    fn update_audio(&mut self, rule: Option<&AudioRule>) {
+        match rule {
+            None => self.stop_audio(),
+            Some(rule) if self.audio_running => {
+                if let Err(error) = self.audio.set_rule(&audio_rule(rule)) {
+                    // Never leave a previous device route (possibly the whole system)
+                    // running after the user narrowed the selection.
+                    if self.device_is_live() {
+                        self.audio_lost(self.audio_session, &error.to_string());
+                    } else {
+                        tracing::warn!(%error, "screen share: the stream audio rule failed");
+                    }
+                }
+            }
+            Some(rule) => self.start_audio(rule),
+        }
+    }
+
     fn start_audio(&mut self, rule: &AudioRule) {
         self.audio_session += 1;
         let session = self.audio_session;
@@ -781,7 +796,7 @@ impl Worker {
                 tracing::info!("screen share: stream audio capture started");
                 self.audio_running = true;
             }
-            // The store ends the share and tells the sharer, as the original does.
+            // The store tells the sharer, and ends the share unless it is a device's.
             Err(error) => {
                 tracing::warn!(%error, "screen share: the stream audio did not start");
                 self.report(CaptureEvent::AudioFailed(error.to_string()));
@@ -791,8 +806,9 @@ impl Worker {
 
     /// The running stream audio session ended by itself (#225.4: its sink or the audio
     /// server went away): it is let go of and the store is told as if it had not started,
-    /// so an application share falls back to the system's sound and any other share ends
-    /// and says so. A loss of an earlier session is ignored.
+    /// so an application share falls back to the system's sound, a device share goes on
+    /// without sound and any other share ends and says so. A loss of an earlier session is
+    /// ignored.
     fn audio_lost(&mut self, session: u64, error: &str) {
         if session != self.audio_session || !self.audio_running {
             return;

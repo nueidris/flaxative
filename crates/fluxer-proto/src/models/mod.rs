@@ -61,6 +61,7 @@ pub mod security;
 pub mod session_list;
 pub mod settings;
 pub mod soundboard;
+pub mod status_page;
 pub mod sticker;
 pub mod template;
 pub mod thread;
@@ -77,12 +78,14 @@ pub use activity::{
 };
 pub use attachment::{Attachment, AttachmentFlags};
 pub use auth::{
-    AuthToken, ForgotPasswordRequest, HANDOFF_CODE_ALPHABET, HANDOFF_CODE_LENGTH,
-    HandoffInitiateResponse, HandoffStatusRequest, HandoffStatusResponse, LoginRequest,
-    LoginResponse, MfaTotpRequest, RecoverAccountRequest, RecoverAccountResponse, RegisterRequest,
-    RegisterResponse, ResetPasswordRequest, UsernameAvailabilityResponse,
-    UsernameSuggestionsRequest, UsernameSuggestionsResponse, ValidateResetTokenResponse,
-    format_handoff_code, parse_handoff_code,
+    AuthToken, EmailCodePurpose, EmailCodeSendRequest, EmailCodeSendResponse,
+    EmailCodeVerifyRequest, EmailCodeVerifyResponse, ForgotPasswordRequest, HANDOFF_CODE_ALPHABET,
+    HANDOFF_CODE_LENGTH, HandoffInitiateResponse, HandoffStatusRequest, HandoffStatusResponse,
+    IdentifiedAccount, IdentifiedRegistration, IdentifiedRegistrationMode, IdentifyRequest,
+    IdentifyResponse, LoginRequest, LoginResponse, MfaTotpRequest, RecoverAccountRequest,
+    RecoverAccountResponse, RegisterRequest, RegisterResponse, ResetPasswordRequest, SignInMethod,
+    UsernameAvailabilityResponse, UsernameSuggestionsRequest, UsernameSuggestionsResponse,
+    ValidateResetTokenResponse, format_handoff_code, parse_handoff_code,
 };
 pub use authorizations::{
     AuthorizedApplication, OAuth2Authorization, REVOKE_AUTHORIZATIONS_MAX,
@@ -205,6 +208,9 @@ pub use soundboard::{
     EntranceSoundUploadRequest, RtcRegion, SendSoundboardSoundRequest, SoundboardSound,
     SoundboardSoundDelete, SoundboardSoundList, UpdateSoundboardSoundRequest,
     VoiceChannelEffectSend,
+};
+pub use status_page::{
+    StatusEvent, StatusEventKind, StatusEventPhase, StatusImpact, StatusPage, StatusPageFormat,
 };
 pub use sticker::StickerItem;
 pub use template::{

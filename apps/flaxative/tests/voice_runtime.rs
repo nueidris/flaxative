@@ -311,8 +311,8 @@ async fn remote_tone_reaches_mixer_with_user_gain() {
     quiet_output(&rig.audio).await;
 
     let played = ada_tone_peak(&rig).await;
-    // 50 % is 10^-0.6 on the original's curve.
-    let expected = TONE_PEAK * 10f32.powf(-0.6);
+    // 50 % is one eighth of the original amplitude.
+    let expected = TONE_PEAK * 0.125;
     assert!(
         (played - expected).abs() < expected * 0.15,
         "peak {played}, expected about {expected}"

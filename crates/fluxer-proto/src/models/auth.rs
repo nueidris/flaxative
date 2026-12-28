@@ -31,7 +31,8 @@ impl fmt::Debug for LoginRequest {
 
 /// Answer of `POST /auth/login` (`AuthLoginResponse`): either a session, or a request for a
 /// second factor. Any other body (an error, a captcha challenge) is a deserialization error.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// `Debug` redacts the ticket.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LoginResponse {
     /// Signed in.
@@ -51,6 +52,30 @@ pub enum LoginResponse {
         #[serde(default, deserialize_with = "null_to_default")]
         backup_codes: bool,
     },
+}
+
+impl fmt::Debug for LoginResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoginResponse::Ok(session) => f.debug_tuple("Ok").field(session).finish(),
+            LoginResponse::Mfa {
+                mfa,
+                ticket: _,
+                allowed_methods,
+                totp,
+                webauthn,
+                backup_codes,
+            } => f
+                .debug_struct("Mfa")
+                .field("mfa", mfa)
+                .field("ticket", &REDACTED)
+                .field("allowed_methods", allowed_methods)
+                .field("totp", totp)
+                .field("webauthn", webauthn)
+                .field("backup_codes", backup_codes)
+                .finish(),
+        }
+    }
 }
 
 /// A session (`AuthTokenWithUserIdResponse`).
@@ -188,6 +213,173 @@ impl fmt::Debug for ForgotPasswordRequest {
             .field("email", &if self.email.is_empty() { "" } else { REDACTED })
             .finish()
     }
+}
+
+/// Body of `POST /auth/identify` (`IdentifyRequest`, official fluxer #4950): what the person
+/// signs in with, before any password: `email` on email instances, `login` on username
+/// instances. The schema's `device_proof` is not sent (this client keeps none), nor its
+/// `registration_url_code` (a registration link opens the registration form,
+/// [`RegisterRequest`]). `Debug` redacts both: an address may be typed as the `login` too.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+}
+
+impl fmt::Debug for IdentifyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentifyRequest")
+            .field("email", &self.email.as_ref().map(|_| REDACTED))
+            .field("login", &self.login.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+/// Whether [`IdentifyResponse`] found an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentifiedAccount {
+    Existing,
+    New,
+    /// A value this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How an existing account signs in ([`IdentifyResponse::sign_in_method`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignInMethod {
+    Password,
+    /// A code sent by email.
+    Code,
+    /// A value this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// [`IdentifiedRegistration::mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentifiedRegistrationMode {
+    Open,
+    Approval,
+    Closed,
+    /// A value this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What [`IdentifyResponse`] says about registering an identifier no account uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifiedRegistration {
+    pub mode: IdentifiedRegistrationMode,
+    /// The person has to accept the terms ([`EmailCodeVerifyRequest::consent`]).
+    pub consent_required: bool,
+    /// The account needs a password, so an emailed code alone does not create it.
+    pub requires_password: bool,
+}
+
+/// Answer of `POST /auth/identify` (`IdentifyResponse`). `Debug` redacts the ticket, which
+/// stands for the identifier in the email-code routes for 15 minutes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyResponse {
+    pub ticket: String,
+    pub account: IdentifiedAccount,
+    /// `None` for a new account.
+    pub sign_in_method: Option<SignInMethod>,
+    /// `None` for an existing account.
+    pub registration: Option<IdentifiedRegistration>,
+}
+
+impl fmt::Debug for IdentifyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentifyResponse")
+            .field("ticket", &REDACTED)
+            .field("account", &self.account)
+            .field("sign_in_method", &self.sign_in_method)
+            .field("registration", &self.registration)
+            .finish()
+    }
+}
+
+/// Body of `POST /auth/email-code/send` (`EmailCodeSendRequest`). `Debug` redacts the ticket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCodeSendRequest {
+    /// [`IdentifyResponse::ticket`].
+    pub ticket: String,
+}
+
+impl fmt::Debug for EmailCodeSendRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailCodeSendRequest")
+            .field("ticket", &REDACTED)
+            .finish()
+    }
+}
+
+/// What an emailed code is for ([`EmailCodeSendResponse::purpose`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailCodePurpose {
+    SignIn,
+    SignUp,
+    /// A value this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Answer of `POST /auth/email-code/send` (`EmailCodeSendResponse`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCodeSendResponse {
+    pub purpose: EmailCodePurpose,
+    pub code_expires_at: crate::Timestamp,
+    /// The server refuses another send before this.
+    pub resend_available_at: crate::Timestamp,
+}
+
+/// Body of `POST /auth/email-code/verify` (`EmailCodeVerifyRequest`). The schema's
+/// `registration_url_code`, `invite_code` and `username` are not sent: a sign-up that needs
+/// one of them goes through [`RegisterRequest`]. `Debug` redacts the ticket and the code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCodeVerifyRequest {
+    pub ticket: String,
+    /// Six digits.
+    pub code: String,
+    /// Sent (`true`) only when the person accepted the terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<bool>,
+    /// The new account's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_name: Option<String>,
+}
+
+impl fmt::Debug for EmailCodeVerifyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailCodeVerifyRequest")
+            .field("ticket", &REDACTED)
+            .field("code", &REDACTED)
+            .field("consent", &self.consent)
+            .field("global_name", &self.global_name)
+            .finish()
+    }
+}
+
+/// Answer of `POST /auth/email-code/verify` (`EmailCodeVerifyResponse`): what a login or a
+/// registration answers. The schema's `device_proof` and `entry` are not read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EmailCodeVerifyResponse {
+    /// A session or a second-factor challenge (boxed: far larger than the other answer).
+    Login(Box<LoginResponse>),
+    /// Registered; an admin has to approve the account before it can sign in.
+    PendingApproval {
+        /// Always `true`.
+        registration_pending_approval: bool,
+        user_id: Snowflake,
+    },
 }
 
 /// Body of `POST /auth/username-suggestions` (`UsernameSuggestionsRequest`, #1351): the

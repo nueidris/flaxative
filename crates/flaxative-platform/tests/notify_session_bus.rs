@@ -47,6 +47,7 @@ fn notification(message_id: u64) -> Notification {
         body: "ping <@1>".to_owned(),
         channel_id: Snowflake(1_554_245_923_565_993_984),
         message_id: Snowflake(message_id),
+        scope: None,
         icon: None,
     }
 }

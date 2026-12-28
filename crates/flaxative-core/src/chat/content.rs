@@ -62,7 +62,11 @@ pub(crate) fn wire_with(draft: &Draft, rules: &ConvertRules) -> WireContent {
         Some(edit) => (edit.text.as_str(), edit.mentions.as_slice()),
         None => (draft.text.as_str(), draft.mentions.as_slice()),
     };
-    let content = convert(text, mentions, rules);
+    let content = if draft.edit.as_ref().is_some_and(|edit| edit.literal) && mentions.is_empty() {
+        text.to_owned()
+    } else {
+        convert(text, mentions, rules)
+    };
     let allowed_mentions = match (&draft.edit, draft.reply) {
         (None, Some(reply)) => Some(reply.allowed_mentions()),
         _ => None,

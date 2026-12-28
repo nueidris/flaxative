@@ -181,6 +181,12 @@ pub enum ApiRequest {
     ConfirmWebApp {
         origin: Url,
     },
+    /// The summary of the instance's status page (upstream #4965): sent without a token or the
+    /// installation's id, by a client of its own that reaches the public internet only; always
+    /// answered [`ApiResult::StatusPageRead`](crate::ApiResult::StatusPageRead).
+    FetchStatusPage {
+        page: fluxer_proto::models::StatusPage,
+    },
     /// `GET /auth/reset/{token}`, sent without a token.
     CheckResetToken(crate::recovery::ResetToken),
     /// `GET /users/check-tag` (#1093): whether `username#discriminator` is taken, before a
@@ -223,6 +229,32 @@ pub enum ApiRequest {
         code: String,
         poll_secret: SecretString,
     },
+    /// `POST /auth/identify` (official fluxer #4950), sent without a token: how this login
+    /// signs in. Answered [`ApiResult::Identified`](crate::ApiResult::Identified) with the
+    /// same `serial`, as the two below.
+    Identify {
+        serial: u64,
+        /// The instance selected by the UI, checked again by the runtime before sending.
+        expected_instance: Url,
+        request: fluxer_proto::IdentifyRequest,
+    },
+    /// `POST /auth/email-code/send`, sent without a token: email a code for the ticket.
+    /// Answered [`ApiResult::SignInCodeSent`](crate::ApiResult::SignInCodeSent).
+    SendSignInCode {
+        serial: u64,
+        ticket: SecretString,
+    },
+    /// `POST /auth/email-code/verify`, sent without a token. Answered
+    /// [`ApiResult::SignInCodeVerified`](crate::ApiResult::SignInCodeVerified).
+    VerifySignInCode {
+        serial: u64,
+        ticket: SecretString,
+        code: SecretString,
+        /// A sign-up's acceptance of the terms; `None` for a sign-in.
+        consent: Option<bool>,
+        /// A sign-up's display name.
+        global_name: Option<String>,
+    },
     /// `POST /auth/reset`, sent without a token.
     ResetPassword {
         token: crate::recovery::ResetToken,
@@ -232,10 +264,12 @@ pub enum ApiRequest {
     /// runtime must send it with the token it has been using.
     Logout,
     /// `POST /auth/logout` with `token`, a session a login issued that the client discards
-    /// and never stored: its user is signed in already in another account (#1366). The
-    /// runtime sends it with this token, never the account's. Answered
-    /// [`ApiResult::LoggedOut`](crate::ApiResult::LoggedOut).
+    /// and never stored: its user is signed in already in another account (#1366), or could
+    /// not be told apart from a listed one (#29). The runtime sends it with this token, never
+    /// the account's. Answered [`ApiResult::LoggedOut`](crate::ApiResult::LoggedOut).
     RevokeLogin {
+        /// The instance that issued `token`, checked again by the runtime before sending.
+        instance: Url,
         token: SecretString,
     },
     /// `GET /experiments`, tagged with the authenticated user so late answers cannot cross
@@ -1443,6 +1477,9 @@ impl ApiRequest {
             | Self::StartBrowserSignIn { .. }
             | Self::PollBrowserSignIn { .. }
             | Self::CancelBrowserSignIn { .. }
+            | Self::Identify { .. }
+            | Self::SendSignInCode { .. }
+            | Self::VerifySignInCode { .. }
             | Self::Register(_)
             | Self::Logout
             | Self::RevokeLogin { .. }
@@ -1621,6 +1658,7 @@ impl ApiRequest {
             | Self::PreloadMessages { .. }
             | Self::RecoverAccount(_)
             | Self::ConfirmWebApp { .. }
+            | Self::FetchStatusPage { .. }
             | Self::CheckResetToken(_)
             | Self::ForgotPassword(_)
             | Self::UsernameSuggestions { .. }
@@ -1670,6 +1708,9 @@ impl ApiRequest {
             | Self::StartBrowserSignIn { .. }
             | Self::PollBrowserSignIn { .. }
             | Self::CancelBrowserSignIn { .. }
+            | Self::Identify { .. }
+            | Self::SendSignInCode { .. }
+            | Self::VerifySignInCode { .. }
             | Self::Register(_)
             | Self::Logout
             | Self::RevokeLogin { .. }
@@ -1848,6 +1889,7 @@ impl ApiRequest {
             | Self::PreloadMessages { .. }
             | Self::RecoverAccount(_)
             | Self::ConfirmWebApp { .. }
+            | Self::FetchStatusPage { .. }
             | Self::CheckResetToken(_)
             | Self::ForgotPassword(_)
             | Self::UsernameSuggestions { .. }
@@ -2160,6 +2202,22 @@ impl std::fmt::Debug for MediaUrls {
     }
 }
 
+/// The navigation context known when an account emitted a desktop notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationScope {
+    DirectMessages,
+    Guild(Snowflake),
+}
+
+impl NotificationScope {
+    pub(crate) const fn guild(self) -> Option<Snowflake> {
+        match self {
+            Self::DirectMessages => None,
+            Self::Guild(guild) => Some(guild),
+        }
+    }
+}
+
 /// A desktop notification, as decided by [`notifications`](crate::notifications).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
@@ -2168,6 +2226,8 @@ pub struct Notification {
     /// Selected when the notification is clicked.
     pub channel_id: Snowflake,
     pub message_id: Snowflake,
+    /// Captured before the notification outlives a gateway refresh. `None` for a plain system notice.
+    pub scope: Option<NotificationScope>,
     /// The author's avatar, a still PNG at 128 px (`NotificationIconURL.ts`, #54): the
     /// member's avatar for the guild, else the user's, else the default avatar
     /// ([`media_urls::notification_avatar`](crate::media_urls::notification_avatar)). The
@@ -2205,6 +2265,11 @@ impl<'a> Effects<'a> {
         let id = TimerId(self.take_id());
         self.out.push(Effect::Schedule { id, after });
         id
+    }
+
+    /// The id the next request gets: every request sent so far has a lower one.
+    pub(crate) fn next_id(&self) -> EffectId {
+        EffectId(*self.next_id)
     }
 
     fn take_id(&mut self) -> u64 {

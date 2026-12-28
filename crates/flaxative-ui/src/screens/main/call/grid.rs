@@ -12,7 +12,9 @@
 //! room has not said ([`has_camera`], from the store's `tile_camera`). A right-click on a
 //! participant's tile opens their participant menu ([`participant`]).
 
+use flaxative_core::voice::camera::ConnectionRef;
 use flaxative_video::FrameBus;
+use fluxer_proto::Snowflake;
 use iced::widget::{Column, Row, Stack, container, responsive};
 use iced::{Center, Fill, Padding, Size};
 
@@ -268,6 +270,24 @@ pub fn participant_in<'a>(
     )
 }
 
+/// Keep the inner camera controls and participant context menu first in event order.
+pub(super) fn selectable<'a>(
+    channel_id: Snowflake,
+    tile: &TileModel,
+    view: Element<'a, Message>,
+) -> Element<'a, Message> {
+    iced::widget::mouse_area(view)
+        .on_press(Message::FocusParticipant {
+            channel_id,
+            participant: ConnectionRef {
+                user_id: tile.user_id,
+                connection_id: tile.connection_id.clone(),
+            },
+        })
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
+}
+
 /// The connections whose camera tiles the grid draws in a viewport of `size` (spec §9):
 /// those of the tiles [`metrics`] has room for, in their order; never the own camera.
 #[must_use]
@@ -315,50 +335,89 @@ pub fn view<'a>(
             .iter()
             .take(metrics.visible)
             .filter_map(|entry| match *entry {
-                Entry::Participant(index) => Some(participant(
-                    tiles.get(index)?,
-                    faces.get(index)?.clone(),
-                    bus,
-                    metrics.tile_width,
-                    metrics.tile_height,
-                )),
-                Entry::Stream(index) => Some(stream_tile::view(
+                Entry::Participant(index) => {
+                    let tile = tiles.get(index)?;
+                    Some(selectable(
+                        call.channel_id,
+                        tile,
+                        participant(
+                            tile,
+                            faces.get(index)?.clone(),
+                            bus,
+                            metrics.tile_width,
+                            metrics.tile_height,
+                        ),
+                    ))
+                }
+                Entry::Stream(index) => Some(stream_tile::stage_tile(
                     streams.get(index)?,
                     bus,
                     metrics.tile_width,
                     metrics.tile_height,
+                    stream_tile::RADIUS,
                 )),
             })
             .collect();
-        let mut rows = Column::new().spacing(metrics.gap).align_x(Center);
-        let mut row = Row::new().spacing(metrics.gap);
-        let mut in_row = 0;
-        for element in shown {
-            row = row.push(element);
-            in_row += 1;
-            if in_row == metrics.columns.max(1) {
-                rows = rows.push(row);
-                row = Row::new().spacing(metrics.gap);
-                in_row = 0;
-            }
-        }
-        if in_row > 0 {
-            rows = rows.push(row);
-        }
-        let grid = container(rows).center(Fill).padding(Padding {
-            top: metrics.vertical_padding,
-            bottom: metrics.vertical_padding,
-            left: metrics.side_padding,
-            right: metrics.side_padding,
-        });
         Stack::new()
             .width(Fill)
             .height(Fill)
-            .push(grid)
+            .push(packed(metrics, shown))
             .push(report)
             .into()
     })
     .into()
+}
+
+/// The normal responsive stage layout, with no call or media controls before joining.
+pub(super) fn preview<'a>(
+    cards: Vec<(tile::PreviewParticipant, crate::widgets::avatar::Source)>,
+) -> Element<'a, Message> {
+    responsive(move |size| {
+        let metrics = metrics(cards.len(), size, false);
+        let shown = cards
+            .iter()
+            .take(metrics.visible)
+            .map(|(participant, face)| {
+                tile::preview(
+                    participant,
+                    face.clone(),
+                    metrics.tile_width,
+                    metrics.tile_height,
+                )
+            });
+        packed(metrics, shown)
+    })
+    .into()
+}
+
+fn packed<'a>(
+    metrics: GridMetrics,
+    shown: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut rows = Column::new().spacing(metrics.gap).align_x(Center);
+    let mut row = Row::new().spacing(metrics.gap);
+    let mut in_row = 0;
+    for element in shown {
+        row = row.push(element);
+        in_row += 1;
+        if in_row == metrics.columns.max(1) {
+            rows = rows.push(row);
+            row = Row::new().spacing(metrics.gap);
+            in_row = 0;
+        }
+    }
+    if in_row > 0 {
+        rows = rows.push(row);
+    }
+    container(rows)
+        .center(Fill)
+        .padding(Padding {
+            top: metrics.vertical_padding,
+            bottom: metrics.vertical_padding,
+            left: metrics.side_padding,
+            right: metrics.side_padding,
+        })
+        .into()
 }
 
 #[cfg(test)]

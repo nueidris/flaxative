@@ -192,6 +192,7 @@ fn user_scope(action: &UserAction) -> Scope {
         | UserAction::RegistrationNames { .. }
         | UserAction::Recovery(_)
         | UserAction::BrowserSignIn(_)
+        | UserAction::Identify(_)
         | UserAction::Logout
         | UserAction::SelectGuild(..)
         | UserAction::OpenGuild(..)

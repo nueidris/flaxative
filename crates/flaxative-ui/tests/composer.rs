@@ -543,6 +543,41 @@ fn counter_shown_over_80_percent() {
 }
 
 #[test]
+fn send_button_during_slowmode_only_allows_a_plain_correction() {
+    let mut app = app();
+    app.guilds
+        .by_id
+        .get_mut(&GUILD)
+        .expect("guild")
+        .guild
+        .owner_id = Snowflake(ADA);
+    app.chat.composer.slowmode.insert(GENERAL, 10);
+    app.apply(CoreEvent::User(UserAction::SetChatSetting(
+        ChatSettingChange::ShowSendButton(true),
+    )));
+    for (text, enabled) in [
+        ("ordinary", false),
+        ("s/a", false),
+        ("  s/a/b\r\n", true),
+        ("s/missing/value/g", true),
+    ] {
+        app.apply(CoreEvent::User(UserAction::ComposerEdited {
+            channel_id: GENERAL,
+            text: text.to_owned(),
+            cursor: text.len(),
+        }));
+        let view = composer::model(&app, GENERAL, &ComposerOptions::default());
+        assert!(view.buttons.contains(&InputButton::Send));
+        assert!(
+            view.slowmode
+                .as_ref()
+                .is_some_and(|slowmode| slowmode.active)
+        );
+        assert_eq!(view.send_enabled(&app), enabled, "{text:?}");
+    }
+}
+
+#[test]
 fn buttons_follow_settings() {
     let mut app = app();
     let options = ComposerOptions::default();

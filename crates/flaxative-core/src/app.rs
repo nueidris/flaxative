@@ -15,6 +15,7 @@ use crate::effect::{Effect, Effects, PersistOp};
 use crate::event::{ApiResult, CoreEvent, PersistResult, UserAction};
 use crate::games;
 use crate::guilds::Guilds;
+use crate::identify::{IdentifyAction, IdentifyStep};
 use crate::invites::{InviteCtx, Invites};
 use crate::keynav::KeyNav;
 use crate::machine::settings::{AccountLocal, MachineSettings};
@@ -64,6 +65,12 @@ pub fn no_instance() -> Url {
 #[must_use]
 pub fn is_no_instance(instance: &Url) -> bool {
     instance.as_str() == NO_INSTANCE
+}
+
+/// Whether `a` and `b` are one installation: the same base URL, as the REST client joins its
+/// paths to it (a trailing slash aside). Two paths of one origin can be two installations.
+pub(crate) fn same_installation(a: &Url, b: &Url) -> bool {
+    a.as_str().trim_end_matches('/') == b.as_str().trim_end_matches('/')
 }
 
 /// What the store needs to know before the first event.
@@ -505,6 +512,29 @@ impl App {
         event: CoreEvent,
         next_id: &mut u64,
     ) -> (Vec<Effect>, Vec<CoreEvent>) {
+        // Tabs, unread DMs and call returns can select a known private channel without
+        // first leaving the guild. Use the same two selection events as keyboard navigation;
+        // remember the destination before leaving so the home never opens an old DM first.
+        if let CoreEvent::User(UserAction::SelectChannel(channel)) = &event
+            && self.ui.selected_guild.is_some()
+            && self.channels.by_id.get(channel).is_some_and(crate::chat::dms::is_private)
+        {
+            self.ui.head_to(None, *channel);
+            let (mut effects, mut follow_ups) =
+                self.run_one(CoreEvent::User(UserAction::SelectGuild(None)), next_id);
+            let (selected, after) = self.run_one(event, next_id);
+            effects.extend(selected);
+            follow_ups.extend(after);
+            return (effects, follow_ups);
+        }
+        self.run_one(event, next_id)
+    }
+
+    fn run_one(
+        &mut self,
+        event: CoreEvent,
+        next_id: &mut u64,
+    ) -> (Vec<Effect>, Vec<CoreEvent>) {
         // A retired cache request must not reach member/user hydration, admin, or profile
         // editing. Current successes use the same reducer path as a direct profile answer.
         let event = match event {
@@ -629,6 +659,14 @@ impl App {
         {
             return (Vec::new(), Vec::new());
         }
+        // The age block (below, #1352) covers a sign-up by emailed code too: the registration
+        // form opens, which says so.
+        let event = if self.signs_up_by_code(&event) && self.registration_age_blocked() {
+            tracing::debug!("not signing up by code: registration is age-blocked here");
+            CoreEvent::User(UserAction::OpenRegistration)
+        } else {
+            event
+        };
         let in_call = self.in_call_or_streaming();
         // The overlay's hide lasts until the next call (Overlay spec §5.1).
         let call_before = overlay::current_call(&self.voice.connection);
@@ -699,7 +737,8 @@ impl App {
         // Each domain sees every event; domains added by later tasks are called here too.
         let was_logged_in = self.session.user().is_some();
         let was_joining_voice = self.voice.connection.target().is_some();
-        self.session.reduce(&event, &mut effects);
+        let now = self.machine.clock.now();
+        self.session.reduce(&event, now, &mut effects);
         let logged_in = self.session.user().is_some();
         // A sign-up's recovery kit, asked for below once the account's reducers run (#1352).
         let signup_kit = self.session.registration.take_signup_kit();
@@ -861,7 +900,7 @@ impl App {
         if matches!(
             &event,
             CoreEvent::Gateway(GatewayEvent::Ready(_))
-                | CoreEvent::Api(ApiResult::Discover(_))
+                | CoreEvent::Api(ApiResult::Discover(_) | ApiResult::Discovered { .. })
                 | CoreEvent::Persisted(PersistResult::Loaded { .. })
         ) {
             self.channels
@@ -1441,6 +1480,9 @@ impl App {
                 logged_in && matches!(&event, CoreEvent::Gateway(GatewayEvent::Ready(_)));
             if live_ready {
                 self.ui.drop_gone_channels(&self.channels, &self.guilds);
+            } else if self.stale && !was_logged_in {
+                // Cached READY knows some private channels, but cannot prove unknown ones gone.
+                self.ui.drop_private_guild_channels(&self.channels);
             }
             // The start goes back to the place of the last quit (#615); the place on screen
             // is kept once it has, and once the events that take it there are applied.
@@ -1994,6 +2036,24 @@ impl App {
             .as_ref()
             .and_then(|settings| settings.age_block_until)
             .is_some_and(|until| until > self.machine.clock.now())
+    }
+
+    /// Whether `event` asks to create an account with an emailed code: its first email, or the
+    /// code itself.
+    fn signs_up_by_code(&self, event: &CoreEvent) -> bool {
+        let CoreEvent::User(UserAction::Identify(action)) = event else {
+            return false;
+        };
+        match self.session.identify.step {
+            IdentifyStep::NewAccount { .. } => matches!(action, IdentifyAction::SendCode),
+            IdentifyStep::Code {
+                purpose: fluxer_proto::EmailCodePurpose::SignUp,
+            } => matches!(
+                action,
+                IdentifyAction::SendCode | IdentifyAction::SubmitCode { .. }
+            ),
+            _ => false,
+        }
     }
 
     /// The system's offset from UTC now: every time and date the client shows is in it

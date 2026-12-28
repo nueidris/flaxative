@@ -5,7 +5,7 @@
 //! Keeping this model in core lets the native shell persist and restore tabs without
 //! duplicating an account's live `App` state.
 
-use fluxer_proto::Snowflake;
+use fluxer_proto::{ChannelType, Snowflake};
 
 use crate::client::AccountKey;
 
@@ -81,6 +81,8 @@ pub enum DesktopTabAction {
     CancelNew,
     OpenCurrent,
     Select(u64),
+    /// An ordinary channel-row click in the account already shown, not an expected tab route.
+    NavigateOrdinary { account: AccountKey, channel: Snowflake },
     Close(u64),
     Move { id: u64, right: bool },
     CreateGroup,
@@ -98,7 +100,99 @@ pub enum DesktopTabAction {
     SetSplitNarrow(bool),
 }
 
+/// Conversation types shared by ordinary tab navigation and the reusable split pane.
+#[must_use]
+pub fn conversation_channel(kind: ChannelType) -> bool {
+    matches!(kind,
+        ChannelType::GuildText
+            | ChannelType::GuildAnnouncement
+            | ChannelType::AnnouncementThread
+            | ChannelType::PublicThread
+            | ChannelType::PrivateThread
+            | ChannelType::Dm
+            | ChannelType::GroupDm
+            | ChannelType::DmPersonalNotes)
+}
+
+/// A pure ordinary-navigation decision, before the account's main selection changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrdinaryRoute {
+    SameMain,
+    FocusRight,
+    UseExisting(u64),
+    InsertAdjacent,
+    ReplaceActive,
+    RefuseCap,
+    NoOwnedActive,
+}
+
+/// A one-shot, account-scoped window response, not part of the stored tab layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdinaryRouteNotice {
+    FocusComposer,
+    CapRefused,
+}
+
 impl DesktopTabs {
+    /// A structurally valid split that is actually visible in the active strip.
+    pub fn shown_split(&self) -> Option<DesktopTabSplit> {
+        let split = self.split?;
+        (self.enabled && self.active == Some(split.left) && self.same_account(split.left, split.right))
+            .then_some(split)
+    }
+
+    /// Plan a same-account ordinary channel selection without changing either account or tab.
+    /// The caller validates the selected conversation and the existing pair's permissions/type.
+    pub(crate) fn plan_ordinary(
+        &self,
+        account: AccountKey,
+        channel: Snowflake,
+        valid_pair: bool,
+    ) -> OrdinaryRoute {
+        // Preserve existing first navigation when the experimental strip was enabled
+        // without a selected channel. This is not an account-switch seeding exception.
+        if self.tabs.is_empty() && self.active.is_none() {
+            return OrdinaryRoute::InsertAdjacent;
+        }
+        let Some(active) = self.tabs.iter().find(|tab| Some(tab.id) == self.active && tab.account == account) else {
+            return OrdinaryRoute::NoOwnedActive;
+        };
+        if active.channel == channel {
+            return OrdinaryRoute::SameMain;
+        }
+        if valid_pair
+            && let Some(split) = self.shown_split()
+            && self.tabs.iter().any(|tab| tab.id == split.right && tab.account == account && tab.channel == channel)
+        {
+            return OrdinaryRoute::FocusRight;
+        }
+        let destination = |tab: &&DesktopTab| tab.id != active.id && tab.account == account && tab.channel == channel;
+        if let Some(holder) = self.tabs.iter().filter(destination).find(|tab| tab.pinned) {
+            return OrdinaryRoute::UseExisting(holder.id);
+        }
+        if active.pinned {
+            if let Some(holder) = self.tabs.iter().find(destination) {
+                return OrdinaryRoute::UseExisting(holder.id);
+            }
+            return if self.tabs.len() < MAX_DESKTOP_TABS {
+                OrdinaryRoute::InsertAdjacent
+            } else {
+                OrdinaryRoute::RefuseCap
+            };
+        }
+        OrdinaryRoute::ReplaceActive
+    }
+
+    /// An accepted new ordinary main route keeps the active left tab, and resets its pane focus.
+    pub(crate) fn replace_ordinary_active(&mut self, account: AccountKey, channel: Snowflake) -> Option<u64> {
+        let active = self.tabs.iter().find(|tab| Some(tab.id) == self.active && tab.account == account && !tab.pinned)?;
+        let id = active.id;
+        self.navigate(account, channel)?;
+        self.normalize_split();
+        self.select(id);
+        Some(id)
+    }
+
     /// Open a location, selecting an existing identical tab instead of duplicating it.
     /// Returns the selected tab id, or `None` when the shipped tab limit is reached.
     pub fn open(&mut self, account: AccountKey, channel: Snowflake) -> Option<u64> {
@@ -689,6 +783,60 @@ mod tests {
         assert_eq!(tabs.tabs.len(), 1);
         assert_eq!(tabs.tabs[0].channel, channel(2));
         assert_eq!(tabs.active, Some(id));
+    }
+
+    #[test]
+    fn ordinary_route_planner_protects_pins_and_scopes_holders_to_the_account() {
+        let mut tabs = DesktopTabs::default();
+        let key = AccountKey::FIRST;
+        let other = AccountKey::from_stored(2).unwrap();
+        assert_eq!(tabs.plan_ordinary(key, channel(1), false), OrdinaryRoute::InsertAdjacent);
+        let pin = tabs.open(key, channel(1)).unwrap();
+        tabs.toggle_pin(pin);
+        let foreign = tabs.open(other, channel(2)).unwrap();
+        tabs.select(pin);
+        assert_eq!(tabs.plan_ordinary(key, channel(1), false), OrdinaryRoute::SameMain);
+        assert_eq!(tabs.plan_ordinary(key, channel(2), false), OrdinaryRoute::InsertAdjacent);
+        assert_eq!(tabs.plan_ordinary(other, channel(2), false), OrdinaryRoute::NoOwnedActive);
+        let local = tabs.open_new(key, channel(2)).unwrap();
+        assert_ne!(local, foreign);
+        tabs.select(pin);
+        assert_eq!(tabs.plan_ordinary(key, channel(2), false), OrdinaryRoute::UseExisting(local));
+        tabs.select(local);
+        assert_eq!(tabs.plan_ordinary(key, channel(1), false), OrdinaryRoute::UseExisting(pin));
+        assert_eq!(tabs.plan_ordinary(key, channel(3), false), OrdinaryRoute::ReplaceActive);
+        while tabs.tabs.len() < MAX_DESKTOP_TABS {
+            tabs.open_new(key, channel(2)).unwrap();
+        }
+        tabs.select(pin);
+        let before = tabs.clone();
+        assert_eq!(tabs.plan_ordinary(key, channel(9), false), OrdinaryRoute::RefuseCap);
+        assert_eq!(tabs.plan_ordinary(key, channel(2), false), OrdinaryRoute::UseExisting(local));
+        assert_eq!(tabs, before);
+    }
+
+    #[test]
+    fn ordinary_route_planner_uses_the_visible_right_holder_and_refocuses_new_main() {
+        let mut tabs = DesktopTabs::default();
+        tabs.enabled = true;
+        let key = AccountKey::FIRST;
+        let left = tabs.open(key, channel(1)).unwrap();
+        let right = tabs.open(key, channel(2)).unwrap();
+        tabs.toggle_pin(right);
+        tabs.open_split(left, right);
+        tabs.split_is_narrow = true;
+        tabs.split_narrow_right = true;
+        assert_eq!(tabs.plan_ordinary(key, channel(2), true), OrdinaryRoute::FocusRight);
+        assert_eq!(tabs.plan_ordinary(key, channel(1), true), OrdinaryRoute::SameMain);
+        assert_eq!(tabs.plan_ordinary(key, channel(3), true), OrdinaryRoute::ReplaceActive);
+        assert_eq!(tabs.replace_ordinary_active(key, channel(3)), Some(left));
+        assert_eq!(tabs.tabs[0].channel, channel(3));
+        assert_eq!(tabs.tabs[1].channel, channel(2));
+        assert_eq!(tabs.split_focus, DesktopTabSide::Left);
+        assert!(!tabs.split_narrow_right);
+        assert_eq!(tabs.shown_split().unwrap().right, right);
+        tabs.replace_ordinary_active(key, channel(2));
+        assert!(tabs.shown_split().is_none());
     }
 
     #[test]

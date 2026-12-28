@@ -200,7 +200,8 @@ pub fn shown(app: &App) -> bool {
         | Auth::AwaitingTotp { .. }
         | Auth::Registering
         | Auth::Recovering
-        | Auth::Browser => false,
+        | Auth::Browser
+        | Auth::Identifying => false,
     }
 }
 

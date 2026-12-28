@@ -909,6 +909,52 @@ fn wayland_rows_open_devices_only_modal() {
 }
 
 #[test]
+fn device_routes_require_backend_support_and_allow_return_to_pairing() {
+    let mut app = picking_devices();
+    let mut local = Local::default();
+    told(&mut local, &app, picker::Message::Tab(Tab::Devices));
+    shown(
+        &mut local,
+        &app,
+        screenshare::Message::OpenMenu {
+            origin: MenuOrigin::Picker,
+            anchor: Point::new(800.0, 560.0),
+        },
+    );
+    let labels = |app: &App, local: &Local| {
+        screenshare::menu(app, &local.screenshare)
+            .expect("menu")
+            .labels()
+    };
+    capture(&mut app, CaptureEvent::AudioTargets(None));
+    assert!(!labels(&app, &local).contains(&"Entire system audio".to_owned()));
+    capture(&mut app, CaptureEvent::AudioTargets(Some(Vec::new())));
+    assert!(labels(&app, &local).contains(&"Entire system audio".to_owned()));
+    assert_eq!(
+        shown(
+            &mut local,
+            &app,
+            screenshare::Message::PickDeviceSystemAudio
+        ),
+        ["SetVoiceSetting(DeviceAudioMode(System))"]
+    );
+    user(
+        &mut app,
+        UserAction::SetVoiceSetting(VoiceSettingChange::DeviceAudioMode(
+            flaxative_core::voice::DeviceShareAudioMode::System,
+        )),
+    );
+    assert_eq!(
+        shown(
+            &mut local,
+            &app,
+            screenshare::Message::DeviceAudioInput(None)
+        ),
+        ["SetVoiceSetting(DeviceAudioInput(None))"]
+    );
+}
+
+#[test]
 fn audio_device_submenu_emits_setting_changes() {
     let mut app = picking_devices();
     let mut local = Local::default();

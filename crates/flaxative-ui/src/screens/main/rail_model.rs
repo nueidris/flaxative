@@ -34,6 +34,8 @@ pub struct RailGroup {
     pub label: Option<(String, Option<String>)>,
     /// The account is the one in front.
     pub front: bool,
+    /// Account-synced visibility, default on until a readable snapshot arrives.
+    pub show_favorites: bool,
     /// The DM button.
     pub home: HomeItem,
     /// The DMs and group DMs with unread messages, under the DM button.
@@ -62,6 +64,7 @@ impl RailModel {
                 key: AccountKey::FIRST,
                 label: None,
                 front: true,
+                show_favorites: show_favorites(app),
                 home,
                 rail_dms,
                 guilds,
@@ -191,6 +194,12 @@ pub fn account_label(snapshot: &ClientSnapshot, key: AccountKey) -> Option<Strin
     Some(label)
 }
 
+/// The account's own (not the shared appearance account's) Favorites visibility.
+#[must_use]
+pub(crate) fn show_favorites(app: &App) -> bool {
+    flaxative_core::selectors::settings_pages::accessibility(app).show_favorites
+}
+
 /// Account `key`'s group of a grouped rail.
 fn group(
     key: AccountKey,
@@ -218,6 +227,7 @@ fn group(
         key,
         label: Some(label),
         front,
+        show_favorites: show_favorites(app),
         home,
         rail_dms,
         guilds,

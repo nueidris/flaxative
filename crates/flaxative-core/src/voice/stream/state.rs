@@ -38,6 +38,8 @@ pub struct Streams {
     ///
     /// [`AUDIO_TARGETS_TIMEOUT`]: crate::voice::stream::golive::AUDIO_TARGETS_TIMEOUT
     pub(crate) audio_targets_timer: Option<TimerId>,
+    /// See [`Self::routes_audio`].
+    pub(crate) routes_audio: Option<bool>,
     /// This client's own share.
     pub outgoing: GoLive,
     /// Capture devices as the share's source: the picker's preview, the pairs, the line
@@ -79,6 +81,13 @@ pub enum AudioTargets {
 }
 
 impl Streams {
+    /// Whether the capture backend routes the sound of applications (PipeWire), once it
+    /// answered a listing. Unlike [`Self::audio_targets`] it stays while a refresh runs.
+    #[must_use]
+    pub const fn routes_audio(&self) -> Option<bool> {
+        self.routes_audio
+    }
+
     /// Whether this connection watches `key`.
     #[must_use]
     pub fn is_watching(&self, key: &StreamKey) -> bool {

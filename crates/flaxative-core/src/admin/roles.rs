@@ -675,6 +675,23 @@ fn editable_sections(
     })
 }
 
+/// Remove a choice and keep any remaining selection cap within the section's choices.
+fn remove_self_assignable_role(
+    sections: &mut Vec<SelfAssignableRoleSectionUpdate>,
+    role_id: Snowflake,
+) {
+    for section in sections.iter_mut() {
+        let previous_len = section.roles.len();
+        section.roles.retain(|choice| choice.id != role_id);
+        if section.roles.len() != previous_len && !section.roles.is_empty() {
+            if let Some(limit) = section.max_roles {
+                section.max_roles = Some(limit.min(section.roles.len() as u32));
+            }
+        }
+    }
+    sections.retain(|section| !section.roles.is_empty());
+}
+
 /// Canonical request bounds for the verified Fluxer section editor.
 fn valid_self_assignable_sections(sections: &[SelfAssignableRoleSectionUpdate]) -> bool {
     let all_role_ids = sections
@@ -931,10 +948,7 @@ fn on_action(
                 return;
             }
             if currently_added {
-                for section in &mut sections {
-                    section.roles.retain(|choice| choice.id != role.id);
-                }
-                sections.retain(|section| !section.roles.is_empty());
+                remove_self_assignable_role(&mut sections, role.id);
             } else if let Some(section) = sections.iter_mut().find(|section| section.roles.len() < 25) {
                 section.roles.push(SelfAssignableRoleUpdate {
                     id: role.id,
@@ -1678,8 +1692,44 @@ mod self_assignable_section_tests {
     #[test]
     fn accepts_canonical_section_bounds_and_ordered_lists() {
         let mut sections = vec![section(); 10];
+        // Roles must be globally unique across the whole replacement configuration.
+        for (index, section) in sections.iter_mut().enumerate() {
+            section.roles[0].id = Snowflake(index as u64 + 1);
+        }
         sections[0].content = "x".repeat(1000);
         sections[0].max_roles = Some(1);
+        assert!(valid_self_assignable_sections(&sections));
+    }
+
+    #[test]
+    fn removing_choice_clamps_cap_and_drops_empty_sections() {
+        let choice = |id| SelfAssignableRoleUpdate { id: Snowflake(id), description: String::new() };
+        let mut capped = section();
+        capped.roles = vec![choice(1), choice(2), choice(3)];
+        capped.max_roles = Some(3);
+        let mut unlimited = section();
+        unlimited.roles = vec![choice(3), choice(4)];
+        let mut untouched = section();
+        untouched.roles = vec![choice(5), choice(6)];
+        untouched.max_roles = Some(2);
+        let mut preserved = section();
+        preserved.roles = vec![choice(3), choice(7), choice(8)];
+        preserved.max_roles = Some(1);
+        let mut emptied = section();
+        emptied.roles = vec![choice(3)];
+        emptied.max_roles = Some(1);
+        let mut sections = vec![capped, unlimited, untouched, preserved, emptied];
+
+        remove_self_assignable_role(&mut sections, Snowflake(3));
+
+        assert_eq!(sections.len(), 4, "the last-choice section is removed");
+        assert_eq!(sections[0].roles.iter().map(|role| role.id).collect::<Vec<_>>(), vec![Snowflake(1), Snowflake(2)]);
+        assert_eq!(sections[0].max_roles, Some(2));
+        assert_eq!(sections[1].max_roles, None, "unlimited remains unlimited");
+        assert_eq!(sections[2].roles.iter().map(|role| role.id).collect::<Vec<_>>(), vec![Snowflake(5), Snowflake(6)]);
+        assert_eq!(sections[2].max_roles, Some(2), "unaffected valid caps remain unchanged");
+        assert_eq!(sections[3].roles.iter().map(|role| role.id).collect::<Vec<_>>(), vec![Snowflake(7), Snowflake(8)]);
+        assert_eq!(sections[3].max_roles, Some(1), "a still-valid cap is preserved after removal");
         assert!(valid_self_assignable_sections(&sections));
     }
 

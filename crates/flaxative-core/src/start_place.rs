@@ -140,7 +140,11 @@ fn go_to(ui: &mut UiState, ctx: &StartCtx<'_>, place: LastLocation) -> Option<Ve
             // The guild opens on its last channel, which is this one; one gone or not
             // viewable gives way to the guild's default channel (`keynav::guild_target`).
             if let Some(channel) = channel_id {
-                if record.unavailable || ctx.channels.by_id.contains_key(&channel) {
+                if ctx.channels.by_id.get(&channel).is_some_and(crate::chat::dms::is_private) {
+                    // A past build could save a private channel under a guild. Do not put it
+                    // back in the history; the guild's normal fallback resolves its channel.
+                    ui.drop_private_guild_channels(ctx.channels);
+                } else if record.unavailable || ctx.channels.by_id.contains_key(&channel) {
                     ui.head_to(Some(guild), channel);
                 } else if !ctx.live_ready {
                     // Not in the cache (a thread: the cached `READY` has no threads in the

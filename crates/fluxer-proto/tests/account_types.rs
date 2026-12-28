@@ -642,3 +642,34 @@ fn user_private_reads_the_account_members() {
     assert_eq!(nulled.pending_bulk_message_deletion, None);
     assert_eq!(nulled.password_last_changed_at, None);
 }
+
+/// Official fluxer #4953: the own user says when the account is deleted. Absent (an older
+/// server), `null` and a value that is not a time all read as no deletion.
+#[test]
+fn user_private_pending_deletion() {
+    let user = |value: Option<Value>| -> UserPrivate {
+        let mut me = fixture("user_me_account.json");
+        if let Some(value) = value {
+            me["pending_deletion_at"] = value;
+        }
+        serde_json::from_value(me).expect("the user reads")
+    };
+
+    let pending = user(Some(json!("2026-12-30T12:00:00.000Z")));
+    let at: Timestamp = "2026-12-30T12:00:00.000Z".parse().unwrap();
+    assert_eq!(pending.pending_deletion_at, Some(at));
+    assert_eq!(
+        serde_json::to_value(&pending).unwrap()["pending_deletion_at"],
+        json!("2026-12-30T12:00:00.000Z")
+    );
+
+    for value in [None, Some(Value::Null), Some(json!("soon")), Some(json!(7))] {
+        let me = user(value.clone());
+        assert_eq!(me.pending_deletion_at, None, "{value:?}");
+        assert_eq!(
+            serde_json::to_value(&me).unwrap(),
+            fixture("user_me_account.json"),
+            "nothing is invented for {value:?}"
+        );
+    }
+}

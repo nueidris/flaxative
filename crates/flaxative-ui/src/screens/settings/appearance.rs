@@ -743,6 +743,7 @@ pub fn preview_records(app: &App) -> Vec<(MessageRecord, bool)> {
                 id: Snowflake(PREVIEW_FIRST_ID + index),
                 channel_id: Snowflake(PREVIEW_CHANNEL),
                 author: author.clone(),
+                webhook_id: None,
                 r#type: fluxer_proto::MessageType::Default,
                 flags: 0,
                 content: content.to_owned(),

@@ -883,6 +883,26 @@ fn send(app: &mut App, channel_id: Snowflake) -> Vec<fluxer_proto::models::SendM
 }
 
 #[test]
+fn poll_reply_rechecks_late_known_webhook() {
+    let mut app = app_with(poll(ADA, ALWAYS, &counts(&[])));
+    app.apply(user(UserAction::StartReply {
+        channel_id: TEXT,
+        message_id: POLL,
+        mention: true,
+    }));
+    assert!(app.chat.composer.by_channel[&TEXT].reply.unwrap().mention);
+    let mut replacement = message(poll(ADA, ALWAYS, &counts(&[])));
+    replacement.webhook_id = Some(Snowflake(99));
+    app.apply(CoreEvent::Gateway(GatewayEvent::MessageCreate(Box::new(replacement))));
+    let requests = send(&mut app, TEXT);
+    let [request] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(request.message_reference.as_ref().unwrap().message_id, POLL);
+    assert!(!request.allowed_mentions.as_ref().unwrap().replied_user);
+}
+
+#[test]
 fn posting_takes_the_reply_and_leaves_the_text() {
     let mut app = app_with(poll(ADA, ALWAYS, &counts(&[])));
     app.apply(user(UserAction::StartReply {

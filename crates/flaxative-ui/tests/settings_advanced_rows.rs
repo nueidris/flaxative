@@ -100,6 +100,41 @@ fn smooth_scrolling_control_is_searchable_and_writes_only_the_device() {
 }
 
 #[test]
+fn favorites_visibility_switch_requires_readable_account_preferences() {
+    use fluxer_proto::prefs::SyncedPreferences;
+    use fluxer_proto::UserSettings;
+    let fresh = App::new(flaxative_core::CoreConfig::new(
+        url::Url::parse("https://fluxer.example/").unwrap(),
+    ));
+    let turn_off = settings::Message::AdvancedRows(advanced::RowMessage::ShowFavorites(false));
+    let rows = appearance(&fresh);
+    assert!(rows.show_favorites && !rows.favorites_writable);
+    assert!(matches!(settings::update(turn_off.clone(), &fresh), Outcome::None));
+    let mut app = app_with_history(Vec::new());
+    let hydrate = |app: &mut App, encoded: String| {
+        app.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+            UserSettings::from(serde_json::json!({"synced_preferences": encoded})),
+        )));
+    };
+    hydrate(&mut app, "!not base64".to_owned());
+    let rows = appearance(&app);
+    assert!(rows.show_favorites && !rows.favorites_writable);
+    assert!(matches!(settings::update(turn_off.clone(), &app), Outcome::None));
+    let mut snapshot = SyncedPreferences::default();
+    snapshot.accessibility.show_favorites = Some(true);
+    hydrate(&mut app, snapshot.encode());
+    let rows = appearance(&app);
+    assert!(rows.show_favorites && rows.favorites_writable);
+    assert!(settings::search::index(&app).iter().any(|item|
+        item.tab == SettingsTab::AdvancedSettings && item.label == advanced::ENABLE_FAVORITES));
+    assert!(matches!(
+        settings::update(turn_off, &app),
+        Outcome::Action(UserAction::Settings(SettingsAction::WritePrefs(changes)))
+            if changes == vec![PrefsChange::ShowFavorites(false)]
+    ));
+}
+
+#[test]
 fn developer_tabs_listed_only_in_developer_mode() {
     let mut app = app_with_history(Vec::new());
     let tabs = listed(&app);

@@ -5,7 +5,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::GifConfig;
+use super::{GifConfig, StatusPage};
 use crate::lenient::lenient_option;
 use crate::limits::LimitConfig;
 
@@ -57,8 +57,8 @@ pub struct SignUpParts {
     /// `registration` (`InstanceRegistrationSchema`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<Value>,
-    /// `app_public` (`AppPublicConfigSchema`); only `registration.collect_date_of_birth` and
-    /// `legal` are read so far.
+    /// `app_public` (`AppPublicConfigSchema`); only `registration.collect_date_of_birth`,
+    /// `legal`, and the product name and status page of `branding` are read so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_public: Option<Value>,
 }
@@ -233,6 +233,27 @@ impl WellKnown {
             .unwrap_or(false)
     }
 
+    /// `features.identifier_first`: signing in starts with `POST /auth/identify`, which says
+    /// how the account signs in. Absent, `false` or not a boolean: not supported, and the
+    /// client asks for the password as before (there is no probe).
+    #[must_use]
+    pub fn identifier_first(&self) -> bool {
+        self.features
+            .get("identifier_first")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// `features.email_codes`: the instance can send sign-in codes by email
+    /// (`POST /auth/email-code/send`). Absent, `false` or not a boolean: it cannot.
+    #[must_use]
+    pub fn email_codes(&self) -> bool {
+        self.features
+            .get("email_codes")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// The instance's stock community (`GuildCommunityUtils.isStockCommunityGuild`): the
     /// community every user joins on a single-community instance, which nobody may delete.
     /// `None` unless `community.single_community` is `true` and
@@ -293,6 +314,14 @@ impl WellKnown {
             product_name: product_name.to_owned(),
             url: url.to_owned(),
         })
+    }
+
+    /// The instance's status page (`app_public.branding.status_page_url`, with
+    /// `status_page_format` or the older `status_page_instatus`); `None` without an http(s)
+    /// URL.
+    #[must_use]
+    pub fn status_page(&self) -> Option<StatusPage> {
+        StatusPage::from_branding(self.sign_up.app_public.as_ref()?.get("branding")?)
     }
 
     /// The instance's registration settings. Every part is read on its own and a missing

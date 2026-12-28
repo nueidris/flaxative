@@ -125,6 +125,9 @@ pub struct MachineUi {
     /// ([`UserAction::SystemReducedMotion`](crate::UserAction::SystemReducedMotion)); `None`
     /// while nothing answers (#1228).
     pub system_reduced_motion: Option<bool>,
+    /// Last ordinary tab route response; the shell consumes a changed sequence for its owner.
+    /// This is window state only, never stored in machine settings.
+    pub ordinary_tab_notice: Option<(AccountKey, u64, crate::desktop_tabs::OrdinaryRouteNotice)>,
 }
 
 /// As [`UiState`](crate::UiState) started before: the default width, focused, nothing read.
@@ -135,6 +138,7 @@ impl Default for MachineUi {
             window_focused: true,
             focus_lost_at: None,
             system_reduced_motion: None,
+            ordinary_tab_notice: None,
         }
     }
 }

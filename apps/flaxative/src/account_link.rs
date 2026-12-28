@@ -52,6 +52,26 @@ use crate::upload_rt::{UploadReader, Uploads};
 /// #1546): often enough to move, rarely enough to cost nothing.
 const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// Whether `req` is one of the identifier-first sign-in's requests (official fluxer #4950).
+fn is_identifier_sign_in(req: &ApiRequest) -> bool {
+    matches!(
+        req,
+        ApiRequest::Identify { .. }
+            | ApiRequest::SendSignInCode { .. }
+            | ApiRequest::VerifySignInCode { .. }
+    )
+}
+
+/// What the log says of a failed request. A refusal of the identifier-first sign-in can repeat
+/// the login or the code that was typed, so only its status is said.
+fn logged_error(signs_in: bool, error: &CoreError) -> String {
+    match error {
+        CoreError::Http { status, .. } if signs_in => format!("HTTP {status}"),
+        _ if signs_in => "a sign-in request was not answered as expected".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
 /// Every account's link, by key.
 pub(crate) type AccountLinks = BTreeMap<AccountKey, AccountLink>;
 
@@ -191,9 +211,9 @@ pub(crate) struct AccountLink {
     key: AccountKey,
     /// The client for the account's instance; rebuilt when the instance changes.
     api: Option<ApiClient>,
-    /// Counts the changes of the account's session token. REST answers to requests made
-    /// under another session are dropped: they belong to a login that is no longer (or not
-    /// yet) the account's.
+    /// Counts the changes of the account's session token and of its instance. REST answers to
+    /// requests made under another session are dropped: they belong to a login that is no
+    /// longer (or not yet) the account's, or to an instance it left.
     epoch: u64,
     gateway: Option<GatewayLink>,
     /// Counts gateway connections; events of an earlier one are dropped.
@@ -286,10 +306,10 @@ impl AccountLink {
     }
 
     /// Takes the account's store as an event left it, before that event's effects run.
-    /// `token_before` is the store's token before the event: when the token changed, the
-    /// session is another one, and its uploads, identity check token, authenticator secret
-    /// and password change end with the one before. Returns whether the account's media
-    /// hosts changed.
+    /// `token_before` is the store's token before the event: when the token changed, or the
+    /// signed-out account went to another instance, the session is another one, and its
+    /// uploads, identity check token, authenticator secret and password change end with the
+    /// one before. Returns whether the account's media hosts changed.
     pub(crate) fn follow(
         &mut self,
         app: &App,
@@ -297,7 +317,8 @@ impl AccountLink {
         token_before: Option<&SecretString>,
     ) -> bool {
         let token = app.session.token();
-        if !same_token(token_before, token) {
+        let moved = self.session.instance != app.session.instance;
+        if moved || !same_token(token_before, token) {
             self.epoch += 1;
             // Uploads belong to the session they were started in, and so does the identity
             // check's token.
@@ -310,7 +331,7 @@ impl AccountLink {
         if !same_token(self.session.token.as_ref(), token) {
             self.session.token = token.cloned();
         }
-        if self.session.instance != app.session.instance {
+        if moved {
             self.session.instance = app.session.instance.clone();
         }
         self.session.installation_id = installation_id;
@@ -438,9 +459,17 @@ impl AccountLink {
     }
 
     /// The answer `event` to a request made under session number `epoch`: `None` when that
-    /// session is over.
+    /// session is over. The success of a deletion is still handed on right after the sign-out
+    /// that ended its session (the server revokes the token before it answers): the store
+    /// knows whether it was asked for.
     pub(crate) fn on_api(&mut self, epoch: u64, event: CoreEvent) -> Option<CoreEvent> {
-        if epoch != self.epoch {
+        let late_deletion = self.epoch.checked_sub(1) == Some(epoch)
+            && self.session.token.is_none()
+            && matches!(
+                event,
+                CoreEvent::Api(flaxative_core::ApiResult::AccountDeleted(_))
+            );
+        if epoch != self.epoch && !late_deletion {
             tracing::debug!(account = %self.key, "dropping the answer to an earlier session");
             return None;
         }
@@ -575,13 +604,16 @@ impl AccountLink {
     ) -> Option<SecretString> {
         match req {
             // A session the client discards: it goes with its own token (#1366).
-            ApiRequest::RevokeLogin { token } => Some(token.clone()),
+            ApiRequest::RevokeLogin { token, .. } => Some(token.clone()),
             // Sent before there is a session; a token left over from one must not go along.
             ApiRequest::Login { .. }
             | ApiRequest::LoginTotp { .. }
             | ApiRequest::StartBrowserSignIn { .. }
             | ApiRequest::PollBrowserSignIn { .. }
             | ApiRequest::CancelBrowserSignIn { .. }
+            | ApiRequest::Identify { .. }
+            | ApiRequest::SendSignInCode { .. }
+            | ApiRequest::VerifySignInCode { .. }
             | ApiRequest::Register(_)
             | ApiRequest::RecoverAccount(_)
             | ApiRequest::CheckResetToken(_)
@@ -589,6 +621,7 @@ impl AccountLink {
             | ApiRequest::UsernameSuggestions { .. }
             | ApiRequest::UsernameAvailability { .. }
             | ApiRequest::ConfirmWebApp { .. }
+            | ApiRequest::FetchStatusPage { .. }
             | ApiRequest::ResetPassword { .. } => None,
             _ => self.session.token.as_ref().or(token_before).cloned(),
         }
@@ -602,6 +635,32 @@ impl AccountLink {
             let event = CoreEvent::EffectFailed {
                 id,
                 error: CoreError::Network("no instance is named".to_owned()),
+            };
+            let _ = self.shared.io.send(IoEvent::Api {
+                key: self.key,
+                epoch: self.epoch,
+                event,
+            });
+            return;
+        }
+        // The reducer bound the identifier to the selected instance, and a discarded session's
+        // token to the one that issued it. Check the followed link before even constructing
+        // its API client; a delayed effect may not retarget.
+        let on_target = match &req {
+            ApiRequest::Identify {
+                expected_instance, ..
+            } => flaxative_core::identify::matches_target(
+                expected_instance,
+                &self.session.instance,
+            ),
+            ApiRequest::RevokeLogin { instance, .. } => *instance == self.session.instance,
+            _ => true,
+        };
+        if !on_target {
+            tracing::debug!(account = %self.key, "sign-in target changed; not sent");
+            let event = CoreEvent::EffectFailed {
+                id,
+                error: CoreError::Network("sign-in target changed".to_owned()),
             };
             let _ = self.shared.io.send(IoEvent::Api {
                 key: self.key,
@@ -674,6 +733,7 @@ impl AccountLink {
                 progress,
             };
             let personal = req.needs_personal_nameplates();
+            let signs_in = is_identifier_sign_in(&req);
             let result = perform(&client, &services, id, req).await;
             if let Some((queued, started)) = profile_started {
                 tracing::debug!(?queued, request = ?started.elapsed(), ok = result.is_ok(),
@@ -689,7 +749,7 @@ impl AccountLink {
                     } else {
                         core_error(error)
                     };
-                    tracing::debug!(%error, "request failed");
+                    tracing::debug!(error = %logged_error(signs_in, &error), "request failed");
                     CoreEvent::EffectFailed { id, error }
                 }
             };
@@ -983,6 +1043,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletion_success_survives_only_the_immediately_preceding_sign_out() {
+        let deleted = || CoreEvent::Api(ApiResult::AccountDeleted(Default::default()));
+        let parts = TestParts::new();
+        let mut link = parts.link(AccountKey::FIRST, &instance());
+        signed_in(&mut link, "first-session");
+        let first = link.epoch();
+        assert!(link.on_api(first, deleted()).is_some());
+
+        // Signed out before the answer: only the deletion's success goes on.
+        signed_out(&mut link, "first-session");
+        assert!(link.on_api(first, deleted()).is_some());
+        assert!(link.on_api(first, api_event()).is_none());
+        let refusal = CoreEvent::EffectFailed {
+            id: EffectId(1),
+            error: flaxative_core::CoreError::Unauthorized,
+        };
+        assert!(link.on_api(first, refusal).is_none());
+
+        // Signed in again: it is an earlier session's.
+        signed_in(&mut link, "second-session");
+        assert!(link.on_api(first, deleted()).is_none());
+        // Signed out of that one: still not the session that just ended.
+        signed_out(&mut link, "second-session");
+        assert!(link.on_api(first, deleted()).is_none());
+    }
+
+    #[tokio::test]
+    async fn deletion_success_does_not_follow_the_link_to_another_instance() {
+        let parts = TestParts::new();
+        let mut link = parts.link(AccountKey::FIRST, &instance());
+        signed_in(&mut link, "first-session");
+        let first = link.epoch();
+        signed_out(&mut link, "first-session");
+        let elsewhere = Url::parse("http://localhost:9/").expect("a URL");
+        link.follow(&app_on(&elsewhere, None), Uuid::nil(), None);
+        let deleted = CoreEvent::Api(ApiResult::AccountDeleted(Default::default()));
+        assert!(link.on_api(first, deleted).is_none());
+    }
+
+    #[tokio::test]
     async fn api_effect_runs_on_its_accounts_link() {
         let mut parts = TestParts::new();
         let mut first = parts.link(AccountKey::FIRST, &instance());
@@ -1065,6 +1165,7 @@ mod tests {
         let mut link = parts.link(key(2), &instance());
         signed_in(&mut link, "own-session");
         let revoke = ApiRequest::RevokeLogin {
+            instance: instance(),
             token: SecretString::from("discarded-session".to_owned()),
         };
         let token = link.request_token(&revoke, None).expect("a token");
@@ -1079,6 +1180,21 @@ mod tests {
         let token = link.request_token(&revoke, None).expect("a token");
         assert_eq!(token.expose_secret(), "discarded-session");
         assert!(link.request_token(&ApiRequest::Logout, None).is_none());
+    }
+
+    /// A public status summary never inherits the signed-in account's credential.
+    #[tokio::test]
+    async fn a_status_page_request_has_no_account_token() {
+        let parts = TestParts::new();
+        let mut link = parts.link(key(2), &instance());
+        signed_in(&mut link, "private-session-token");
+        let page = fluxer_proto::models::StatusPage {
+            url: Url::parse("https://status.example.org/").expect("status URL"),
+            format: Some(fluxer_proto::models::StatusPageFormat::Fluxer),
+        };
+        assert!(link
+            .request_token(&ApiRequest::FetchStatusPage { page }, None)
+            .is_none());
     }
 
     /// The review of plan Task 12: a timer without a key is the machine's, one with a key its
@@ -1211,6 +1327,215 @@ mod tests {
         assert!(!closed_by_peer(&mut second_upload).await);
         assert!(second.stop().is_none());
         assert!(closed_by_peer(&mut second_upload).await);
+    }
+
+    /// The three identifier-first requests of `account`'s sign-in, told apart by their tickets.
+    fn identifier_first_requests(account: &str, expected_instance: &Url) -> [ApiRequest; 3] {
+        let ticket = |name: &str| SecretString::from(format!("{account}-{name}-ticket"));
+        [
+            ApiRequest::Identify {
+                serial: 1,
+                expected_instance: expected_instance.clone(),
+                request: fluxer_proto::IdentifyRequest {
+                    email: Some(format!("{account}@example.com")),
+                    login: None,
+                },
+            },
+            ApiRequest::SendSignInCode {
+                serial: 2,
+                ticket: ticket("send"),
+            },
+            ApiRequest::VerifySignInCode {
+                serial: 3,
+                ticket: ticket("verify"),
+                code: SecretString::from("123456".to_owned()),
+                consent: None,
+                global_name: None,
+            },
+        ]
+    }
+
+    /// The next request that reaches a [`silent_instance`], read until `end` was sent.
+    async fn next_request(
+        server: &mut mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+        end: &str,
+    ) -> String {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut stream = server.recv().await.expect("the server runs");
+            let mut text = String::new();
+            let mut buffer = vec![0; 4096];
+            while !text.contains(end) {
+                let read = stream.read(&mut buffer).await.expect("the request");
+                assert!(read > 0, "the request ended before {end}: {text}");
+                text.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+            text
+        })
+        .await
+        .expect("the request reaches its instance")
+    }
+
+    /// Identifier-first sign-in (official fluxer #4950): each request goes to its own account's
+    /// instance, and a session token, held or just dropped, never goes along.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identifier_first_requests_go_to_their_own_instance_without_a_token() {
+        let parts = TestParts::new();
+        let before = SecretString::from("dropped-session".to_owned());
+        let (first_instance, mut first_server) = silent_instance().await;
+        let (second_instance, mut second_server) = silent_instance().await;
+        let mut first = parts.link(AccountKey::FIRST, &first_instance);
+        let mut second = parts.link(key(2), &second_instance);
+        // One link still holds a token, the other just dropped one.
+        first.follow(
+            &app_on(&first_instance, Some("held-session")),
+            Uuid::nil(),
+            None,
+        );
+        second.follow(&app_on(&second_instance, None), Uuid::nil(), Some(&before));
+        for (account, link, server) in [
+            ("ada", &mut first, &mut first_server),
+            ("bob", &mut second, &mut second_server),
+        ] {
+            let routes = [
+                ("/auth/identify", "@example.com"),
+                ("/auth/email-code/send", "-send-ticket"),
+                ("/auth/email-code/verify", "123456"),
+            ];
+            let expected_instance = link.session.instance.clone();
+            for (request, (route, end)) in
+                identifier_first_requests(account, &expected_instance).into_iter().zip(routes)
+            {
+                assert!(link.request_token(&request, Some(&before)).is_none());
+                let id = EffectId(1);
+                link.execute(Effect::Api { id, req: request }, Some(&before));
+                let text = next_request(server, end).await;
+                let head = text.lines().next().unwrap_or_default();
+                assert!(head.starts_with("POST ") && head.contains(route), "{head}");
+                assert!(text.contains(account), "another account's request: {text}");
+                assert!(
+                    !text.to_ascii_lowercase().contains("authorization:"),
+                    "{text}"
+                );
+                assert!(!text.contains("held-session"), "{text}");
+                assert!(!text.contains("dropped-session"), "{text}");
+            }
+            assert!(server.try_recv().is_err(), "one request for each effect");
+        }
+    }
+
+    /// A delayed identify effect cannot move to another target, even on the same account.
+    #[tokio::test]
+    async fn identifier_first_effect_refuses_another_instance_before_building_client() {
+        let mut parts = TestParts::new();
+        let mut link = parts.link(AccountKey::FIRST, &instance());
+        let expected_instance = Url::parse("https://selected.example/").expect("selected URL");
+        let req = identifier_first_requests("fixture", &expected_instance)
+            .into_iter()
+            .next()
+            .expect("identify request");
+        link.execute(Effect::Api { id: EffectId(42), req }, None);
+        // The refusal is synchronous: no HTTP client or job was created.
+        assert!(link.api.is_none());
+        let answer = parts.io_rx.try_recv().expect("local refusal");
+        assert!(matches!(
+            answer,
+            IoEvent::Api {
+                key, epoch,
+                event: CoreEvent::EffectFailed {
+                    id: EffectId(42),
+                    error: CoreError::Network(ref message),
+                },
+            } if key == link.key() && epoch == link.epoch() && message == "sign-in target changed"
+        ));
+        assert!(parts.io_rx.try_recv().is_err());
+    }
+
+    /// #29: a discarded session is ended only on the base URL that issued it, never on another
+    /// path of the same origin.
+    #[tokio::test]
+    async fn a_discarded_login_is_not_revoked_on_another_path_of_its_origin() {
+        let mut parts = TestParts::new();
+        let listed = Url::parse("http://127.0.0.1:9/a").expect("a URL");
+        let issuing = Url::parse("http://127.0.0.1:9/b").expect("a URL");
+        let mut link = parts.link(AccountKey::FIRST, &listed);
+        let req = ApiRequest::RevokeLogin {
+            instance: issuing,
+            token: SecretString::from("discarded-session".to_owned()),
+        };
+        link.execute(Effect::Api { id: EffectId(43), req }, None);
+        // The refusal is synchronous: no HTTP client or job was created.
+        assert!(link.api.is_none());
+        let answer = parts.io_rx.try_recv().expect("local refusal");
+        assert!(matches!(
+            answer,
+            IoEvent::Api {
+                key, epoch,
+                event: CoreEvent::EffectFailed {
+                    id: EffectId(43),
+                    error: CoreError::Network(ref message),
+                },
+            } if key == link.key() && epoch == link.epoch() && message == "sign-in target changed"
+        ));
+        assert!(parts.io_rx.try_recv().is_err());
+    }
+
+    /// A signed-out account that goes to another instance leaves the first one's answers
+    /// behind, with no token having changed; other accounts are not touched.
+    #[tokio::test]
+    async fn an_instance_change_without_a_token_starts_another_epoch() {
+        let parts = TestParts::new();
+        let other_instance = Url::parse("http://127.0.0.1:10/").expect("a URL");
+        let mut link = parts.link(AccountKey::FIRST, &instance());
+        let mut neighbour = parts.link(key(2), &instance());
+        link.follow(&app(None), Uuid::nil(), None);
+        signed_in(&mut neighbour, "neighbour-session");
+        let (asked, neighbours) = (link.epoch(), neighbour.epoch());
+        assert_eq!(link.api_client(None).instance(), &instance());
+
+        link.follow(&app_on(&other_instance, None), Uuid::nil(), None);
+        assert_ne!(link.epoch(), asked);
+        let refused = CoreEvent::EffectFailed {
+            id: EffectId(1),
+            error: CoreError::Unauthorized,
+        };
+        assert!(link.on_api(asked, api_event()).is_none());
+        assert!(link.on_api(asked, refused).is_none());
+        assert_eq!(link.api_client(None).instance(), &other_instance);
+        assert!(link.origins().allows(&other_instance));
+        assert!(!link.origins().allows(&instance()));
+
+        // The same instance again is the same epoch.
+        let now = link.epoch();
+        link.follow(&app_on(&other_instance, None), Uuid::nil(), None);
+        assert_eq!(link.epoch(), now);
+        assert!(link.on_api(now, api_event()).is_some());
+
+        assert_eq!(neighbour.epoch(), neighbours);
+        assert!(neighbour.on_api(neighbours, api_event()).is_some());
+        assert_eq!(neighbour.api_client(None).instance(), &instance());
+    }
+
+    /// A refusal that repeats the login or the code does not reach the log.
+    #[test]
+    fn a_failed_identifier_first_request_is_logged_without_the_servers_words() {
+        let words = "ada@example.com cannot use 123456".to_owned();
+        let http = CoreError::Http {
+            status: 400,
+            code: Some("INVALID_FORM_BODY".to_owned()),
+            message: words.clone(),
+        };
+        for error in [http.clone(), CoreError::Decode(words)] {
+            for request in identifier_first_requests("ada", &instance()) {
+                let logged = logged_error(is_identifier_sign_in(&request), &error);
+                assert!(!logged.contains("ada@example.com"), "{logged}");
+                assert!(!logged.contains("123456"), "{logged}");
+            }
+        }
+        assert_eq!(logged_error(true, &http), "HTTP 400");
+        // Any other request's failure is logged as it always was.
+        let other = is_identifier_sign_in(&ApiRequest::Discover);
+        assert_eq!(logged_error(other, &http), http.to_string());
     }
 
     #[tokio::test]

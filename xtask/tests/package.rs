@@ -313,7 +313,7 @@ fn desktop_entry_icon_exec_and_wm_class_match_app_id() {
     let packaging = workspace_root().join("packaging");
     let path = packaging.join("linux").join(format!("{APP_ID}.desktop"));
     let entry = desktop_entry(&fs::read_to_string(&path).expect("read the desktop entry"));
-    assert_eq!(entry["Name"], "Flaxative");
+    assert_eq!(entry["Name"], "Aurora");
     assert_eq!(entry["Exec"], format!("{APP_ID} %U"));
     assert_eq!(entry["Icon"], APP_ID);
     assert_eq!(entry["StartupWMClass"], APP_ID);
@@ -378,7 +378,7 @@ fn linux_package() -> Option<&'static LinuxPackage> {
                 (out, report)
             }
         };
-        let appimage = out.join(format!("Flaxative-{}-linux-x86_64.AppImage", version()));
+        let appimage = out.join(format!("Aurora-{}-linux-x86_64.AppImage", version()));
         // `--appimage-extract` unpacks into `./squashfs-root` without FUSE.
         let extract = Command::new(&appimage)
             .arg("--appimage-extract")
@@ -432,7 +432,7 @@ fn appimage_has_flaxative_desktop_icon_and_binary() {
     assert!(loads.contains("libglib-2.0.so.0"), "{loads}");
     assert!(loads.contains("libc.so.6"), "{loads}");
 
-    let name = format!("Flaxative-{}-linux-x86_64.AppImage", version());
+    let name = format!("Aurora-{}-linux-x86_64.AppImage", version());
     let appimage = package.out.join(&name);
     let metadata = fs::metadata(&appimage)
         .unwrap_or_else(|error| panic!("{} is missing: {error}", appimage.display()));
@@ -696,6 +696,22 @@ fn assert_licences(licenses: &Path) {
         );
     }
 
+    // The native DeepFilterNet code's license texts and model provenance are distinct
+    // from the assets' notices and copied unchanged in both package layouts.
+    for relative in [
+        "deep_filter/LICENSE-MIT",
+        "deep_filter/LICENSE-APACHE",
+        "deep_filter/PATCHES.md",
+        "deep_filter/MODEL-PROVENANCE.md",
+        "webrtc-sys/NOTICE.md",
+    ] {
+        assert_eq!(
+            fs::read(licenses.join("vendored").join(relative)).expect("vendored notice"),
+            fs::read(workspace_root().join("third_party").join(relative)).expect("source notice"),
+            "{relative}"
+        );
+    }
+
     let notice = fs::read_to_string(licenses.join("ffmpeg/NOTICE.txt")).expect("NOTICE.txt");
     let lock = fs::read_to_string(workspace_root().join("tools/ffmpeg/ffmpeg.lock")).unwrap();
     let value = |section: &str, key: &str| -> String {
@@ -815,7 +831,7 @@ fn windows_package() -> Option<&'static WindowsPackage> {
 }
 
 /// The installer, Velopack's full package and feed file are in `dist/`; the folder `vpk`
-/// packed (what the installer puts in `%LocalAppData%\Flaxative\current`) holds the exe, the
+/// packed (what the installer puts in `%LocalAppData%\AuroraFluxer\current`) holds the exe, the
 /// FFmpeg DLLs next to it and the licences, and the exe starts from it.
 #[cfg(windows)]
 #[test]
@@ -834,7 +850,7 @@ fn windows_app_dir_has_exe_dlls_and_licences() {
     // below, must still arrive.
     assert_eq!(report_line(&package.report, "subsystem"), "windows");
 
-    let name = format!("Flaxative-{}-win-x64-Setup.exe", version());
+    let name = format!("Aurora-{}-win-x64-Setup.exe", version());
     assert!(package.out.join(&name).is_file());
     assert_sums_name(&package.out, &name);
     assert!(package.out.join("releases.nightly.json").is_file());
@@ -842,7 +858,7 @@ fn windows_app_dir_has_exe_dlls_and_licences() {
         package
             .out
             .join(format!(
-                "Flaxative-{}-nightly-full.nupkg",
+                "AuroraFluxer-{}-nightly-full.nupkg",
                 pack_version(&version())
             ))
             .is_file()
@@ -925,7 +941,7 @@ fn package_writes_the_asset_fragment() {
     let Some(package) = linux_package() else {
         return;
     };
-    let name = format!("Flaxative-{}-linux-x86_64.AppImage", version());
+    let name = format!("Aurora-{}-linux-x86_64.AppImage", version());
     let fragment = assert_fragment(&package.out, &name, "linux-x86_64", "appimage");
     assert_eq!(fragment.get("velopack"), None);
 }
@@ -936,9 +952,12 @@ fn package_writes_the_asset_fragment() {
     let Some(package) = windows_package() else {
         return;
     };
-    let name = format!("Flaxative-{}-win-x64-Setup.exe", version());
+    let name = format!("Aurora-{}-win-x64-Setup.exe", version());
     let fragment = assert_fragment(&package.out, &name, "windows-x86_64", "velopack");
-    let nupkg = format!("Flaxative-{}-nightly-full.nupkg", pack_version(&version()));
+    let nupkg = format!(
+        "AuroraFluxer-{}-nightly-full.nupkg",
+        pack_version(&version())
+    );
     assert_eq!(fragment["velopack"]["version"], pack_version(&version()));
     assert_eq!(fragment["velopack"]["feed"], "releases.nightly.json");
     assert_eq!(fragment["velopack"]["package"]["name"], nupkg);

@@ -1,16 +1,16 @@
 //! Pure review data for Fluxer's v1 Favorites export. No paths are opened and no URLs are fetched.
 use super::{FILE_BUDGET, MAX_ITEMS, normalize};
+use crate::chat::archive::{Archive, Error as ZipError, Limits};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    io::{Cursor, Read},
+    io::Cursor,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use zip::ZipArchive;
 
 const MANIFEST: &str = "manifest.json";
-const MANIFEST_LIMIT: usize = 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -22,6 +22,16 @@ pub enum Error {
     Manifest,
     #[error("Archived file does not match its metadata")]
     Integrity,
+}
+
+impl From<ZipError> for Error {
+    fn from(error: ZipError) -> Self {
+        match error {
+            ZipError::Limit => Self::Limit,
+            ZipError::Zip => Self::Zip,
+            ZipError::Integrity => Self::Integrity,
+        }
+    }
 }
 
 // No derived Debug on review data: URLs, filenames and bytes can all be private.
@@ -79,66 +89,28 @@ fn valid_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
 }
 
-// Fluxer's ZipPassThrough writes a single-disk, comment-free classic ZIP. Bound the
-// entry count before ZipArchive allocates its index. zip validates the headers and CRC.
-fn entry_count(data: &[u8]) -> Result<usize, Error> {
-    if data.len() > FILE_BUDGET {
-        return Err(Error::Limit);
-    }
-    let end = data.len().checked_sub(22).ok_or(Error::Zip)?;
-    let footer = &data[end..];
-    if !footer.starts_with(b"PK\x05\x06\0\0\0\0")
-        || footer[20..] != [0, 0]
-        || footer[8..10] != footer[10..12]
-        || end >= 20 && &data[end - 20..end - 16] == b"PK\x06\x07"
-    {
-        return Err(Error::Zip);
-    }
-    let count = usize::from(u16::from_le_bytes([footer[10], footer[11]]));
-    if count > MAX_ITEMS + 1 {
-        return Err(Error::Limit);
-    }
-    Ok(count)
-}
-
 fn entries(data: &[u8]) -> Result<HashMap<String, Vec<u8>>, Error> {
-    let count = entry_count(data)?;
-    let mut zip = ZipArchive::new(Cursor::new(data)).map_err(|_| Error::Zip)?;
-    if zip.offset() != 0 || zip.len() != count || zip.has_duplicate_names() {
-        return Err(Error::Zip);
-    }
-    zip.validate_header_consistency().map_err(|_| Error::Zip)?;
-    // ZipArchive::decompressed_size returns None for the exporter's data descriptors.
-    // Check every central record before inflating even the first entry.
-    let mut left = FILE_BUDGET;
-    for index in 0..count {
-        let file = zip.by_index_data(index).map_err(|_| Error::Zip)?;
-        let name = file.name().map_err(|_| Error::Zip)?;
-        if !file.is_file()
-            || file.encrypted()
-            || name.as_bytes() != file.name_raw()
-            || (name != MANIFEST && !valid_path(&name))
-        {
-            return Err(Error::Zip);
+    let limits = Limits {
+        archive: FILE_BUDGET as u64,
+        entries: MAX_ITEMS + 1,
+        unpacked: FILE_BUDGET as u64,
+    };
+    let mut zip = Archive::open(Cursor::new(data), limits, |name, size| {
+        if name != MANIFEST && !valid_path(name) {
+            Err(ZipError::Zip)
+        } else if name == MANIFEST && size > MANIFEST_LIMIT {
+            Err(ZipError::Limit)
+        } else {
+            Ok(())
         }
-        let size = usize::try_from(file.size()).map_err(|_| Error::Limit)?;
-        left = left.checked_sub(size).ok_or(Error::Limit)?;
-        if name == MANIFEST && size > MANIFEST_LIMIT {
-            return Err(Error::Limit);
-        }
-    }
+    })?;
     let mut files = HashMap::new();
-    for index in 0..count {
-        let mut file = zip.by_index(index).map_err(|_| Error::Zip)?;
-        let name = file.name().map_err(|_| Error::Zip)?.into_owned();
-        let size = usize::try_from(file.size()).map_err(|_| Error::Limit)?;
-        // A further read at EOF triggers the library's CRC check, including for empty files.
-        let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes).map_err(|_| Error::Integrity)?;
-        if file.read(&mut [0]).map_err(|_| Error::Integrity)? != 0 {
-            return Err(Error::Integrity);
-        }
-        if files.insert(name, bytes).is_some() {
+    for index in 0..zip.entries().len() {
+        let bytes = zip.read(index)?;
+        if files
+            .insert(zip.entries()[index].name.clone(), bytes)
+            .is_some()
+        {
             return Err(Error::Zip);
         }
     }

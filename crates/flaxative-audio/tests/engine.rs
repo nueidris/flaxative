@@ -201,9 +201,9 @@ fn capture_delivers_10ms_frames_through_chain() {
         assert_eq!(frame.channels, 1);
         assert_eq!(frame.samples.len(), FRAME_LEN);
     }
-    // The chain ran: the input volume of 50 % halved the signal (0.25 peak sine = 0.177 RMS).
+    // The chain ran: 50 % leaves one eighth of the input signal.
     let all: Vec<i16> = captured.iter().flat_map(|f| f.samples.clone()).collect();
-    let expected = 0.25 / 2f32.sqrt() * 0.5;
+    let expected = 0.25 / 2f32.sqrt() * 0.125;
     assert!(
         (level::rms(&all) - expected).abs() < 0.005,
         "rms {} should be about {expected}",
@@ -878,8 +878,8 @@ fn mic_test_reports_the_gate_level_and_threshold() {
         assert!(open);
         assert!(gate.level_rms >= gate.threshold_rms, "{gate:?}");
         assert!((gate.level_rms - TEST_THRESHOLD * 1.1).abs() < 2e-4);
-        // What leaves the chain is at half the volume.
-        assert!((rms - TEST_THRESHOLD * 0.55).abs() < 5e-4, "{rms}");
+        // The gain after the gate is one eighth.
+        assert!((rms - TEST_THRESHOLD * 1.1 * 0.125).abs() < 5e-4, "{rms}");
     }
 
     // Without a gate (push-to-talk) there is no threshold to show.

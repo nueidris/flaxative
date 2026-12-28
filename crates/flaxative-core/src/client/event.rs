@@ -66,6 +66,7 @@ pub enum ClientAction {
         key: AccountKey,
         channel_id: Snowflake,
         message_id: Snowflake,
+        scope: Option<crate::NotificationScope>,
     },
 }
 

@@ -11,7 +11,7 @@ use flaxative_core::voice::SoundBytes;
 use flaxative_media_playback::{
     HwPreference, MAX_PLAYERS, MemorySource, OpenOptions, Player, wait_for_players,
 };
-use flaxative_ui::user_theme::WallpaperPlayer;
+use flaxative_ui::user_theme::{NotShown, WallpaperPlayer};
 use flaxative_video::{FrameBus, VideoKey};
 
 /// About a second long, with sound.
@@ -59,7 +59,7 @@ fn other_player() -> Player {
 async fn it_loops_pauses_is_replaced_and_ends() {
     let bus = FrameBus::new();
     let wallpaper = WallpaperRuntime::new(bus.clone());
-    assert!(wallpaper.open(file(VIDEO), true).await);
+    assert_eq!(wallpaper.open(file(VIDEO), true).await, Ok(()));
 
     std::thread::sleep(Duration::from_secs(3));
     let after_the_clip = generation(&bus);
@@ -80,9 +80,11 @@ async fn it_loops_pauses_is_replaced_and_ends() {
     let others: Vec<Player> = (0..MAX_PLAYERS - 2).map(|_| other_player()).collect();
     let replaced: Vec<_> = (0..4).map(|_| wallpaper.open(file(VIDEO), true)).collect();
     for shown in replaced {
-        assert!(shown.await, "each file takes the place of the one before");
+        let shown = shown.await;
+        assert_eq!(shown, Ok(()), "each file takes the place of the one before");
     }
-    assert!(!wallpaper.open(file(b"not a video"), true).await);
+    let broken = wallpaper.open(file(b"not a video"), true);
+    assert_eq!(broken.await, Err(NotShown::NoPicture));
     let kept = generation(&bus);
     wait_for("the last good file plays on", || generation(&bus) != kept);
     drop(others);

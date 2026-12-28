@@ -1,4 +1,4 @@
-# Forgejo Actions: build the Flaxative Preview (multi-instance spec §13, plan Task 0), the test
+# Forgejo Actions: build the Aurora Preview (multi-instance spec §13, plan Task 0), the test
 # build of the integration branch `multi-instance` that installs and runs next to the daily
 # Flaxative. Started by hand, or by the orchestrator after every merged wave:
 #
@@ -11,10 +11,10 @@
 #
 # The Preview is the client built with its `preview` feature and packaged with
 # `cargo xtask package --variant preview` (xtask/README.md, "package"): application id and
-# desktop file `flaxative-preview`, name "Flaxative Preview", its own config, cache, state and
+# desktop file `flaxative-preview`, name "Aurora Preview", its own config, cache, state and
 # log folders, keyring service, single-instance lock, URL scheme `flaxative-preview`, Windows
-# AUMID `Forked.FlaxativePreview` and Velopack id `FlaxativePreview` (install folder
-# `%LocalAppData%\FlaxativePreview`), and its own update feed: the release
+# AUMID `AuroraContributors.AuroraFluxerPreview` and Velopack id `AuroraFluxerPreview` (install folder
+# `%LocalAppData%\AuroraFluxerPreview`), and its own update feed: the release
 # `update-feed-preview`. It starts with no account and cannot read or change the daily build's
 # login or settings.
 #
@@ -136,8 +136,8 @@ jobs:
           payload=$(jq -n --arg tag "$TAG" --arg sha "$sha" --arg version "$VERSION" --arg ref "$ref" '{
             tag_name: $tag,
             target_commitish: $sha,
-            name: ("Flaxative Preview " + $version + " (" + $ref + ")"),
-            body: ("Flaxative Preview " + $version + ", the test build of `" + $ref + "` at " + $sha + " (multiple instances and accounts). It installs and runs next to the daily Flaxative, with its own settings, login and update feed, and starts with no account. Not a release: it changes with every build and may break.\n\nLinux: `Flaxative-Preview-" + $version + "-linux-x86_64.AppImage` (the same requirements as the daily AppImage). Windows: `Flaxative-Preview-" + $version + "-win-x64-Setup.exe` (per-user installer into %LocalAppData%\\FlaxativePreview, its own Start-menu and Desktop shortcuts). Checksums: `SHA256SUMS`."),
+            name: ("Aurora Preview " + $version + " (" + $ref + ")"),
+            body: ("Aurora Preview " + $version + ", the test build of `" + $ref + "` at " + $sha + " (multiple instances and accounts). It installs and runs next to the daily Aurora, with its own settings, login and update feed, and starts with no account. Not a release: it changes with every build and may break.\n\nLinux: `Aurora-Preview-" + $version + "-linux-x86_64.AppImage` (the same requirements as the daily AppImage). Windows: `Aurora-Preview-" + $version + "-win-x64-Setup.exe` (per-user installer into %LocalAppData%\\AuroraFluxerPreview, its own Start-menu and Desktop shortcuts). Checksums: `SHA256SUMS`."),
             draft: true,
             prerelease: true
           }')
@@ -357,14 +357,14 @@ jobs:
       - name: Smoke test the AppImage
         run: |
           set -eu -o pipefail
-          NAME="Flaxative-Preview-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-Preview-${VERSION}-linux-x86_64.AppImage"
           "dist/$NAME" --appimage-extract-and-run --debug-info 2>&1 | tee debug-info.txt | tee -a "$BUILD_LOG"
           grep -q '^flaxative ' debug-info.txt
           # The guard against a stale build (#1532): the packaged app reports this commit.
           grep -q "git ${BUILD_SHA:0:12})" debug-info.txt || { echo "the packaged app is not from ${BUILD_SHA}" | tee -a "$BUILD_LOG"; exit 1; }
           rm -rf squashfs-root
           "dist/$NAME" --appimage-extract flaxative-preview.desktop >/dev/null
-          grep -qx 'Name=Flaxative Preview' squashfs-root/flaxative-preview.desktop
+          grep -qx 'Name=Aurora Preview' squashfs-root/flaxative-preview.desktop
           grep -qx 'StartupWMClass=flaxative-preview' squashfs-root/flaxative-preview.desktop
           rm -rf squashfs-root
 
@@ -375,7 +375,7 @@ jobs:
         run: |
           set -eu
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          NAME="Flaxative-Preview-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-Preview-${VERSION}-linux-x86_64.AppImage"
           sums=$(grep -F "  $NAME" dist/SHA256SUMS)
           asset=$(tr -d '\r\n' < "dist/$NAME.asset.json")
           curl -fsS -X POST -H "Authorization: token $GITHUB_TOKEN" -F "attachment=@dist/$NAME" \
@@ -432,7 +432,7 @@ jobs:
         run: |
           set -eu -o pipefail
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          NAME="Flaxative-Preview-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-Preview-${VERSION}-linux-x86_64.AppImage"
           # A draft's assets are served under /attachments/<uuid> (release.yaml's linux-clean).
           uuid=$(curl -fsS -H "Authorization: token $GITHUB_TOKEN" "$API/releases/$RELEASE_ID" \
             | jq -r --arg name "$NAME" '[.assets[] | select(.name == $name) | .uuid] | first // empty')
@@ -444,7 +444,7 @@ jobs:
       - name: Start it
         run: |
           set -eu -o pipefail
-          NAME="Flaxative-Preview-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-Preview-${VERSION}-linux-x86_64.AppImage"
           ./"$NAME" --appimage-extract-and-run --debug-info 2>&1 | tee debug-info.txt | tee -a "$BUILD_LOG"
           grep -q '^flaxative ' debug-info.txt
           for label in 'screen capture' 'stream audio' 'encode' 'decode'; do
@@ -599,7 +599,7 @@ jobs:
       # As release.yaml's smoke test (its comments say why it waits for Setup.exe alone): a
       # silent per-user install into a temp folder, `--debug-info` from there, the shortcuts'
       # AppUserModelID, a silent uninstall. The installed app Setup.exe starts is stopped by
-      # its install path, so a daily Flaxative on the runner is never touched.
+      # its install path, so a daily Aurora on the runner is never touched.
       - name: Smoke test the installer
         shell: powershell
         timeout-minutes: 15
@@ -607,7 +607,7 @@ jobs:
           function Log { process { Add-Content -Encoding utf8 $env:BUILD_LOG $_; Write-Host $_ } }
           $ErrorActionPreference = 'Stop'
           try {
-            $setup = Resolve-Path "dist\Flaxative-Preview-$($env:VERSION)-win-x64-Setup.exe"
+            $setup = Resolve-Path "dist\Aurora-Preview-$($env:VERSION)-win-x64-Setup.exe"
             $root = Join-Path $env:TEMP "flaxative-preview-install-$($env:GITHUB_RUN_NUMBER)"
             Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
             function Wait-Only($proc, $what) {
@@ -657,12 +657,12 @@ jobs:
             $shell = New-Object -ComObject Shell.Application
             foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('StartMenu') + '\Programs')) {
               if (-not $dir -or $dir -eq '\Programs') { "no shortcut folder (the runner's account has none)" | Log; continue }
-              $lnk = Join-Path $dir 'Flaxative Preview.lnk'
+              $lnk = Join-Path $dir 'Aurora Preview.lnk'
               if (-not (Test-Path $lnk)) { "no shortcut at $lnk" | Log; continue }
-              $item = $shell.NameSpace($dir).ParseName('Flaxative Preview.lnk')
+              $item = $shell.NameSpace($dir).ParseName('Aurora Preview.lnk')
               $aumid = $item.ExtendedProperty('System.AppUserModel.ID')
               "shortcut $lnk, AUMID $aumid" | Log
-              if ($aumid -and $aumid -ne 'Forked.FlaxativePreview') { throw "$lnk has AUMID $aumid" }
+              if ($aumid -and $aumid -ne 'AuroraContributors.AuroraFluxerPreview') { throw "$lnk has AUMID $aumid" }
             }
             $update = Join-Path $root 'Update.exe'
             $u = Start-Process -FilePath $update -ArgumentList @('--uninstall', '--silent') -PassThru
@@ -685,7 +685,7 @@ jobs:
           function Log { process { Add-Content -Encoding utf8 $env:BUILD_LOG $_; Write-Host $_ } }
           $ErrorActionPreference = 'Stop'
           $api = "$($env:GITHUB_SERVER_URL.TrimEnd('/'))/api/v1/repos/$($env:GITHUB_REPOSITORY)"
-          $name = "Flaxative-Preview-$($env:VERSION)-win-x64-Setup.exe"
+          $name = "Aurora-Preview-$($env:VERSION)-win-x64-Setup.exe"
           $sums = Get-Content 'dist\SHA256SUMS' | Where-Object { $_.EndsWith("  $name") } | Select-Object -First 1
           if (-not $sums) { throw "dist\SHA256SUMS has no line for $name" }
           # Velopack's files under the names Velopack gave them: the feed file of the channel,
@@ -694,7 +694,7 @@ jobs:
           $nupkg = @((Get-Content "dist\$feed" -Raw | ConvertFrom-Json).Assets | Where-Object { $_.Type -eq 'Full' })
           if ($nupkg.Count -ne 1) { throw "dist\$feed must list exactly one Full package" }
           $nupkg = $nupkg[0].FileName
-          if ($nupkg -notmatch '^FlaxativePreview-[A-Za-z0-9._+-]+\.nupkg$') { throw "unexpected package name: $nupkg" }
+          if ($nupkg -notmatch '^AuroraFluxerPreview-[A-Za-z0-9._+-]+\.nupkg$') { throw "unexpected package name: $nupkg" }
           $hdr = "Authorization: token $($env:GITHUB_TOKEN)"
           foreach ($file in @($name, $nupkg, $feed)) {
             curl.exe -sS --fail -o NUL -X POST -H $hdr -F "attachment=@dist\$file" "$api/releases/$($env:RELEASE_ID)/assets?name=$file"
@@ -817,8 +817,8 @@ jobs:
           exec > >(tee -a "$BUILD_LOG") 2>&1
           set -eu
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          LINUX_NAME="Flaxative-Preview-${VERSION}-linux-x86_64.AppImage"
-          WINDOWS_NAME="Flaxative-Preview-${VERSION}-win-x64-Setup.exe"
+          LINUX_NAME="Aurora-Preview-${VERSION}-linux-x86_64.AppImage"
+          WINDOWS_NAME="Aurora-Preview-${VERSION}-win-x64-Setup.exe"
           printf '%s\n%s\n' "$LINUX_SUMS" "$WINDOWS_SUMS" | tr -d '\r' > SHA256SUMS
           for name in "$LINUX_NAME" "$WINDOWS_NAME"; do
             line=$(grep -F "  $name" SHA256SUMS || true)
@@ -867,7 +867,7 @@ jobs:
           feed="releases.$CHANNEL.json"
           fetch "$feed"
           package=$(jq -r '[.Assets[] | select(.Type == "Full") | .FileName] | if length == 1 then .[0] else empty end' "velopack/$feed")
-          printf '%s' "$package" | grep -Eqx 'FlaxativePreview-[A-Za-z0-9._+-]*\.nupkg' || { echo "$feed does not list one plain Preview package"; exit 1; }
+          printf '%s' "$package" | grep -Eqx 'AuroraFluxerPreview-[A-Za-z0-9._+-]*\.nupkg' || { echo "$feed does not list one plain Preview package"; exit 1; }
           fetch "$package"
           bash tools/release/feed-swap.sh "$CHANNEL" latest.json --velopack "velopack/$feed" velopack
 

@@ -1181,3 +1181,121 @@ fn grid_view_without_non_video_participants_shows_the_streams_alone() {
     call.streams.clear();
     assert_eq!(call::grid::shown(&call).len(), call.tiles.len());
 }
+
+#[test]
+fn stage_join_opens_only_the_new_guild_chat_once() {
+    let mut app = in_call();
+    let mut local = Local::default();
+    local.call.voice_chat_width = Some(480);
+    user(&mut app, UserAction::SelectChannel(GENERAL));
+    assert!(matches!(
+        main::joined_voice_chat(&mut local, &app, None),
+        Some(UserAction::SelectChannel(HANGOUT))
+    ));
+    assert!(local.call.server_voice_chat_open);
+    assert!(!local.call.chat_open);
+    local.call.toggle_chat(true);
+    assert!(main::joined_voice_chat(&mut local, &app, Some(HANGOUT)).is_none());
+    assert!(!local.call.server_voice_chat_open);
+    assert_eq!(local.call.voice_chat_width, Some(480));
+    user(&mut app, UserAction::SelectGuild(None));
+    assert!(main::joined_voice_chat(&mut local, &app, None).is_none());
+    assert!(!local.call.server_voice_chat_open);
+}
+
+fn stage_click(model: &call::CallModel, at: Point) -> Vec<call::Message> {
+    let media = main::media::State::default();
+    let mut harness = Harness::sized(Size::new(640.0, 360.0));
+    let mut frame = harness.frame(call::grid::view(
+        model,
+        call::faces(model, &media),
+        &media.frames,
+        false,
+        None,
+    ));
+    harness.click(&mut frame, at, mouse::Button::Left)
+}
+
+#[test]
+fn stage_participant_click_is_local_and_expires_on_departure_or_navigation() {
+    let mut app = in_call();
+    let mut local = Local::default();
+    local.call.sync(&app);
+    let mut grid = call_model(&app);
+    grid.tiles.retain(|tile| tile.connection_id == BOBS);
+    let hits = stage_click(&grid, Point::new(320.0, 180.0));
+    let [message @ call::Message::FocusParticipant { .. }] = hits.as_slice() else {
+        panic!("unexpected participant click {hits:?}");
+    };
+    let click = main::Message::Call(message.clone());
+    assert!(main::update(&mut local, click.clone(), &app).is_empty());
+    assert!(matches!(call::main_target(&call_model(&app), &local.call),
+        Some(focus::Target::Participant(tile)) if tile.connection_id == BOBS));
+    assert!(
+        call_texts(&app, &local.call)
+            .iter()
+            .any(|text| text == "Back to grid")
+    );
+    user(&mut app, UserAction::SelectChannel(GENERAL));
+    local.call.sync(&app);
+    user(&mut app, UserAction::SelectChannel(HANGOUT));
+    assert!(call::main_target(&call_model(&app), &local.call).is_none());
+    main::update(&mut local, click.clone(), &app);
+    let mut left = voice_state(BOB, BOBS);
+    left["channel_id"] = Value::Null;
+    voice_update(&mut app, left);
+    local.call.sync(&app);
+    main::update(&mut local, click, &app);
+    voice_update(&mut app, voice_state(BOB, BOBS));
+    assert!(call::main_target(&call_model(&app), &local.call).is_none());
+}
+
+#[test]
+fn stage_stream_focus_grid_and_stop_keep_other_subscriptions() {
+    let mut app = in_call();
+    ada_streams(&mut app);
+    bob_streams(&mut app);
+    user(&mut app, UserAction::WatchStream(key(ADAS)));
+    user(&mut app, UserAction::AddStream(key(BOBS)));
+    user(
+        &mut app,
+        UserAction::SetVoiceSetting(VoiceSettingChange::CallLayout(CallLayout::Grid)),
+    );
+    let mut local = Local::default();
+    local.call.sync(&app);
+    let mut grid = call_model(&app);
+    grid.tiles.clear();
+    grid.streams.retain(|tile| tile.key == key(ADAS));
+    let hits = stage_click(&grid, Point::new(320.0, 180.0));
+    assert_eq!(hits, [call::Message::FocusStream(key(ADAS))]);
+    assert!(main::update(&mut local, main::Message::Call(hits[0].clone()), &app).is_empty());
+    assert_eq!(
+        call::controls(&call_model(&app), &local.call).stop_watching,
+        Some(key(ADAS))
+    );
+    assert!(
+        main::update(
+            &mut local,
+            main::Message::Call(call::Message::BackToGrid(HANGOUT)),
+            &app
+        )
+        .is_empty()
+    );
+    assert!(call::main_target(&grid, &local.call).is_none());
+    assert_eq!(app.voice.streams.watching.len(), 2);
+    let metrics = call::grid::metrics(1, Size::new(640.0, 360.0), false);
+    let stop = Point::new(
+        320.0 + metrics.tile_width / 2.0 - 42.0,
+        180.0 + metrics.tile_height / 2.0 - 16.0,
+    );
+    let hits = stage_click(&grid, stop);
+    assert_eq!(hits, [call::Message::StopWatching(key(ADAS))]);
+    user(
+        &mut app,
+        hits[0].clone().into_action().expect("viewer action"),
+    );
+    local.call.sync(&app);
+    assert_eq!(app.voice.streams.watching, [key(BOBS)]);
+    assert_eq!(call::pip::call_channel(&app), Some(HANGOUT));
+    assert_eq!(call_model(&app).layout, CallLayout::Grid);
+}

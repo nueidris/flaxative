@@ -747,6 +747,7 @@ impl Window {
             if before == ImageState::Loading || self.images().state(&url) != ImageState::Loading {
                 continue;
             }
+            let load_id = self.images().loading_id(&url).expect("load in flight");
             let result = match self
                 .loader
                 .cache
@@ -757,7 +758,7 @@ impl Window {
                 Ok(RestrictedBytes::Font(_)) => Err(ImageError("a font for an icon".to_owned())),
                 Err(error) => Err(error),
             };
-            self.images().update(ImageMessage::Loaded { url, result });
+            self.images().update(ImageMessage::Loaded { url, load_id, result });
         }
     }
 

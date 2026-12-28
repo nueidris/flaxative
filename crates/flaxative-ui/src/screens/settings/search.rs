@@ -417,6 +417,7 @@ fn panel_items(rows: &mut Rows<'_>, panel: &Panel) {
         }
         Panel::AdvancedRows(advanced::RowsSection::Appearance(_)) => {
             rows.heading(advanced::APPEARANCE, None)
+                .row(advanced::ENABLE_FAVORITES, None)
                 .row(
                     advanced::KEYBOARD_HINTS,
                     Some(advanced::KEYBOARD_HINTS_DESCRIPTION),

@@ -380,6 +380,29 @@ fn restored_from_cache(settings: LocalSettings, cached: Value) -> App {
 }
 
 #[test]
+fn known_private_history_under_guild_is_repaired_on_live_and_cached_restore() {
+    let unknown = Snowflake(1_554_299_999_999_902);
+    for cached in [false, true] {
+        let mut settings = settings_at(Some(place(Some(GUILD), Some(DM))));
+        settings.navigation.selected_channels.insert(Some(UNAVAILABLE), unknown);
+        let mut app = if cached {
+            restored_from_cache(settings, ready())
+        } else {
+            start(settings, ready())
+        };
+        assert_eq!(at(&app), (Some(GUILD), Some(GENERAL)), "cached: {cached}");
+        assert_eq!(app.ui.last_channel_per_guild.get(&Some(GUILD)), Some(&GENERAL));
+        assert_eq!(app.ui.last_channel_per_guild.get(&Some(UNAVAILABLE)), Some(&unknown));
+        if cached {
+            app.apply(gateway_ready(ready()));
+        }
+        assert_eq!(app.ui.last_channel_per_guild.get(&Some(GUILD)), Some(&GENERAL));
+        assert_eq!(app.ui.last_channel_per_guild.get(&Some(UNAVAILABLE)), Some(&unknown));
+        assert_eq!(stored(&app), Some(place(Some(GUILD), Some(GENERAL))));
+    }
+}
+
+#[test]
 fn the_cached_ready_restores_the_place_at_once() {
     let mut app = restored_from_cache(settings_at(Some(place(Some(GAMING), Some(CHILL)))), ready());
     assert_eq!(

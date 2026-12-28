@@ -8,6 +8,7 @@
 //! - [`settings`]: the settings navigation and pages: the panels Foundation builds and a
 //!   placeholder for everything else.
 //! - [`storage_notice`]: the banner of a session whose local storage keeps nothing.
+//! - [`status_notice`]: the incident or maintenance the selected account's status page lists.
 
 pub mod entity_settings;
 pub mod login;
@@ -15,3 +16,4 @@ pub mod main;
 pub mod settings;
 pub mod startup;
 pub mod storage_notice;
+pub mod status_notice;

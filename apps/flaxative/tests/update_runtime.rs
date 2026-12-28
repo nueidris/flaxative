@@ -1097,7 +1097,7 @@ fn installer_is_chosen_from_the_install_target() {
             &InstallTarget::Velopack,
             InstallCapability::Restart,
             false,
-            InstallerKind::Velopack,
+            InstallerKind::Manual,
         ),
         (
             &InstallTarget::Unsupported,

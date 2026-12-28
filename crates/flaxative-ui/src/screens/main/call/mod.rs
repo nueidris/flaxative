@@ -114,7 +114,12 @@ pub enum Message {
     /// large instead of the one large now, every stream still watched
     /// ([`State::focus_stream`]). View state: the store hears nothing.
     FocusStream(StreamKey),
-    /// "Stop watching" on an ended stream.
+    FocusParticipant {
+        channel_id: Snowflake,
+        participant: ConnectionRef,
+    },
+    BackToGrid(Snowflake),
+    /// Stop viewing a remote stream without changing the broadcast.
     StopWatching(StreamKey),
     /// The stream volume of the tile's control pill, in percent (0–200).
     SetStreamVolume {
@@ -225,6 +230,8 @@ impl Message {
             }
             Self::ToggleChat
             | Self::FocusStream(_)
+            | Self::FocusParticipant { .. }
+            | Self::BackToGrid(_)
             | Self::OpenParticipantMenu { .. }
             | Self::ScreenShare(_)
             | Self::Camera(_)
@@ -240,6 +247,41 @@ impl Message {
             | Self::MembersRowScrolled(_)
             | Self::FocusBodyScrolled(_) => return None,
         })
+    }
+}
+
+/// Temporary stage selection, independent of the saved layout and PiP pin.
+#[derive(Clone, Debug, PartialEq)]
+enum Stage {
+    Grid,
+    Participant(ConnectionRef),
+    Stream(StreamKey),
+}
+
+impl Stage {
+    fn valid(&self, app: &App, channel: Snowflake) -> bool {
+        if app.ui.selected_channel != Some(channel) || !in_channel(app, channel) {
+            return false;
+        }
+        match self {
+            Self::Grid => true,
+            Self::Participant(peer) => app
+                .voice
+                .states
+                .by_connection(&peer.connection_id)
+                .is_some_and(|state| {
+                    state.channel_id == Some(channel) && state.user_id == peer.user_id
+                }),
+            Self::Stream(key) => {
+                app.voice.streams.is_watching(key)
+                    || (app.voice.connection.connection_id() == Some(key.connection_id.as_str())
+                        && app.session.user().is_some_and(|me| {
+                            flaxative_core::selectors::stream_of(app, me.id, &key.connection_id)
+                                .as_ref()
+                                == Some(key)
+                        }))
+            }
+        }
     }
 }
 
@@ -284,6 +326,7 @@ pub struct State {
     /// The pinned participant goes large rather than the watched stream: it was pinned
     /// after the stream started being watched.
     camera_first: bool,
+    stage: Option<(Snowflake, Stage)>,
 }
 
 impl State {
@@ -313,8 +356,16 @@ impl State {
     /// Fullscreen ends when the call view is gone, the overlay's menu when the
     /// overlay is.
     pub fn sync(&mut self, app: &App) {
+        if self
+            .stage
+            .as_ref()
+            .is_some_and(|(channel, stage)| !stage.valid(app, *channel))
+        {
+            self.reset_stage();
+        }
         let watching = &app.voice.streams.watching;
         if let Some(new) = watching.iter().rev().find(|key| !self.seen.contains(key)) {
+            self.reset_stage();
             self.focus = Some(new.clone());
             self.camera_first = false;
         }
@@ -322,6 +373,9 @@ impl State {
         // watched stream, a stream watched later wins back.
         let pinned = app.voice.camera.remote.pinned();
         if pinned != self.pin_seen.as_ref() {
+            if pinned.is_some() {
+                self.reset_stage();
+            }
             self.camera_first = pinned.is_some();
             self.pin_seen = pinned.cloned();
         }
@@ -381,20 +435,42 @@ impl State {
         self.camera_first
     }
 
-    /// A click on the watched stream `key` drawn small, or "Show large" of its menu: it is
-    /// drawn large, over a pinned participant too, until it is no longer watched or
-    /// another stream starts being watched. Nothing for a stream not watched.
-    pub fn focus_stream(&mut self, app: &App, key: &StreamKey) {
-        if !app.voice.streams.watching.contains(key) {
-            return;
+    pub(crate) fn reset_stage(&mut self) {
+        self.stage = None;
+        self.focus_body_offset = 0.0;
+        self.members_row_offset = 0.0;
+    }
+
+    fn select_stage(&mut self, app: &App, channel: Snowflake, stage: Stage) {
+        if stage.valid(app, channel) {
+            self.reset_stage();
+            self.stage = Some((channel, stage));
         }
-        self.focus = Some(key.clone());
-        self.camera_first = false;
+    }
+
+    pub fn focus_participant(&mut self, app: &App, channel: Snowflake, peer: ConnectionRef) {
+        self.select_stage(app, channel, Stage::Participant(peer));
+    }
+
+    pub fn back_to_grid(&mut self, app: &App, channel: Snowflake) {
+        self.select_stage(app, channel, Stage::Grid);
+    }
+
+    /// An own share can fill the stage but must never become a watched PiP stream.
+    pub fn focus_stream(&mut self, app: &App, key: &StreamKey) {
+        if let Some(channel) = key.channel_id {
+            self.select_stage(app, channel, Stage::Stream(key.clone()));
+        }
+        if app.voice.streams.is_watching(key) {
+            self.focus = Some(key.clone());
+            self.camera_first = false;
+        }
     }
 
     /// The overlay's expand button: `key` pinned and fullscreen on, kept while the store
     /// selects `channel_id` (#934).
     pub fn expand(&mut self, channel_id: Snowflake, key: StreamKey) {
+        self.reset_stage();
         self.focus = Some(key);
         self.fullscreen = true;
         self.expanding = Some(channel_id);
@@ -605,11 +681,28 @@ pub fn avatars(app: &App) -> Vec<(flaxative_core::Avatar, bool)> {
     }
 }
 
-/// What the call view draws large: the watched stream or the pinned participant
-/// ([`focus::target`]), in the focus layout. In the grid every stream and every participant
-/// is a tile like the others.
+/// A tile click overrides the saved layout for this stage only.
 #[must_use]
 pub fn main_target<'c>(call: &'c CallModel, state: &State) -> Option<focus::Target<'c>> {
+    if let Some((channel, stage)) = &state.stage
+        && *channel == call.channel_id
+    {
+        return match stage {
+            Stage::Grid => None,
+            Stage::Participant(peer) => call
+                .tiles
+                .iter()
+                .find(|tile| {
+                    tile.connection_id == peer.connection_id && tile.user_id == peer.user_id
+                })
+                .map(focus::Target::Participant),
+            Stage::Stream(key) => call
+                .streams
+                .iter()
+                .find(|tile| tile.key == *key)
+                .map(focus::Target::Stream),
+        };
+    }
     match call.layout {
         CallLayout::Focus => focus::target(call, state),
         CallLayout::Grid => None,
@@ -629,7 +722,7 @@ pub fn large<'c>(call: &'c CallModel, state: &State) -> Option<&'c StreamTileMod
 /// window is fullscreen.
 #[must_use]
 pub fn corners_shown(call: &CallModel, state: &State) -> bool {
-    state.fullscreen || focus::target(call, state).is_some()
+    state.fullscreen || main_target(call, state).is_some() || focus::target(call, state).is_some()
 }
 
 /// The volume control of the corner controls: the large stream's sound. A camera has none.
@@ -825,20 +918,18 @@ fn join_button<'a>(join: &JoinModel) -> Element<'a, Message> {
         .into()
 }
 
-/// The gateway's existing participant list, with static avatars only. No TileModel,
-/// camera state, stream subscription, or speaking state is created for this preview.
-pub(super) fn preview_participants(
-    app: &App,
-    channel_id: Snowflake,
-) -> Vec<(String, flaxative_core::Avatar)> {
+/// Gateway rows for the same participant cards, without any connected-media state.
+pub(super) fn preview_participants(app: &App, channel_id: Snowflake) -> Vec<tile::PreviewParticipant> {
     let guild_id = app.channels.by_id.get(&channel_id).and_then(|channel| channel.guild_id);
     voice_channel_participants(app, channel_id)
         .into_iter()
-        .map(|row| {
-            (
-                row.display_name,
-                media::user_avatar(app, row.user_id, guild_id),
-            )
+        .map(|row| tile::PreviewParticipant {
+            icons: icons(&row),
+            name: row.display_name,
+            avatar: media::user_avatar(app, row.user_id, guild_id),
+            placeholder: flaxative_core::selectors::profile::placeholder_avatar_color(
+                app.users.get(row.user_id),
+            ),
         })
         .collect()
 }
@@ -849,17 +940,27 @@ pub(super) fn preview_view<'a>(
     app: &App,
     media: &'a media::State,
 ) -> Element<'a, Message> {
-    let faces = preview_participants(app, join.channel_id)
+    let participants = preview_participants(app, join.channel_id);
+    let images = media::name_images(app, media);
+    if participants.is_empty() {
+        return join_view(join, images.as_ref());
+    }
+    let cards = participants
         .into_iter()
-        .map(|(name, avatar)| (name, media.avatar(&avatar, Animate::No)))
+        .map(|participant| {
+            let avatar = media.avatar(&participant.avatar, Animate::No);
+            (participant, avatar)
+        })
         .collect();
-    let title = join_title(join, media::name_images(app, media).as_ref());
-    let content = container(
-        column![title, compact::preview_faces(faces), join_button(join)]
-            .spacing(16)
-            .align_x(Center),
-    )
-    .center(Fill);
+    let content = column![
+        join_title(join, images.as_ref()),
+        grid::preview(cards),
+        join_button(join),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .align_x(Center)
+    .padding(16);
     panel(Part::CallView, surface, content)
 }
 

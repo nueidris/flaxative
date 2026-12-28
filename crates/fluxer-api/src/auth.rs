@@ -1,13 +1,14 @@
-//! Login, registration, account recovery (#1350) and logout.
+//! Login, identifier-first sign-in, registration, account recovery (#1350) and logout.
 
 use fluxer_proto::errors::ApiFieldError;
 use fluxer_proto::models::parse_handoff_code;
 use fluxer_proto::{
-    AuthToken, ForgotPasswordRequest, HandoffInitiateResponse, HandoffStatusRequest,
-    HandoffStatusResponse, LoginRequest, LoginResponse, MfaTotpRequest, RecoverAccountRequest,
-    RecoverAccountResponse, RegisterRequest, RegisterResponse, ResetPasswordRequest,
-    UsernameAvailabilityResponse, UsernameSuggestionsRequest, UsernameSuggestionsResponse,
-    ValidateResetTokenResponse,
+    AuthToken, EmailCodeSendRequest, EmailCodeSendResponse, EmailCodeVerifyRequest,
+    EmailCodeVerifyResponse, ForgotPasswordRequest, HandoffInitiateResponse, HandoffStatusRequest,
+    HandoffStatusResponse, IdentifyRequest, IdentifyResponse, LoginRequest, LoginResponse,
+    MfaTotpRequest, RecoverAccountRequest, RecoverAccountResponse, RegisterRequest,
+    RegisterResponse, ResetPasswordRequest, UsernameAvailabilityResponse,
+    UsernameSuggestionsRequest, UsernameSuggestionsResponse, ValidateResetTokenResponse,
 };
 use reqwest::Method;
 
@@ -181,6 +182,56 @@ impl ApiClient {
             .request(Method::POST, self.api_url("/auth/login/mfa/totp"))
             .json(req);
         self.execute_json(request, Retry::Never).await
+    }
+
+    /// `POST /auth/identify` (official fluxer #4950): how the account of an identifier signs
+    /// in, or how it would register, with a ticket for the email-code routes. Only for an
+    /// instance that advertises it
+    /// ([`WellKnown::identifier_first`](fluxer_proto::WellKnown::identifier_first)). A captcha
+    /// is solved as for [`ApiClient::login`]. A refused identifier is
+    /// [`FormOutcome::Refused`]; a rate limit is an [`ApiError`].
+    pub async fn identify(&self, req: &IdentifyRequest) -> Result<FormOutcome<IdentifyResponse>> {
+        let request = self
+            .request(Method::POST, self.api_url("/auth/identify"))
+            .json(req);
+        Ok(match self.execute_form_json(request, Retry::Never).await? {
+            Ok(answer) => FormOutcome::Answered(answer),
+            Err(fields) => FormOutcome::Refused(fields),
+        })
+    }
+
+    /// `POST /auth/email-code/send`: emails a code to the identifier of an
+    /// [`ApiClient::identify`] ticket. Never repeated here: every send emails a code. An
+    /// expired ticket (`UNKNOWN_SIGN_IN_TICKET`) and a send too soon after the last one
+    /// (`EMAIL_CODE_RESEND_COOLDOWN`) are an [`ApiError`].
+    pub async fn send_email_code(
+        &self,
+        req: &EmailCodeSendRequest,
+    ) -> Result<FormOutcome<EmailCodeSendResponse>> {
+        let request = self
+            .request(Method::POST, self.api_url("/auth/email-code/send"))
+            .json(req);
+        Ok(match self.execute_form_json(request, Retry::Never).await? {
+            Ok(answer) => FormOutcome::Answered(answer),
+            Err(fields) => FormOutcome::Refused(fields),
+        })
+    }
+
+    /// `POST /auth/email-code/verify`: the emailed code; a session, a second-factor challenge
+    /// or a registration waiting for approval. A wrong or expired code
+    /// (`INVALID_SIGN_IN_CODE`, `SIGN_IN_CODE_EXPIRED`) is an [`ApiError`] or
+    /// [`FormOutcome::Refused`], as the server words it.
+    pub async fn verify_email_code(
+        &self,
+        req: &EmailCodeVerifyRequest,
+    ) -> Result<FormOutcome<EmailCodeVerifyResponse>> {
+        let request = self
+            .request(Method::POST, self.api_url("/auth/email-code/verify"))
+            .json(req);
+        Ok(match self.execute_form_json(request, Retry::Never).await? {
+            Ok(answer) => FormOutcome::Answered(answer),
+            Err(fields) => FormOutcome::Refused(fields),
+        })
     }
 
     /// `POST /auth/handoff/initiate` (`initiate_handoff`, #1534): starts a browser sign-in. No

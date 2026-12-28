@@ -365,7 +365,10 @@ fn unjoined_voice_chat_shows_gateway_participants_and_resizable_chat_until_join(
 
     let mut app = app();
     voice_update(&mut app, voice_state(ADA, ADAS));
-    voice_update(&mut app, voice_state(BOB, BOBS));
+    let mut bob = voice_state(BOB, BOBS);
+    bob["self_video"] = true.into();
+    bob["self_stream"] = true.into();
+    voice_update(&mut app, bob);
     // Opening from another rail context first selects the owning guild, not voice transport.
     user(&mut app, UserAction::SelectGuild(None));
     let mut local = Local::default();
@@ -395,22 +398,52 @@ fn unjoined_voice_chat_shows_gateway_participants_and_resizable_chat_until_join(
     local.account.messages.sync(&app);
     let model = main::model(&app);
     let rail = main::RailModel::solo(&app);
-    let mut harness = Harness::sized(Size::new(1280.0, 720.0));
+    // A wide, short stage chooses a two-column pack; a tall stage can favor stacked cards.
+    let mut harness = Harness::sized(Size::new(1440.0, 540.0));
     let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
     let placed = harness.placed(&mut frame);
-    for participant in flaxative_core::selectors::voice_channel_participants(&app, HANGOUT) {
-        assert!(placed.iter().any(|(label, bounds)| {
-            label == &participant.display_name
-                && bounds.center().x > 320.0 && bounds.center().x < 1016.0
-        }), "participant name belongs in the middle preview: {}", participant.display_name);
+    let join_at = placed.iter()
+        .find(|(label, _)| label == call::JOIN_VOICE)
+        .expect("Join voice")
+        .1.center();
+    let names: Vec<_> = flaxative_core::selectors::voice_channel_participants(&app, HANGOUT)
+        .into_iter()
+        .map(|participant| participant.display_name)
+        .collect();
+    let card_plates = |placed: &[(String, iced::Rectangle)], right: f32| {
+        names.iter()
+            .map(|name| {
+                placed.iter()
+                    .find(|(label, bounds)| label == name && bounds.x > 392.0 && bounds.x < right)
+                    .unwrap_or_else(|| panic!("missing stage nameplate for {name}"))
+                    .1
+            })
+            .collect::<Vec<_>>()
+    };
+    let cards = card_plates(&placed, 1176.0);
+    assert_eq!(cards.len(), 2);
+    assert!(
+        (cards[0].x - cards[1].x).abs() >= 220.0 && (cards[0].y - cards[1].y).abs() < 2.0,
+        "normal-width cards pack side by side, not a small avatar strip: {cards:?}"
+    );
+    assert!(
+        cards[0].x < join_at.x
+            && cards[1].x >= join_at.x
+            && cards.iter().all(|bounds| bounds.y + bounds.height < join_at.y),
+        "cards flank the centered Join affordance: {cards:?}, {join_at:?}"
+    );
+    assert!(!placed.iter().any(|(label, _)| matches!(
+        label.as_str(), "Camera loading" | "Watch stream" | "Disconnect"
+    )), "gateway flags do not show connected-media controls");
+    for button in [mouse::Button::Left, mouse::Button::Right] {
+        let actions = harness.click(&mut frame, cards[1].center(), button);
+        assert!(!actions.iter().any(|action| matches!(action, Message::Call(_))),
+            "observer card is read-only: {actions:?}");
     }
-    assert!(placed.iter().any(|(label, bounds)| {
-        label == call::JOIN_VOICE && bounds.center().x > 320.0 && bounds.center().x < 1016.0
-    }));
     assert!(harness.has_focusable(&mut frame, flaxative_ui::widgets::composer::EDITOR_ID));
 
     // The existing trailing divider behaves exactly like the joined server call's chat.
-    let at = Point::new(1016.0, 300.0);
+    let at = Point::new(1176.0, 300.0);
     let moved = Point::new(850.0, 300.0);
     let _ = harness.event(
         &mut frame, at, &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
@@ -424,6 +457,16 @@ fn unjoined_voice_chat_shows_gateway_participants_and_resizable_chat_until_join(
     let _ = main::update(&mut local, resize, &app);
     assert!(local.call.voice_chat_width.is_some_and(|width| width > 400));
     assert_eq!(app.machine.ui.sidebar_width, model.sidebar.width);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let placed = harness.placed(&mut frame);
+    let narrower = card_plates(&placed, 850.0);
+    assert!(
+        (narrower[0].x - narrower[1].x).abs() < 2.0
+            && (narrower[0].y - narrower[1].y).abs() > 120.0,
+        "resizing side chat repacks cards into centered rows: {narrower:?}"
+    );
+    assert!(harness.has_focusable(&mut frame, flaxative_ui::widgets::composer::EDITOR_ID));
+    drop(frame);
     let _ = main::update(&mut local, Message::VoiceChatResized(u16::MAX), &app);
     assert_eq!(local.call.voice_chat_width, Some(900));
     let _ = main::update(&mut local, Message::Call(call::Message::ToggleChat), &app);
@@ -466,6 +509,50 @@ fn unjoined_voice_chat_shows_gateway_participants_and_resizable_chat_until_join(
         user(&mut app, action);
     }
     assert!(matches!(call::model(&app), Some(CallViewModel::Call(_))));
+}
+
+
+#[test]
+fn unjoined_voice_preview_handles_empty_and_single_participant() {
+    let mut app = app();
+    let mut local = Local::default();
+    let mut ada = voice_state(ADA, ADAS);
+    ada["self_mute"] = true.into();
+    let mut harness = Harness::sized(Size::new(1280.0, 720.0));
+    let actions = main::update(&mut local, Message::VoiceChannelAction {
+        channel_id: HANGOUT,
+        action: main::VoiceChannelAction::OpenChat,
+    }, &app);
+    for action in actions {
+        user(&mut app, action);
+    }
+    local.account.messages.sync(&app);
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let placed = harness.placed(&mut frame);
+    assert!(placed.iter().any(|(label, _)| label == "No one is in voice"));
+    assert!(placed.iter().any(|(label, _)| label == call::JOIN_VOICE));
+    assert!(harness.has_focusable(&mut frame, flaxative_ui::widgets::composer::EDITOR_ID));
+    drop(frame);
+
+    voice_update(&mut app, ada);
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let placed = harness.placed(&mut frame);
+    let participant = flaxative_core::selectors::voice_channel_participants(&app, HANGOUT)
+        .pop().expect("one participant");
+    assert!(placed.iter().any(|(label, bounds)| {
+        label == &participant.display_name && (392.0..1016.0).contains(&bounds.x)
+    }), "single participant has a stage nameplate");
+    assert!(!placed.iter().any(|(label, _)| label == "No one is in voice"));
+    let join = placed.iter()
+        .find(|(label, _)| label == call::JOIN_VOICE)
+        .expect("Join voice remains visible")
+        .1;
+    assert!((join.center().x - 704.0).abs() < 16.0, "Join stays centered: {join:?}");
+    assert!(app.voice.connection.target().is_none());
 }
 
 #[test]

@@ -1,0 +1,10 @@
+{
+  "ticket": "fixture-identify-ticket-0003",
+  "account": "new",
+  "sign_in_method": null,
+  "registration": {
+    "mode": "open",
+    "consent_required": true,
+    "requires_password": false
+  }
+}

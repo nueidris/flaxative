@@ -916,6 +916,11 @@ pub fn update(message: Message, app: &App) -> Outcome {
             return language::update(message, app).map_or(Outcome::None, Outcome::Action);
         }
         // Settings plan, Task 20.
+        Message::AdvancedRows(advanced::RowMessage::ShowFavorites(_))
+            if app.user_settings.queue.prefs().is_none() =>
+        {
+            return Outcome::None;
+        }
         Message::AdvancedRows(message) => advanced::row_action(message),
         // Settings plan, Task 18 (the wizard's typed dates are `update_with`'s).
         Message::Privacy(message) => {

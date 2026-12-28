@@ -1045,6 +1045,7 @@ fn the_new_key_card_outlives_whatever_would_discard_it() {
             key: key(1),
             channel_id: Snowflake(1),
             message_id: Snowflake(2),
+            scope: None,
         }),
         ClientEvent::Client(ClientAction::Remove(adding)),
         ClientEvent::Machine(CoreEvent::Shell(ShellEvent::Instance(

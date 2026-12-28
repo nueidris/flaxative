@@ -497,8 +497,13 @@ fn typing_decision_as_the_original() {
         (Some("s/a/"), "s/a/b", false, true, Nothing),
         (Some("s/a/b"), "s/a/b/g", false, true, Nothing),
         (Some("s"), "s/", false, true, Start),
+        (Some(""), "  s/a/b\r\n", false, true, Nothing),
+        (Some(""), r"s/a\/b/c/g", false, true, Nothing),
+        (Some(""), "s/a/b/x", false, true, Start),
         (Some("s/"), "s//", false, true, Start),
-        (Some("s/a"), "s/a\n/b", false, true, Start),
+        (Some("s/a"), "s/a\n/b", false, true, Nothing),
+        (Some(""), "\u{85}s/a/b/", false, true, Start),
+        (Some(""), "s/a/b/ ", false, true, Start),
     ];
     for (previous, value, editing, enabled, expected) in table {
         assert_eq!(

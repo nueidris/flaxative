@@ -742,6 +742,20 @@ fn subscribes_threads_for_selected_enabled_guild() {
 }
 
 #[test]
+fn direct_dm_selection_clears_thread_member_subscription_immediately() {
+    let mut app = app();
+    app.apply(user(UserAction::SelectGuild(Some(GUILD))));
+    app.apply(user(UserAction::SelectChannel(TEXT)));
+    app.apply(gateway("THREAD_CREATE", thread(THREAD, TEXT, true)));
+    app.chat.threads.members_open = Some(THREAD);
+    let effects = app.apply(user(UserAction::SelectChannel(TEXT)));
+    assert_eq!(thread_frames(&effects), vec![(GUILD, Some(true), Some(vec![THREAD]))]);
+    let effects = app.apply(user(UserAction::SelectChannel(DM)));
+    assert_eq!((app.ui.selected_guild, app.ui.selected_channel), (None, Some(DM)));
+    assert_eq!(thread_frames(&effects), vec![(GUILD, None, Some(vec![]))]);
+}
+
+#[test]
 fn resubscribes_after_ready() {
     let mut app = app();
     app.apply(user(UserAction::SelectGuild(Some(GUILD))));

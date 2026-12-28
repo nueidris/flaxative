@@ -168,8 +168,8 @@ jobs:
           payload=$(jq -n --arg tag "$TAG" --arg sha "$GITHUB_SHA" --arg version "$VERSION" --arg pre "${PRERELEASE:-false}" --arg branch "$BRANCH" '{
             tag_name: $tag,
             target_commitish: $sha,
-            name: ("Flaxative " + $version + (if $pre == "true" and $branch != "" then " (" + $branch + ")" else "" end)),
-            body: ("**Flaxative " + $version + "**" + (if $pre == "true" then " · nightly build" else "" end) + "\n\n## Downloads\n\n| Platform | File | |\n|---|---|---|\n| **Linux** (x86_64) | `Flaxative-" + $version + "-linux-x86_64.AppImage` | Make it executable (`chmod +x`) and run it |\n| **Windows** 10 or newer | `Flaxative-" + $version + "-win-x64-Setup.exe` | Installs for your user, no administrator rights |\n\nThe files are listed below; check them against `SHA256SUMS`. Once installed, Flaxative updates itself.\n\n<!-- whats-new -->\n\n<details>\n<summary><b>Linux requirements</b></summary>\n\nglibc 2.35 or newer and PipeWire 0.3.53 or newer. The AppImage needs ALSA, PipeWire, GLib and libva from the system:\n\n| Distribution | Packages |\n|---|---|\n| Ubuntu 24.04+ | `libasound2t64 libpipewire-0.3-0t64 libglib2.0-0t64 libva2 libva-drm2` |\n| Debian 12 | `libasound2 libpipewire-0.3-0 libglib2.0-0 libva2 libva-drm2` |\n| Fedora 36+ | `alsa-lib pipewire-libs glib2 libva` |\n| Arch | `alsa-lib libpipewire glib2 libva` |\n\nScreen sharing on Wayland also needs `xdg-desktop-portal` with the backend of your desktop.\n</details>\n\n<details>\n<summary><b>Windows installer</b></summary>\n\nPer-user install with Start-menu and Desktop shortcuts; uninstall from Settings → Apps → Installed apps. The `.nupkg` and `releases.*.json` files are for the built-in updater.\n</details>\n\n<sub>Built from commit `" + $sha + "`. Both packages include FFmpeg under the LGPL v2.1+ (licence, notice and source links in the package). Flaxative was formerly Fluxer Native.</sub>"),
+            name: ("Aurora " + $version + (if $pre == "true" and $branch != "" then " (" + $branch + ")" else "" end)),
+            body: ("**Aurora " + $version + "**" + (if $pre == "true" then " · nightly build" else "" end) + "\n\n## Downloads\n\n| Platform | File | |\n|---|---|---|\n| **Linux** (x86_64, if attached) | `Aurora-" + $version + "-linux-x86_64.AppImage` | Preview package; follow the manual Linux instructions |\n| **Windows** 10 or newer (if attached) | `Aurora-" + $version + "-win-x64-Setup.exe` | Preview package; verify its checksum before manual install |\n\nWhen packages are attached, verify each downloaded file against `SHA256SUMS` before use. Updates require a manual download and install. Automatic installation and updates are disabled.\n\n<!-- whats-new -->\n\n<details>\n<summary><b>Linux requirements</b></summary>\n\nglibc 2.35 or newer and PipeWire 0.3.53 or newer. The AppImage needs ALSA, PipeWire, GLib and libva from the system:\n\n| Distribution | Packages |\n|---|---|\n| Ubuntu 24.04+ | `libasound2t64 libpipewire-0.3-0t64 libglib2.0-0t64 libva2 libva-drm2` |\n| Debian 12 | `libasound2 libpipewire-0.3-0 libglib2.0-0 libva2 libva-drm2` |\n| Fedora 36+ | `alsa-lib pipewire-libs glib2 libva` |\n| Arch | `alsa-lib libpipewire glib2 libva` |\n\nScreen sharing on Wayland also needs `xdg-desktop-portal` with the backend of your desktop.\n</details>\n\n<details>\n<summary><b>Windows setup package (if attached)</b></summary>\n\nIf attached, this package is intended for per-user install with Start-menu and Desktop shortcuts. The `.nupkg` and `releases.*.json` files are update artifacts; automatic installation and updates remain disabled.\n</details>\n\n<sub>Built from commit `" + $sha + "`. Both packages include FFmpeg under the LGPL v2.1+ (licence, notice and source links in the package).</sub>"),
             draft: true,
             prerelease: ($pre == "true")
           }')
@@ -419,7 +419,7 @@ jobs:
       - name: Smoke test the AppImage
         run: |
           set -o pipefail
-          "dist/Flaxative-${VERSION}-linux-x86_64.AppImage" --appimage-extract-and-run --debug-info 2>&1 | tee /tmp/debug-info.txt | tee -a "$BUILD_LOG"
+          "dist/Aurora-${VERSION}-linux-x86_64.AppImage" --appimage-extract-and-run --debug-info 2>&1 | tee /tmp/debug-info.txt | tee -a "$BUILD_LOG"
           # The guard against a stale build (#1532): the packaged app reports this commit.
           grep -q "git ${GITHUB_SHA:0:12})" /tmp/debug-info.txt || { echo "the packaged app is not from ${GITHUB_SHA}" | tee -a "$BUILD_LOG"; exit 1; }
 
@@ -446,7 +446,7 @@ jobs:
         run: |
           set -eu
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          NAME="Flaxative-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-${VERSION}-linux-x86_64.AppImage"
           sums=$(grep -F "  $NAME" dist/SHA256SUMS)
           # The fragment xtask wrote next to the package, as one line.
           asset=$(tr -d '\r\n' < "dist/$NAME.asset.json")
@@ -526,7 +526,7 @@ jobs:
         run: |
           set -eu -o pipefail
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          NAME="Flaxative-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-${VERSION}-linux-x86_64.AppImage"
           # A draft has no tag, so its assets are served under /attachments/<uuid> (the
           # `browser_download_url`), a web route that takes the same token header.
           url=$(curl -fsS -H "Authorization: token $GITHUB_TOKEN" "$API/releases/$RELEASE_ID" \
@@ -544,7 +544,7 @@ jobs:
       - name: Start it
         run: |
           set -eu -o pipefail
-          NAME="Flaxative-${VERSION}-linux-x86_64.AppImage"
+          NAME="Aurora-${VERSION}-linux-x86_64.AppImage"
           ./"$NAME" --appimage-extract-and-run --debug-info 2>&1 | tee debug-info.txt | tee -a "$BUILD_LOG"
           grep -q '^flaxative ' debug-info.txt
           # The screen-share section: capture backends (unavailable here, reported, not fatal)
@@ -759,7 +759,7 @@ jobs:
         run: |
           function Log { process { Add-Content -Encoding utf8 $env:BUILD_LOG $_; Write-Host $_ } }
           $ErrorActionPreference = 'Stop'
-          $setup = Resolve-Path "dist\Flaxative-$($env:VERSION)-win-x64-Setup.exe"
+          $setup = Resolve-Path "dist\Aurora-$($env:VERSION)-win-x64-Setup.exe"
           $root = Join-Path $env:TEMP "flaxative-install-$($env:GITHUB_RUN_NUMBER)"
           Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
           # Waits for that process only (not its children) and returns its exit code.
@@ -805,7 +805,7 @@ jobs:
           Get-Process flaxative -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           # What the installer registered (#544, #614): the shortcuts with their target and
           # AppUserModelID, the uninstall entry, the URL schemes. A shortcut whose AUMID is not
-          # Forked.Flaxative fails the run; a missing one is only reported (the runner's
+          # AuroraContributors.AuroraFluxer fails the run; a missing one is only reported (the runner's
           # account on Server Core may have no Desktop folder). Run through cmd so its output
           # on stderr does not trip ErrorActionPreference.
           cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\check-install.ps1 -InstallRoot `"$root`" 2>&1" | Log
@@ -827,7 +827,7 @@ jobs:
           function Log { process { Add-Content -Encoding utf8 $env:BUILD_LOG $_; Write-Host $_ } }
           $ErrorActionPreference = 'Stop'
           $api = "$($env:GITHUB_SERVER_URL.TrimEnd('/'))/api/v1/repos/$($env:GITHUB_REPOSITORY)"
-          $name = "Flaxative-$($env:VERSION)-win-x64-Setup.exe"
+          $name = "Aurora-$($env:VERSION)-win-x64-Setup.exe"
           $sums = Get-Content 'dist\SHA256SUMS' | Where-Object { $_.EndsWith("  $name") } | Select-Object -First 1
           if (-not $sums) { throw "dist\SHA256SUMS has no line for $name" }
           # Velopack's files under the names Velopack gave them: the feed file, and the full
@@ -1014,8 +1014,8 @@ jobs:
           exec > >(tee -a "$BUILD_LOG") 2>&1
           set -eu
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
-          LINUX_NAME="Flaxative-${VERSION}-linux-x86_64.AppImage"
-          WINDOWS_NAME="Flaxative-${VERSION}-win-x64-Setup.exe"
+          LINUX_NAME="Aurora-${VERSION}-linux-x86_64.AppImage"
+          WINDOWS_NAME="Aurora-${VERSION}-win-x64-Setup.exe"
 
           # One `<sha256>  <name>` line per package, exactly as xtask wrote it on the build
           # machine (`sha256sum --check SHA256SUMS` format).
@@ -1081,8 +1081,8 @@ jobs:
       # The rolling release `nightly`: the newest build CI published, under fixed names, so one
       # link always downloads the current client (Charles, 2026-11-12):
       #   https://git.forked.io/charles/fluxer-native/releases/tag/nightly
-      #   …/releases/download/nightly/Flaxative-linux-x86_64.AppImage
-      #   …/releases/download/nightly/Flaxative-win-x64-Setup.exe (the Velopack installer)
+      #   …/releases/download/nightly/Aurora-linux-x86_64.AppImage
+      #   …/releases/download/nightly/Aurora-win-x64-Setup.exe (the Velopack installer)
       # Only builds CI started (they carry the branch input) move it; a hand-dispatched release
       # does not. The old `nightly` is removed and recreated on this commit, so the links are
       # unavailable for the minute the upload takes. Since the client was renamed to Flaxative
@@ -1098,10 +1098,10 @@ jobs:
           set -eu
           API="${GITHUB_SERVER_URL%/}/api/v1/repos/${GITHUB_REPOSITORY}"
           AUTH="Authorization: token $GITHUB_TOKEN"
-          LINUX_NAME="Flaxative-${VERSION}-linux-x86_64.AppImage"
-          WINDOWS_NAME="Flaxative-${VERSION}-win-x64-Setup.exe"
-          LINUX_STABLE="Flaxative-linux-x86_64.AppImage"
-          WINDOWS_STABLE="Flaxative-win-x64-Setup.exe"
+          LINUX_NAME="Aurora-${VERSION}-linux-x86_64.AppImage"
+          WINDOWS_NAME="Aurora-${VERSION}-win-x64-Setup.exe"
+          LINUX_STABLE="Aurora-linux-x86_64.AppImage"
+          WINDOWS_STABLE="Aurora-win-x64-Setup.exe"
 
           release=$(curl -fsS -H "$AUTH" "$API/releases/$RELEASE_ID")
           versioned_url=$(printf '%s' "$release" | jq -r '.html_url')
@@ -1124,8 +1124,8 @@ jobs:
           payload=$(jq -n --arg sha "$GITHUB_SHA" --arg version "$VERSION" --arg branch "$BRANCH" --arg url "$versioned_url" '{
             tag_name: "nightly",
             target_commitish: $sha,
-            name: ("Flaxative nightly (" + $version + ", " + $branch + ")"),
-            body: ("The newest build of Flaxative, the native Fluxer client, that passed CI, from branch `" + $branch + "` at " + $sha + " (also published as " + $url + ").\n\nThe client was renamed from Fluxer Native to Flaxative: the downloads are now `Flaxative-…`, and the links of the old name no longer work. Your settings and login move over by themselves on the first start.\n\nLinux: `Flaxative-linux-x86_64.AppImage` (x86_64, glibc 2.35 or newer, PipeWire 0.3.53 or newer; needs ALSA, PipeWire, GLib and libva). Windows: `Flaxative-win-x64-Setup.exe` (installer: per-user, no administrator rights, Start-menu and Desktop shortcuts). Both include FFmpeg under the LGPL v2.1+. Checksums: `SHA256SUMS`.\n\nThis is a development build: it changes with every green push and may break."),
+            name: ("Aurora nightly (" + $version + ", " + $branch + ")"),
+            body: ("Aurora nightly preview build that passed CI, from branch `" + $branch + "` at " + $sha + " (also published as " + $url + ").\n\nIf package files are attached, install them manually and verify each download against `SHA256SUMS` before use. Automatic installation and updates are disabled. No settings or login migration is promised; follow the platform instructions when changing versions.\n\nLinux: `Aurora-linux-x86_64.AppImage` (x86_64, glibc 2.35 or newer, PipeWire 0.3.53 or newer; needs ALSA, PipeWire, GLib and libva). Windows: `Aurora-win-x64-Setup.exe` (if attached). Both include FFmpeg under the LGPL v2.1+. Checksums: `SHA256SUMS`.\n\nThis is a development build: it changes with every green push and may break."),
             draft: false,
             prerelease: true
           }')

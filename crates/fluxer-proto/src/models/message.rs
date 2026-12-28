@@ -40,6 +40,9 @@ pub struct Message {
     pub id: Snowflake,
     pub channel_id: Snowflake,
     pub author: UserPartial,
+    /// The webhook that authored this message, when it is a webhook message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<Snowflake>,
     #[serde(rename = "type")]
     pub r#type: MessageType,
     /// Message flags bitfield.

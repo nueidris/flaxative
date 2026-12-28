@@ -1,7 +1,8 @@
 //! Flaxative, the desktop client.
 //!
-//! On Windows, Velopack's startup hook runs first of all (it handles the installer's hook
-//! arguments and may exit). Then it reads the configuration and takes the single instance of
+//! On Windows, recognise only Velopack's inert installer callback arguments before startup.
+//! Do not enter its package-scanning startup hook while managed updates are disabled.
+//! Then it reads the configuration and takes the single instance of
 //! its data directory, or hands this launch's message (show the window, a link, a task) to the
 //! client already running and exits (Desktop shell spec §7.2). Then it moves the folders of the client's old name (once), sets up logging and the panic hook, starts the effect runtime
 //! on a tokio runtime of its own and runs the iced application (`flaxative_ui::run`) on the
@@ -47,10 +48,11 @@ fn main() -> ExitCode {
     if let Some(code) = flaxative_voice::hwenc::child_main(&args) {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
-    // Before logging, settings, `--debug-info` or any window: an install, uninstall or update
-    // started by Velopack runs its hook here and exits. A no-op off Windows; it never applies
-    // a pending update by itself (that is the updater's, on the button or on quit).
-    flaxative_platform::update::velopack::startup_hook();
+    // No registered lifecycle callback: acknowledge only the pinned fast-hook protocol.
+    // Normal launches and diagnostics must never enter SDK package cleanup.
+    if flaxative_platform::update::velopack::startup_hook(&args) {
+        return ExitCode::SUCCESS;
+    }
 
     let config = match Config::from_env() {
         Ok(config) => config,

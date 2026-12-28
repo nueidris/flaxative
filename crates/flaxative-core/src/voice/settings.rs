@@ -67,6 +67,9 @@ pub const MAX_ENCODER_GPU_ID_BYTES: usize = 128;
 /// The longest [`VideoSettings::device_audio_input`] kept, in bytes (a sound server's node
 /// name or a Windows endpoint id is well under it).
 pub const MAX_DEVICE_AUDIO_INPUT_BYTES: usize = 512;
+/// The stored name of [`VideoSettings::device_audio_mode`]. A file without it is from before
+/// device shares had audio settings of their own.
+const DEVICE_AUDIO_MODE_KEY: &str = "device_share_audio_source_mode";
 
 /// A microphone can send two channels from this channel bitrate on (the original's
 /// `STEREO_VOICE_MIN_AUDIO_BITRATE_BPS`).
@@ -296,6 +299,34 @@ stored_enum! {
         System => "system",
         /// The sources of [`VideoSettings::window_audio_include_sources`].
         Specific => "specific",
+    }
+}
+
+stored_enum! {
+    /// Where the stream audio of a capture device share comes from. Kept apart from
+    /// [`ScreenShareAudioSourceMode`] and [`WindowShareAudioMode`], so that a choice made for
+    /// one kind of share does not change what another sends. A source with nothing to send
+    /// is silent: none is replaced by the system's sound or a microphone.
+    DeviceShareAudioMode {
+        /// The input paired with the video device ("Device audio only").
+        #[default]
+        Device => "device",
+        /// The input chosen in "Audio device" ([`VideoSettings::device_audio_input`]).
+        Microphone => "microphone",
+        /// Everything the system plays, except this client and the sources of
+        /// [`VideoSettings::device_audio_exclude_sources`] (Linux).
+        System => "system",
+        /// The sources of [`VideoSettings::device_audio_include_sources`] (Linux).
+        Apps => "apps",
+    }
+}
+
+impl DeviceShareAudioMode {
+    /// The capture backend routes the sound ([`Self::System`], [`Self::Apps`]); otherwise it
+    /// is an audio input.
+    #[must_use]
+    pub const fn is_routed(self) -> bool {
+        matches!(self, Self::System | Self::Apps)
     }
 }
 
@@ -665,6 +696,15 @@ pub struct VideoSettings {
     /// "Listen to this device" (Capture card spec §5.4, a native addition): a device
     /// share's sound also plays locally. Off by default.
     pub device_audio_monitor: bool,
+    /// Where a device share's sound comes from (`device_share_audio_source_mode`).
+    /// A migrated microphone without an explicit input stays silent until one is picked.
+    pub device_audio_mode: DeviceShareAudioMode,
+    /// The sources a device share sends in [`DeviceShareAudioMode::Apps`]
+    /// (`device_share_audio_include_sources`).
+    pub device_audio_include_sources: Vec<AudioSourceMatch>,
+    /// The sources a device share leaves out in [`DeviceShareAudioMode::System`]
+    /// (`device_share_audio_exclude_sources`).
+    pub device_audio_exclude_sources: Vec<AudioSourceMatch>,
 }
 
 impl Default for VideoSettings {
@@ -705,11 +745,39 @@ impl Default for VideoSettings {
             skip_hide_own_camera_confirm: false,
             device_audio_input: None,
             device_audio_monitor: false,
+            device_audio_mode: DeviceShareAudioMode::Device,
+            device_audio_include_sources: Vec::new(),
+            device_audio_exclude_sources: Vec::new(),
         }
     }
 }
 
 impl VideoSettings {
+    /// A legacy microphone choice without a specific input must not open the default.
+    #[must_use]
+    pub fn needs_device_microphone(&self) -> bool {
+        self.device_audio_mode == DeviceShareAudioMode::Microphone
+            && self.device_audio_input.is_none()
+    }
+
+    /// The device share audio settings of a file from before they were kept apart (the
+    /// original's `VoiceSettings.ts` migration). The old microphone switch takes priority
+    /// over selected applications, then the normalized input or paired device applies.
+    fn migrate_device_audio(&mut self, routes_applications: bool, microphone: bool) {
+        self.device_audio_exclude_sources
+            .clone_from(&self.audio_exclude_sources);
+        if microphone {
+            self.device_audio_mode = DeviceShareAudioMode::Microphone;
+        } else if routes_applications
+            && self.audio_source_mode == ScreenShareAudioSourceMode::Specific
+            && !self.audio_include_sources.is_empty()
+        {
+            self.device_audio_mode = DeviceShareAudioMode::Apps;
+            self.device_audio_include_sources
+                .clone_from(&self.audio_include_sources);
+        }
+    }
+
     /// Takes in a screen-share change of [`VoiceSettingChange`]; the others are not its.
     fn apply(&mut self, change: &VoiceSettingChange) {
         match change {
@@ -764,8 +832,21 @@ impl VideoSettings {
             VoiceSettingChange::ShareDeviceAudio(on) => self.share_device_audio = *on,
             VoiceSettingChange::DeviceAudioInput(input) => {
                 self.device_audio_input.clone_from(input);
+                self.device_audio_mode = DeviceShareAudioMode::Device;
             }
             VoiceSettingChange::DeviceAudioMonitor(on) => self.device_audio_monitor = *on,
+            VoiceSettingChange::DeviceAudioMode(mode) => {
+                self.device_audio_mode = *mode;
+                if *mode == DeviceShareAudioMode::Device {
+                    self.device_audio_input = None;
+                }
+            }
+            VoiceSettingChange::DeviceAudioIncludeSources(list) => {
+                self.device_audio_include_sources.clone_from(list);
+            }
+            VoiceSettingChange::DeviceAudioExcludeSources(list) => {
+                self.device_audio_exclude_sources.clone_from(list);
+            }
             _ => {}
         }
     }
@@ -796,10 +877,17 @@ impl VideoSettings {
         }) {
             self.device_audio_input = None;
         }
+        if self.device_audio_mode == DeviceShareAudioMode::Device
+            && self.device_audio_input.is_some()
+        {
+            self.device_audio_mode = DeviceShareAudioMode::Microphone;
+        }
         for list in [
             &mut self.audio_include_sources,
             &mut self.audio_exclude_sources,
             &mut self.window_audio_include_sources,
+            &mut self.device_audio_include_sources,
+            &mut self.device_audio_exclude_sources,
         ] {
             list.retain(AudioSourceMatch::is_storable);
             list.truncate(MAX_AUDIO_SOURCES);
@@ -894,10 +982,19 @@ pub enum VoiceSettingChange {
     SkipHideOwnCameraConfirm(bool),
     // Capture devices (Capture card spec §5). While a device share runs, a change of the
     // input or the switch opens, closes or replaces its line input.
-    /// "Audio device": an audio input's id, or `None` for "Device audio only".
+    /// "Audio device": an audio input's id, or `None` for "Device audio only". Either is
+    /// also where the sound comes from then ([`DeviceShareAudioMode::Microphone`] or
+    /// [`DeviceShareAudioMode::Device`]).
     DeviceAudioInput(Option<String>),
     /// "Listen to this device".
     DeviceAudioMonitor(bool),
+    /// Where a device share's sound comes from. [`DeviceShareAudioMode::Device`] forgets the
+    /// chosen input.
+    DeviceAudioMode(DeviceShareAudioMode),
+    /// The sources a device share sends in [`DeviceShareAudioMode::Apps`].
+    DeviceAudioIncludeSources(Vec<AudioSourceMatch>),
+    /// The sources a device share leaves out in [`DeviceShareAudioMode::System`].
+    DeviceAudioExcludeSources(Vec<AudioSourceMatch>),
     /// "Capture device audio" (`share_device_audio`).
     ShareDeviceAudio(bool),
 }
@@ -971,6 +1068,9 @@ impl std::fmt::Debug for VoiceSettingChange {
             SkipHideOwnCameraConfirm,
             DeviceAudioInput,
             DeviceAudioMonitor,
+            DeviceAudioMode,
+            DeviceAudioIncludeSources,
+            DeviceAudioExcludeSources,
             ShareDeviceAudio,
         )
     }
@@ -1260,6 +1360,10 @@ impl VoiceSettings {
                 "window_share_audio_source_mode",
                 text(video.window_audio_mode.as_str()),
             ),
+            (
+                DEVICE_AUDIO_MODE_KEY,
+                text(video.device_audio_mode.as_str()),
+            ),
         ]);
         let linux = &video.linux_capture;
         entries.extend([
@@ -1310,6 +1414,18 @@ impl VoiceSettings {
                 StoredValue::Text(store_sources(&video.window_audio_include_sources)),
             ));
         }
+        if !video.device_audio_include_sources.is_empty() {
+            entries.push((
+                "device_share_audio_include_sources",
+                StoredValue::Text(store_sources(&video.device_audio_include_sources)),
+            ));
+        }
+        if !video.device_audio_exclude_sources.is_empty() {
+            entries.push((
+                "device_share_audio_exclude_sources",
+                StoredValue::Text(store_sources(&video.device_audio_exclude_sources)),
+            ));
+        }
         entries.extend([
             (
                 "show_my_own_camera",
@@ -1336,10 +1452,27 @@ impl VoiceSettings {
     #[must_use]
     pub fn from_stored<'a>(entries: impl IntoIterator<Item = (&'a str, StoredValue)>) -> Self {
         let mut settings = Self::default();
+        let mut has_device_audio_mode = false;
+        let mut microphone = false;
         for (name, value) in entries {
+            if matches!(
+                name,
+                "screen_share_device_audio_uses_microphone"
+                    | "screenShareDeviceAudioUsesMicrophone"
+            ) {
+                microphone = value.bool().unwrap_or(false);
+                continue;
+            }
+            has_device_audio_mode |= name == DEVICE_AUDIO_MODE_KEY;
             settings.take_stored(name, &value);
         }
-        settings.normalized()
+        settings.normalize();
+        if !has_device_audio_mode {
+            settings
+                .video
+                .migrate_device_audio(cfg!(target_os = "linux"), microphone);
+        }
+        settings
     }
 
     fn take_stored(&mut self, name: &str, value: &StoredValue) {
@@ -1523,6 +1656,18 @@ impl VoiceSettings {
                 video.device_audio_input = value.text().map(str::to_owned);
             }
             "device_audio_monitor" => put(&mut video.device_audio_monitor, value.bool()),
+            DEVICE_AUDIO_MODE_KEY => put(
+                &mut video.device_audio_mode,
+                value.text().and_then(DeviceShareAudioMode::parse),
+            ),
+            "device_share_audio_include_sources" => {
+                video.device_audio_include_sources =
+                    value.text().map(load_sources).unwrap_or_default();
+            }
+            "device_share_audio_exclude_sources" => {
+                video.device_audio_exclude_sources =
+                    value.text().map(load_sources).unwrap_or_default();
+            }
             _ => tracing::debug!(name, "ignoring an unknown voice setting"),
         }
     }
@@ -2136,6 +2281,168 @@ mod tests {
                 VoiceSettings::from_stored([("ptt_key", StoredValue::Text(stored.to_owned()))]);
             assert_eq!(settings.ptt_key.as_deref(), Some(read), "{stored}");
         }
+    }
+
+    fn sources(names: &[&str]) -> Vec<AudioSourceMatch> {
+        names
+            .iter()
+            .map(|name| AudioSourceMatch::from_props([("application.name", *name)]))
+            .collect()
+    }
+
+    /// The device share settings of a file without a mode: the original's order (picked
+    /// applications, the chosen input, the device), applications only where they can be
+    /// captured, the lists copied apart, the system never.
+    #[test]
+    fn device_audio_migrates_from_the_screen_settings_and_the_input() {
+        use DeviceShareAudioMode as To;
+        use ScreenShareAudioSourceMode as Screen;
+        let (mic, default) = (Some("mic"), Some("default"));
+        let rows: [(Screen, &[&str], Option<&str>, To, To); 8] = [
+            (Screen::System, &["mpv"], None, To::Device, To::Device),
+            (Screen::None, &["mpv"], None, To::Device, To::Device),
+            (Screen::Specific, &[], None, To::Device, To::Device),
+            (Screen::Specific, &["mpv"], None, To::Apps, To::Device),
+            (Screen::System, &[], mic, To::Microphone, To::Microphone),
+            (Screen::Specific, &["mpv"], mic, To::Apps, To::Microphone),
+            (Screen::System, &[], default, To::Device, To::Device),
+            (Screen::System, &[], Some(""), To::Device, To::Device),
+        ];
+        for (screen, apps, input, linux, elsewhere) in rows {
+            for (routes, expected) in [(true, linux), (false, elsewhere)] {
+                let mut settings = VoiceSettings::default();
+                settings.video.audio_source_mode = screen;
+                settings.video.audio_include_sources = sources(apps);
+                settings.video.audio_exclude_sources = sources(&["game"]);
+                settings.video.device_audio_input = input.map(str::to_owned);
+                settings.normalize();
+                settings.video.migrate_device_audio(routes, false);
+                let video = &settings.video;
+                let row = format!("{screen:?} {apps:?} {input:?} {routes}");
+                assert_eq!(video.device_audio_mode, expected, "{row}");
+                assert_eq!(video.device_audio_exclude_sources, sources(&["game"]));
+                let copied = if expected == To::Apps { apps } else { &[] };
+                assert_eq!(video.device_audio_include_sources, sources(copied), "{row}");
+                // The screen's own settings stay.
+                assert_eq!(video.audio_source_mode, screen, "{row}");
+                assert_eq!(video.audio_include_sources, sources(apps), "{row}");
+            }
+        }
+    }
+
+    /// A file that has the mode is taken as it is: the screen's lists are not copied again,
+    /// and the lists come back as stored.
+    #[test]
+    fn stored_device_audio_is_not_migrated_again() {
+        for mode in DeviceShareAudioMode::ALL {
+            let mut settings = VoiceSettings::default();
+            settings.video.audio_source_mode = ScreenShareAudioSourceMode::Specific;
+            settings.video.audio_include_sources = sources(&["mpv"]);
+            settings.video.audio_exclude_sources = sources(&["game"]);
+            settings.video.device_audio_mode = *mode;
+            settings.video.device_audio_include_sources = sources(&["Firefox"]);
+            if *mode == DeviceShareAudioMode::Microphone {
+                settings.video.device_audio_input = Some("mic".to_owned());
+            }
+            let read = VoiceSettings::from_stored(settings.stored());
+            assert_eq!(read, settings, "{mode:?}");
+        }
+        // A mode of a newer version is the default, not a reason to migrate.
+        let unknown = VoiceSettings::from_stored([
+            (DEVICE_AUDIO_MODE_KEY, StoredValue::Text("later".to_owned())),
+            (
+                "screen_share_audio_source_mode",
+                StoredValue::Text("specific".to_owned()),
+            ),
+            (
+                "screen_share_audio_include_sources",
+                StoredValue::Text(store_sources(&sources(&["mpv"]))),
+            ),
+        ]);
+        assert_eq!(
+            unknown.video.device_audio_mode,
+            DeviceShareAudioMode::Device
+        );
+        assert!(unknown.video.device_audio_include_sources.is_empty());
+    }
+
+    #[test]
+    fn legacy_microphone_precedes_apps_and_survives_without_an_input() {
+        let mut settings = VoiceSettings::default();
+        settings.video.audio_source_mode = ScreenShareAudioSourceMode::Specific;
+        settings.video.audio_include_sources = sources(&["mpv"]);
+        settings.video.migrate_device_audio(true, true);
+        assert_eq!(
+            settings.video.device_audio_mode,
+            DeviceShareAudioMode::Microphone
+        );
+        let mut entries = settings.stored();
+        entries.retain(|(name, _)| *name != DEVICE_AUDIO_MODE_KEY);
+        entries.push((
+            "screenShareDeviceAudioUsesMicrophone",
+            StoredValue::Bool(true),
+        ));
+        let read = VoiceSettings::from_stored(entries);
+        assert_eq!(read, settings);
+        assert_eq!(VoiceSettings::from_stored(read.stored()), settings);
+        let mut entries = read.stored();
+        entries.push((
+            DEVICE_AUDIO_MODE_KEY,
+            StoredValue::Text("device".to_owned()),
+        ));
+        entries.push((
+            "screen_share_device_audio_uses_microphone",
+            StoredValue::Bool(true),
+        ));
+        assert_eq!(
+            VoiceSettings::from_stored(entries).video.device_audio_mode,
+            DeviceShareAudioMode::Device
+        );
+    }
+
+    /// Picking an input or "Device audio only" also picks where the sound comes from.
+    #[test]
+    fn device_audio_mode_goes_with_the_input() {
+        use DeviceShareAudioMode as Mode;
+        let mut settings = VoiceSettings::default();
+        let mut set = |change: VoiceSettingChange| {
+            settings.apply(&change);
+            (
+                settings.video.device_audio_mode,
+                settings.video.device_audio_input.clone(),
+            )
+        };
+        let mic = || Some("mic".to_owned());
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioMode(Mode::Microphone)),
+            (Mode::Microphone, None)
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioMode(Mode::System)),
+            (Mode::System, None)
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioInput(mic())),
+            (Mode::Microphone, mic())
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioMode(Mode::Apps)),
+            (Mode::Apps, mic())
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioMode(Mode::Microphone)),
+            (Mode::Microphone, mic())
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioMode(Mode::Device)),
+            (Mode::Device, None)
+        );
+        assert_eq!(
+            set(VoiceSettingChange::DeviceAudioInput(Some(
+                "default".to_owned()
+            ))),
+            (Mode::Device, None)
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ Local sound for the native client: the audio frame type every other crate exchan
 |---|---|---|
 | `frame` | `Frame { samples: Vec<i16>, channels: u8 }`: 10 ms of 48 kHz audio, interleaved. `SAMPLE_RATE`, `FRAME_MS`, `FRAME_LEN` (480 samples per channel). | |
 | `resample` | `Resampler::new(from_hz, to_hz, channels)`: streaming conversion between a device rate and 48 kHz; `process` appends what is ready, `flush` ends a stream with exactly the input's duration. | |
-| `gain` | `user_volume_gain(percent)`: the per-user playback curve (0 % = silence, 50 % = 10^-0.6, 100 % = 1, 150 % = 2, 200 % = 4). `percent(p)`: the linear 0–200 % microphone volume. | `utils/VoiceVolumeUtils.ts` |
+| `gain` | `user_volume_gain(percent)`: the per-user playback curve (0 % = silence, 50 % = 0.125, 100 % = 1, 150 % = 2, 200 % = 4). `percent(p)`: the same curve for the 0–200 % microphone slider. | `utils/VoiceVolumeUtils.ts` |
 | `gate` | `Gate`: the voice-activity gate (5 ms attack, 20 ms release, 180 ms hold, 10 ms lookahead), with an automatic threshold (3 × noise floor; the floor is the 10th percentile of the last 2 s × 1.5) or a manual one. `threshold_rms_for_slider(0..=100)`: 0.0003 / 0.008 / 0.04, logarithmic below 50. It opens when one 2.5 ms block's RMS reaches the threshold (`GateStatus::level_rms` is the loudest block of a `process` call, `threshold_rms` the threshold) and closes once the 10 ms average has stayed below 70 % of it for the hold; a manual gate starts closed, an automatic one open for 300 ms while it measures the room, and an automatic gate made manual during those 300 ms closes at once. | `utils/voiceGateProcessor.worklet.js`, `engine/VoiceSpeakingThreshold.ts` |
 | `level` | `LevelDetector`: the speaking detector (30 ms attack, 220 ms release). `remote_threshold_rms_for_slider(0..=100)`: 0.002 / 0.006 / 0.035. `rms(&[i16])`. | `engine/VoiceSpeakingThreshold.ts` |
 | `softclip` | `soft_clip(&mut [f32])`: linear to ±0.8, `tanh` shoulder, never beyond ±1. | `engine/VoiceSharedAudioContext.ts` |
@@ -31,7 +31,7 @@ Local sound for the native client: the audio frame type every other crate exchan
 
 Two things to know:
 
-- `user_volume_gain(0.0)` is `0.0`, as in the original (`if (clamped === 0) return 0`); the `10^-1.2` of the curve's formula is its limit just above zero.
+- `user_volume_gain(0.0)` is `0.0`, as in the original (`if (clamped === 0) return 0`); the cubic curve also reaches zero continuously.
 - The gate is never applied to stereo capture (as in the original), and it delays mono audio by its 10 ms lookahead.
 
 Echo cancellation and automatic gain control are not here (Voice spec §12 Q3): the application puts WebRTC's gain control in front of the chain as a `CaptureProcessor`.

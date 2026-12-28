@@ -26,6 +26,7 @@ pub mod event;
 pub mod games;
 pub mod guild_tags;
 pub mod guilds;
+pub mod identify;
 pub mod ids;
 pub mod invites;
 pub mod keynav;
@@ -57,6 +58,7 @@ pub mod settings_search;
 pub mod shell;
 pub mod social;
 mod start_place;
+pub mod status_page;
 pub mod switcher;
 pub mod template_import;
 pub mod theme_css;
@@ -77,7 +79,8 @@ pub use client::{
     LoadedAccount,
 };
 pub use effect::{
-    ApiRequest, Effect, FLAGS_NOT_AVAILABLE, MediaUrls, Notification, PERSONAL_NOT_AVAILABLE,
+    ApiRequest, Effect, FLAGS_NOT_AVAILABLE, MediaUrls, Notification, NotificationScope,
+    PERSONAL_NOT_AVAILABLE,
     PersistOp, SWITCHES_NOT_AVAILABLE, TAGS_NOT_AVAILABLE, WindowCommand, strip_flag_fields,
     strip_personal_fields, strip_switch_fields, strip_tag_fields,
 };
@@ -90,6 +93,7 @@ pub use event::{
     SwitcherAction, UserAction,
 };
 pub use guilds::{GuildRecord, Guilds};
+pub use identify::{Identify, IdentifyAction, IdentifyError, IdentifyStep};
 pub use ids::{EffectId, TimerId};
 pub use machine::settings::{AccountLocal, AccountRecord, AccountsStored, MachineSettings};
 pub use machine::{Machine, MachineOutput, MachineRequest, Scope, effect_scope};

@@ -37,7 +37,8 @@ use flaxative_core::voice::stream::{
     CannotStream, GoLive, QualityPick, can_stream, is_application_share,
 };
 use flaxative_core::voice::{
-    AudioSourceMatch, LinuxAudioCaptureChange, SourceChoice, StreamingMode, VoiceSettingChange,
+    AudioSourceMatch, DeviceShareAudioMode, LinuxAudioCaptureChange, SourceChoice, StreamingMode,
+    VoiceSettingChange,
 };
 use flaxative_core::{App, SettingsTab, UserAction};
 use iced::advanced::widget::{Operation, Tree};
@@ -282,6 +283,12 @@ pub enum Message {
     PickWindowSystemAudio,
     /// An application share's "Include apps" checkbox.
     ToggleWindowIncludeSource(AudioSourceMatch),
+    /// A device share's "Audio sources" → "Entire system audio" (device shares only).
+    PickDeviceSystemAudio,
+    /// A device share's "Include apps" checkbox.
+    ToggleDeviceIncludeSource(AudioSourceMatch),
+    /// A device share's "Exclude from system" checkbox.
+    ToggleDeviceExcludeSource(AudioSourceMatch),
     /// "Refresh audio sources" (the menu stays open).
     RefreshAudioSources,
     /// A checkbox of "Audio settings".
@@ -428,6 +435,13 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
         Message::ToggleWindowIncludeSource(source) => settings(
             audio_sources::toggle_window_include(&app.machine.voice.settings.video, &source),
         ),
+        Message::PickDeviceSystemAudio => settings(audio_sources::pick_device_system()),
+        Message::ToggleDeviceIncludeSource(source) => settings(
+            audio_sources::toggle_device_include(&app.machine.voice.settings.video, &source),
+        ),
+        Message::ToggleDeviceExcludeSource(source) => settings(
+            audio_sources::toggle_device_exclude(&app.machine.voice.settings.video, &source),
+        ),
         Message::RefreshAudioSources => vec![UserAction::RefreshAudioSources],
         Message::LinuxAudioCapture(change) => vec![UserAction::SetVoiceSetting(
             VoiceSettingChange::LinuxAudioCapture(change),
@@ -456,7 +470,13 @@ pub fn update(state: &mut State, message: Message, app: &App) -> Vec<UserAction>
         }
         Message::DeviceAudioInput(input) => {
             // `handleAudioDeviceSelect`: the input that is chosen already stays.
-            if app.machine.voice.settings.video.device_audio_input == input {
+            let video = &app.machine.voice.settings.video;
+            let mode = if input.is_some() {
+                DeviceShareAudioMode::Microphone
+            } else {
+                DeviceShareAudioMode::Device
+            };
+            if video.device_audio_input == input && video.device_audio_mode == mode {
                 Vec::new()
             } else {
                 vec![UserAction::SetVoiceSetting(

@@ -181,6 +181,7 @@ impl Shell {
             .count();
         for url in &new {
             self.images.update(Message::Loaded {
+                load_id: self.images.loading_id(url).expect("load in flight"),
                 url: url.clone(),
                 result: Ok(Picture::from_loaded(served(url))),
             });

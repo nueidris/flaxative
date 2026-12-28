@@ -397,7 +397,12 @@ fn run_value_written_with_stub_path() {
         autostart.enable(&launch).expect("enable");
     }
     assert_eq!(RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run");
-    assert_eq!(RUN_VALUE_NAME, "Forked.Flaxative");
+    assert_eq!(
+        RUN_VALUE_NAME,
+        flaxative_platform::WINDOWS_APP_USER_MODEL_ID
+    );
+    #[cfg(not(feature = "preview"))]
+    assert_eq!(RUN_VALUE_NAME, "AuroraContributors.AuroraFluxer");
     let stub_text = stub.to_str().expect("utf-8");
     assert_eq!(
         registry.get_string(RUN_KEY, RUN_VALUE_NAME).expect("get"),
@@ -477,6 +482,9 @@ fn disable_deletes_only_our_value() {
     registry
         .set_string(RUN_KEY, "OtherApp", "\"C:\\Other\\other.exe\" --tray")
         .expect("set");
+    let old = "Forked.Flaxative";
+    let command = r#""C:\Flaxative\flaxative.exe" --autostart"#;
+    registry.set_string(RUN_KEY, old, command).expect("set");
     let approval = [3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     registry
         .set_binary(STARTUP_APPROVED_KEY, RUN_VALUE_NAME, &approval)
@@ -496,6 +504,10 @@ fn disable_deletes_only_our_value() {
             .expect("get")
             .as_deref(),
         Some("\"C:\\Other\\other.exe\" --tray")
+    );
+    assert_eq!(
+        registry.get_string(RUN_KEY, old).expect("get").as_deref(),
+        Some(command)
     );
     // StartupApproved is never written, not even to clean up.
     assert_eq!(

@@ -392,6 +392,7 @@ fn click_brings_the_account_forward_at_the_message() {
         key: a,
         channel_id: CHANNEL,
         message_id: MESSAGE,
+        scope: None,
     }));
     assert_eq!(client.front(), Some(a));
     assert_eq!(client.machine().front, Some(a));
@@ -412,6 +413,7 @@ fn click_brings_the_account_forward_at_the_message() {
         key: key(9),
         channel_id: CHANNEL,
         message_id: MESSAGE,
+        scope: None,
     }));
     assert_eq!(client.front(), before);
     assert!(
@@ -420,6 +422,117 @@ fn click_brings_the_account_forward_at_the_message() {
             .any(|(_, effect)| matches!(effect, Effect::Window(_))),
         "{effects:?}"
     );
+}
+
+#[test]
+fn bot_dm_toast_opens_direct_messages_after_channel_cache_refresh() {
+    let mut client = two_worlds();
+    let (a, b) = (key(1), key(2));
+    open_channel(&mut client, a);
+    open_channel(&mut client, b);
+    let dm = Snowflake(1_554_246_065_299_914_752);
+    let mut message = payload(MESSAGE_CREATE);
+    message["channel_id"] = json!(dm.to_string());
+    message["author"]["bot"] = json!(true);
+    let fields = message.as_object_mut().expect("message object");
+    fields.remove("guild_id");
+    fields.remove("member");
+    let effects = client.apply(ClientEvent::Account(a, gateway("MESSAGE_CREATE", message)));
+    let (owner, notice) = notifications(&effects).pop().expect("the bot DM toast");
+    assert_eq!(owner, Some(a));
+    assert_eq!(notice.scope, Some(flaxative_core::NotificationScope::DirectMessages));
+    // The platform still holds the toast while READY replaces the private-channel cache.
+    let mut refresh = payload(READY);
+    refresh["private_channels"] = json!([]);
+    client.apply(ClientEvent::Account(a, gateway("READY", refresh)));
+    let before = &client.account(a).expect("a").app;
+    assert_eq!(before.ui.selected_guild, Some(GUILD));
+    assert_eq!(before.ui.selected_channel, Some(CHANNEL));
+    assert!(!before.channels.by_id.contains_key(&dm));
+    assert_eq!(client.front(), Some(b));
+
+    let effects = client.apply(ClientEvent::Client(ClientAction::NotificationClicked {
+        key: owner.expect("toast account"),
+        channel_id: notice.channel_id,
+        message_id: notice.message_id,
+        scope: notice.scope,
+    }));
+    assert_eq!(client.front(), Some(a));
+    let app = &client.account(a).expect("a").app;
+    assert_eq!(app.ui.selected_guild, None, "the server rail and title must leave the old guild");
+    assert_eq!(app.ui.selected_channel, Some(dm));
+    let jump = app.chat.nav.jump.expect("the clicked message");
+    assert_eq!((jump.channel_id, jump.message_id), (dm, notice.message_id));
+    let other = &client.account(b).expect("b").app;
+    assert_eq!(other.ui.selected_guild, Some(GUILD));
+    assert_eq!(other.ui.selected_channel, Some(CHANNEL));
+    assert!(effects.iter().any(|(owner, effect)| {
+        *owner == Some(a) && matches!(effect, Effect::Window(WindowCommand::Raise))
+    }));
+
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::User(UserAction::SelectGuild(Some(GUILD))),
+    ));
+    let app = &client.account(a).expect("a").app;
+    assert_eq!(app.ui.selected_channel, Some(CHANNEL), "the DM must not replace the server's history");
+}
+
+#[test]
+fn dm_toast_on_the_front_account_leaves_the_guild() {
+    for tabs in [false, true] {
+        let mut client = one_world();
+        let a = key(1);
+        open_channel(&mut client, a);
+        client.apply(ClientEvent::Client(ClientAction::DesktopTab(
+            flaxative_core::desktop_tabs::DesktopTabAction::SetEnabled(tabs),
+        )));
+        let dm = Snowflake(1_554_246_065_299_914_752);
+        let mut message = payload(MESSAGE_CREATE);
+        message["channel_id"] = json!(dm.to_string());
+        message["author"]["bot"] = json!(true);
+        let fields = message.as_object_mut().expect("message object");
+        fields.remove("guild_id");
+        fields.remove("member");
+        let effects = client.apply(ClientEvent::Account(a, gateway("MESSAGE_CREATE", message)));
+        let (owner, notice) = notifications(&effects).pop().expect("the DM toast");
+        assert_eq!(owner, Some(a));
+        assert_eq!(notice.scope, Some(flaxative_core::NotificationScope::DirectMessages));
+        client.apply(ClientEvent::Client(ClientAction::NotificationClicked {
+            key: owner.expect("toast account"),
+            channel_id: notice.channel_id,
+            message_id: notice.message_id,
+            scope: notice.scope,
+        }));
+        let ui = &client.account(a).expect("a").app.ui;
+        assert_eq!((ui.selected_guild, ui.selected_channel), (None, Some(dm)), "tabs: {tabs}");
+        assert_eq!(ui.last_channel_per_guild.get(&Some(GUILD)), Some(&CHANNEL));
+        if tabs {
+            let tabs = &client.machine().settings.as_ref().expect("settings").desktop_tabs;
+            let active = tabs.active.expect("active tab");
+            assert!(tabs.tabs.iter().any(|tab| tab.id == active && tab.account == a && tab.channel == dm));
+        }
+    }
+}
+
+#[test]
+fn a_dm_opened_from_inside_a_guild_leaves_it() {
+    let mut client = one_world();
+    let a = key(1);
+    open_channel(&mut client, a);
+    let dm = Snowflake(1_554_246_065_299_914_752);
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::User(UserAction::SelectChannel(dm)),
+    ));
+    let ui = &client.account(a).expect("a").app.ui;
+    assert_eq!((ui.selected_guild, ui.selected_channel), (None, Some(dm)));
+    client.apply(ClientEvent::Account(
+        a,
+        CoreEvent::User(UserAction::SelectGuild(Some(GUILD))),
+    ));
+    let ui = &client.account(a).expect("a").app.ui;
+    assert_eq!((ui.selected_guild, ui.selected_channel), (Some(GUILD), Some(CHANNEL)));
 }
 
 #[test]
@@ -439,6 +552,7 @@ fn click_while_adding_shows_the_clicked_account() {
         key: a,
         channel_id: CHANNEL,
         message_id: MESSAGE,
+        scope: None,
     }));
     assert!(
         client.adding().is_none(),
@@ -467,6 +581,7 @@ fn click_on_colliding_channel_opens_the_right_account() {
         key: owner.expect("a key"),
         channel_id: notification.channel_id,
         message_id: notification.message_id,
+        scope: None,
     }));
     assert_eq!(client.front(), Some(a));
     let a_app = &client.account(a).expect("a").app;

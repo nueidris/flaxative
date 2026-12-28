@@ -129,6 +129,7 @@ fn defaults_match_the_original() {
         show_user_avatars_in_compact_mode: false,
         channel_typing_indicator_mode: ChannelTypingMode::Avatars,
         voice_channel_join_requires_double_click: false,
+        show_favorites: true,
         dm_message_preview_mode: DmPreview::Never,
         show_faded_unread_on_muted_channels: false,
         confirm_before_starting_calls: true,
@@ -162,6 +163,32 @@ fn defaults_match_the_original() {
     assert!(PrivacyPrefs::preupload_default_for_account_created_at(
         1_780_589_400_000
     ));
+}
+
+#[test]
+fn favorites_visibility_defaults_and_preserves_unowned_fields() {
+    assert!(decode("").accessibility.values().show_favorites);
+    let mut fresh = decode("");
+    fresh.accessibility.show_favorites = Some(false);
+    let reread = decode(&fresh.encode());
+    assert!(!reread.accessibility.values().show_favorites);
+    assert_eq!(reread.accessibility.values().dm_message_preview_mode, DmPreview::Never);
+    for (wire_value, expected) in [(0u8, false), (1u8, true)] {
+        // `show_favorites = 46` (wire tag 0xf0 0x02), then unknown field 99 = 7.
+        let payload = [0xf0, 0x02, wire_value, 0x98, 0x06, 0x07];
+        let raw = snapshot(&len_field(1, &payload));
+        let mut prefs = decode(&raw);
+        assert_eq!(prefs.accessibility.values().show_favorites, expected);
+        assert_eq!(prefs.encode(), raw, "unchanged snapshot is byte-identical");
+
+        prefs.accessibility.show_favorites = Some(!expected);
+        let written = prefs.encode();
+        let before = chunks(&payload);
+        let after = chunks(&block(&written, 1));
+        let unknown = |fields: &[(u32, Vec<u8>)]| fields.iter().find(|(n, _)| *n == 99).cloned();
+        assert_eq!(unknown(&after), unknown(&before), "unknown field is preserved");
+        assert_eq!(decode(&written).accessibility.values().show_favorites, !expected);
+    }
 }
 
 #[test]
@@ -294,6 +321,7 @@ fn members() -> Vec<Member> {
         a(44, |s, b, _, _| {
             s.accessibility.voice_channel_join_requires_double_click = Some(b);
         }),
+        a(46, |s, b, _, _| s.accessibility.show_favorites = Some(b)),
         a(48, |s, _, _, e| {
             s.accessibility.dm_message_preview_mode = DmMessagePreviewMode::from_wire(e);
         }),
@@ -377,7 +405,7 @@ fn changing_one_member_changes_only_its_bytes() {
 proptest! {
     #[test]
     fn changing_any_member_to_any_value_changes_only_its_bytes(
-        index in 0..21usize,
+        index in 0..22usize,
         flag in any::<bool>(),
         float in any::<f64>(),
         enumeration in -2..6i32,

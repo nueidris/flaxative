@@ -107,7 +107,7 @@ pub fn add_stream_tooltip(count: usize) -> String {
 }
 
 /// `--radius-lg`, the tile's corners (as `.lkParticipantTile`).
-const RADIUS: f32 = 12.0;
+pub(super) const RADIUS: f32 = 12.0;
 /// `--voice-overlay-strong: rgba(0, 0, 0, 0.78)`.
 pub(super) const OVERLAY_STRONG: Color = palette::voice_call::OVERLAY_STRONG;
 /// `.screensharePreviewBackground { filter: brightness(0.4) }`: black at 60 % over it.
@@ -540,6 +540,34 @@ pub fn view_with_radius<'a>(
         .into(),
         _ => tile_view,
     }
+}
+
+/// A guild grid or carousel tile. The focused view already has its own stop
+/// control. An unwatched preview must still ask before subscribing.
+pub(super) fn stage_tile<'a>(
+    tile: &StreamTileModel,
+    bus: &'a FrameBus,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Element<'a, Message> {
+    let view = view_with_radius(tile, bus, width, height, radius);
+    if tile.own {
+        return small(view, &tile.key);
+    }
+    if !tile.shows_large() || matches!(tile.overlay, Overlay::Ended) {
+        return view;
+    }
+    let stop = button(text(STOP_WATCHING).size(12).font(FONT_SANS_SEMIBOLD))
+        .on_press(Message::StopWatching(tile.key.clone()))
+        .style(palette::button::secondary);
+    hover(
+        small(view, &tile.key),
+        container(stop)
+            .padding(HUD_INSET)
+            .align_right(Fill)
+            .align_bottom(Fill),
+    )
 }
 
 /// `tile_view`, the tile of `key` drawn small beside the large one: a left click on it

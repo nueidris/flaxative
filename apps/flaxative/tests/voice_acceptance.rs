@@ -593,8 +593,8 @@ async fn voice_session_end_to_end() {
     .await;
     rig.quiet_output().await;
     let played = rig.ada_tone_peak().await;
-    // 50 % is 10^-0.6 on the original's curve.
-    let expected = TONE_PEAK * 10f32.powf(-0.6);
+    // 50 % is one eighth of the original amplitude.
+    let expected = TONE_PEAK * 0.125;
     assert!(
         (played - expected).abs() < expected * 0.15,
         "ada at 50 %: peak {played}, expected about {expected}"

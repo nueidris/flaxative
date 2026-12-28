@@ -142,6 +142,8 @@ pub enum MentionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplyTo {
     pub message_id: Snowflake,
+    /// Whether the target is an eligible guild message whose author can be mentioned.
+    pub can_mention: bool,
     /// "@ On": the author is pinged (`allowed_mentions.replied_user`).
     pub mention: bool,
 }
@@ -159,10 +161,26 @@ impl ReplyTo {
         }
     }
 
+    /// A full message can later reveal its webhook identity. Revalidate the known
+    /// target before handing a request off, without treating missing history as a
+    /// new fact. Once this reply is ineligible, never turn its eligibility back on.
+    pub(crate) fn recheck_known_target(&mut self, ctx: &ChatCtx<'_>, channel_id: Snowflake) {
+        let known_dm = ctx.channels.by_id.get(&channel_id)
+            .is_some_and(|channel| channel.guild_id.is_none());
+        let known_ineligible_author = ctx.messages.by_channel.get(&channel_id)
+            .and_then(|messages| messages.items.get(&self.message_id))
+            .filter(|record| record.state == MessageState::Sent)
+            .is_some_and(|record| !reply_author_can_mention(&record.message, ctx.me.id));
+        if !self.can_mention || known_dm || known_ineligible_author {
+            self.can_mention = false;
+            self.mention = false;
+        }
+    }
+
     /// The send's `allowed_mentions`, following the "@ On" toggle.
     pub(crate) fn allowed_mentions(self) -> AllowedMentions {
         AllowedMentions {
-            replied_user: self.mention,
+            replied_user: self.can_mention && self.mention,
             ..AllowedMentions::default()
         }
     }
@@ -191,6 +209,8 @@ pub struct StickerRef {
 /// text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditState {
+    /// A correction already contains wire text. Keep it literal across token confirmation.
+    pub(crate) literal: bool,
     pub message_id: Snowflake,
     /// The edited text.
     pub text: String,
@@ -200,6 +220,23 @@ pub struct EditState {
 }
 
 impl Draft {
+    /// Only a plain chat draft can be submitted as a correction.
+    #[must_use]
+    pub fn is_correction(&self) -> bool {
+        self.correction().is_some()
+    }
+
+    fn correction(&self) -> Option<SedCommand> {
+        if self.edit.is_some()
+            || self.reply.is_some()
+            || self.sticker.is_some()
+            || !self.attachments.is_empty()
+        {
+            return None;
+        }
+        parse_sed_command(&self.text)
+    }
+
     pub(crate) fn new(channel_id: Snowflake) -> Self {
         Self {
             channel_id,
@@ -226,7 +263,6 @@ impl Draft {
     }
 }
 
-/// What the composer's reducer reads besides its own state.
 /// The text of a `/tts` command (`CommandUtils.ts:150-156`): the draft trimmed, `/tts `
 /// then text that is not blank, trimmed; `None` for anything else.
 #[must_use]
@@ -239,6 +275,88 @@ pub fn parse_tts(draft: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// A literal quick correction (`s/search/replacement/` or its `g` form). The fields are
+/// parsed with escaped `/` and `\\`; replacement metacharacters stay literal.
+#[derive(Debug, PartialEq, Eq)]
+struct SedCommand {
+    search: String,
+    replacement: String,
+    global: bool,
+}
+
+pub(crate) fn is_replace_command(text: &str) -> bool {
+    parse_sed_command(text).is_some()
+}
+
+fn parse_sed_command(draft: &str) -> Option<SedCommand> {
+    let body = draft
+        // ECMAScript trimStart includes BOM but not the NEL character U+0085.
+        .trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .strip_prefix("s/")?
+        .trim_end_matches(['\r', '\n']);
+    // Internal line breaks are literal, as in the canonical segment parser.
+    let mut chars = body.chars().peekable();
+    let mut search = String::new();
+    let mut replacement = String::new();
+    let mut in_replacement = false;
+    while let Some(ch) = chars.next() {
+        let field = if in_replacement {
+            &mut replacement
+        } else {
+            &mut search
+        };
+        match ch {
+            '/' if in_replacement => {
+                let global = match (chars.next(), chars.next()) {
+                    (None, _) => false,
+                    (Some('g'), None) => true,
+                    _ => return None,
+                };
+                return Some(SedCommand {
+                    search,
+                    replacement,
+                    global,
+                });
+            }
+            '/' if !field.is_empty() => in_replacement = true,
+            '/' => return None,
+            '\\' if matches!(chars.peek().copied(), Some('/' | '\\')) => field.push(chars.next()?),
+            other => field.push(other),
+        }
+    }
+    in_replacement.then_some(SedCommand {
+        search,
+        replacement,
+        global: false,
+    })
+}
+
+impl SedCommand {
+    /// Check expansion before allocating the global substitution.
+    fn fits(&self, content: &str, limit: usize) -> bool {
+        let count = content
+            .matches(&self.search)
+            .take(if self.global { usize::MAX } else { 1 })
+            .count();
+        if count == 0 {
+            return true;
+        }
+        let remaining =
+            super::content::utf16_len(content) - count * super::content::utf16_len(&self.search);
+        remaining.saturating_add(count.saturating_mul(super::content::utf16_len(&self.replacement)))
+            <= limit
+    }
+}
+
+fn apply_sed_command(content: &str, command: &SedCommand) -> String {
+    if command.global {
+        content.replace(&command.search, &command.replacement)
+    } else {
+        content.replacen(&command.search, &command.replacement, 1)
+    }
+}
+
+/// What the composer's reducer reads besides its own state.
 pub(crate) struct ComposerEnv<'a> {
     pub ctx: &'a ChatCtx<'a>,
     pub expressions: &'a Expressions,
@@ -406,7 +524,43 @@ impl Composers {
             }
             UserAction::SelectGuild(_) => self.drop_mention_confirm(confirm),
             UserAction::SendDraft(channel_id) if !env.ctx.legacy_send => {
-                self.send(*channel_id, Accepted::Nothing, env, confirm, effects);
+                if let Some(command) = self.by_channel.get(channel_id).and_then(Draft::correction) {
+                    if !env.ctx.channels.by_id.contains_key(channel_id) {
+                        return;
+                    }
+                    self.finish_text_send(*channel_id, effects);
+                    let Some((message_id, content)) = latest_editable(env.ctx, *channel_id) else {
+                        return;
+                    };
+                    if let Some(reason) = env.edit_block(*channel_id) {
+                        *toast = Some(reason.to_owned());
+                        return;
+                    }
+                    let limit = resolve_limits(
+                        env.ctx.session,
+                        env.ctx.guilds,
+                        env.ctx.channels,
+                        Some(*channel_id),
+                    )
+                    .max_message_length as usize;
+                    if !command.fits(content, limit) {
+                        *toast = Some("Message is too long".to_owned());
+                        return;
+                    }
+                    let text = apply_sed_command(content, &command);
+                    if text != content {
+                        self.draft(*channel_id).edit = Some(EditState {
+                            message_id,
+                            cursor: text.len(),
+                            literal: true,
+                            text,
+                            mentions: Vec::new(),
+                        });
+                        self.save_edit(*channel_id, false, env, confirm, toast, effects);
+                    }
+                } else {
+                    self.send(*channel_id, Accepted::Nothing, env, confirm, effects);
+                }
             }
             // The Foundation path sends the text of `ui.drafts`; files in the tray still go
             // as their own upload job.
@@ -464,15 +618,17 @@ impl Composers {
                 else {
                     return;
                 };
-                // On by default, except for the user's own messages, in DMs and for an author
-                // who prefers none.
-                let default = record.message.author.id != env.ctx.me.id
-                    && channel.guild_id.is_some()
+                // On by default only when the target is a mentionable guild message. Bot
+                // messages remain eligible; webhook-authored messages do not.
+                let can_mention = channel.guild_id.is_some()
+                    && reply_author_can_mention(&record.message, env.ctx.me.id);
+                let default = can_mention
                     && reply_preference(env.ctx, channel_id, *message_id)
                         .default_mention()
                         .unwrap_or(true);
                 self.draft(channel_id).reply = Some(ReplyTo {
                     message_id: *message_id,
+                    can_mention,
                     mention: default,
                 });
                 if default && !*mention {
@@ -490,8 +646,14 @@ impl Composers {
                 }) = *confirm
                 {
                     *confirm = None;
+                    let available = reply_can_mention(env.ctx, channel_id, message_id);
                     if let Some(reply) = self.reply_to(channel_id, message_id) {
-                        reply.mention = mention;
+                        if available && reply.can_mention {
+                            reply.mention = mention;
+                        } else {
+                            reply.can_mention = false;
+                            reply.mention = false;
+                        }
                     }
                 }
             }
@@ -523,20 +685,7 @@ impl Composers {
                 {
                     return;
                 }
-                let last = env
-                    .ctx
-                    .messages
-                    .by_channel
-                    .get(&channel_id)
-                    .and_then(|messages| {
-                        messages
-                            .items
-                            .keys()
-                            .rev()
-                            .find(|id| editable(env.ctx, channel_id, **id).is_some())
-                            .copied()
-                    });
-                if let Some(message_id) = last {
+                if let Some((message_id, _)) = latest_editable(env.ctx, channel_id) {
                     self.start_edit(channel_id, message_id, env);
                 }
             }
@@ -636,6 +785,15 @@ impl Composers {
         ctx: &ChatCtx<'_>,
         confirm: &mut Option<Confirm>,
     ) {
+        let Some(message_id) = self
+            .by_channel
+            .get(&channel_id)
+            .and_then(|draft| draft.reply.as_ref())
+            .map(|reply| reply.message_id)
+        else {
+            return;
+        };
+        let available = reply_can_mention(ctx, channel_id, message_id);
         let Some(reply) = self
             .by_channel
             .get_mut(&channel_id)
@@ -643,7 +801,17 @@ impl Composers {
         else {
             return;
         };
-        let message_id = reply.message_id;
+        if !available || !reply.can_mention {
+            reply.can_mention = false;
+            reply.mention = false;
+            if matches!(
+                *confirm,
+                Some(Confirm::ReplyMention { channel_id: pending, .. }) if pending == channel_id
+            ) {
+                *confirm = None;
+            }
+            return;
+        }
         let mention = !reply.mention;
         if reply_preference(ctx, channel_id, message_id).warns_against(mention) {
             *confirm = Some(Confirm::ReplyMention {
@@ -697,6 +865,9 @@ impl Composers {
             text.clone_into(current);
         }
         *current_cursor = clamp_boundary(text, cursor);
+        if changed && let Some(edit) = &mut draft.edit {
+            edit.literal = false;
+        }
 
         if changed && !editing {
             match decision {
@@ -861,6 +1032,7 @@ impl Composers {
         let content = content.to_owned();
         self.close_autocomplete(Some(channel_id));
         self.draft(channel_id).edit = Some(EditState {
+            literal: false,
             message_id,
             cursor: content.len(),
             text: content,
@@ -963,6 +1135,22 @@ impl Composers {
         self.close_autocomplete(Some(channel_id));
     }
 
+    /// Clear submitted text and ignore the editor's stale cursor echo, also for a no-op correction.
+    fn finish_text_send(&mut self, channel_id: Snowflake, effects: &mut Effects<'_>) {
+        let draft = self.draft(channel_id);
+        let sent = (std::mem::take(&mut draft.text), draft.cursor);
+        draft.mentions.clear();
+        draft.cursor = 0;
+        draft.reply = None;
+        draft.sticker = None;
+        if !sent.0.trim().is_empty() {
+            self.sent_echo.insert(channel_id, sent);
+        }
+        self.typing.sent();
+        self.close_autocomplete(Some(channel_id));
+        self.schedule_save(effects);
+    }
+
     /// Escape in the composer: the inline edit, then the pending sticker, then the
     /// attachments, then the reply (spec §3.2).
     fn escape(&mut self, channel_id: Snowflake) {
@@ -997,6 +1185,10 @@ impl Composers {
         let Some(channel) = ctx.channels.by_id.get(&channel_id) else {
             return;
         };
+        if let Some(reply) = self.by_channel.get_mut(&channel_id)
+            .and_then(|draft| draft.reply.as_mut()) {
+            reply.recheck_known_target(ctx, channel_id);
+        }
         let Some(draft) = self.by_channel.get(&channel_id) else {
             return;
         };
@@ -1009,6 +1201,7 @@ impl Composers {
         if !bypass && self.slowmode.get(&channel_id).is_some_and(|left| *left > 0) {
             return;
         }
+
         let rules = env.rules(channel_id);
 
         // `+:name:` reacts to the reply target or the last message instead.
@@ -1116,18 +1309,7 @@ impl Composers {
             ..PendingPreview::default()
         };
         self.outbox.push((channel_id, request, preview));
-        let draft = self.draft(channel_id);
-        let sent = (std::mem::take(&mut draft.text), draft.cursor);
-        draft.mentions.clear();
-        draft.cursor = 0;
-        draft.reply = None;
-        draft.sticker = None;
-        if !sent.0.trim().is_empty() {
-            self.sent_echo.insert(channel_id, sent);
-        }
-        self.typing.sent();
-        self.close_autocomplete(Some(channel_id));
-        self.schedule_save(effects);
+        self.finish_text_send(channel_id, effects);
         let rate = channel.rate_limit_per_user.unwrap_or(0);
         if rate > 0 && !bypass {
             self.set_slowmode(channel_id, rate, effects);
@@ -1164,7 +1346,11 @@ impl Composers {
         let reply = self
             .by_channel
             .get_mut(&channel_id)
-            .and_then(|draft| draft.reply.take());
+            .and_then(|draft| draft.reply.take())
+            .map(|mut reply| {
+                reply.recheck_known_target(ctx, channel_id);
+                reply
+            });
         let preview = PendingPreview {
             poll: Some(Box::new(polls::pending_poll(
                 &poll,
@@ -1220,6 +1406,9 @@ impl Composers {
             return false;
         };
         let limits = resolve_limits(ctx.session, ctx.guilds, ctx.channels, Some(channel_id));
+        if let Some(reply) = draft.reply.as_mut() {
+            reply.recheck_known_target(ctx, channel_id);
+        }
         let edit = draft.edit.take();
         let wire = wire_with(draft, rules);
         if wire.length_utf16 > limits.max_message_length as usize {
@@ -1313,6 +1502,7 @@ impl Composers {
             nonce: Some(nonce.clone()),
             call: None,
             poll: None,
+            webhook_id: None,
         };
         let total = files.iter().map(|file| file.size).sum();
         self.started.push(StartedUpload {
@@ -1415,6 +1605,7 @@ impl Composers {
             nonce: Some(nonce.clone()),
             call: None,
             poll: None,
+            webhook_id: None,
         };
         self.started.push(StartedUpload {
             job: UploadJob {
@@ -1573,6 +1764,16 @@ fn voice_duration(seconds: f64) -> u32 {
     whole.max(1)
 }
 
+fn latest_editable<'a>(ctx: &'a ChatCtx<'_>, channel: Snowflake) -> Option<(Snowflake, &'a str)> {
+    ctx.messages
+        .by_channel
+        .get(&channel)?
+        .items
+        .keys()
+        .rev()
+        .find_map(|&id| editable(ctx, channel, id).map(|content| (id, content)))
+}
+
 /// The content of `message_id` in `channel_id` when the user may edit it: their own, sent
 /// (not pending or failed), a plain message or a reply without a poll.
 fn editable<'a>(
@@ -1589,11 +1790,29 @@ fn editable<'a>(
     let ok = record.state == MessageState::Sent
         && record.message.author.id == ctx.me.id
         && record.message.poll.is_none()
+        && record.message.message_snapshots.is_empty()
         && matches!(
             record.message.r#type,
             MessageType::Default | MessageType::Reply
         );
     ok.then_some(record.message.content.as_str())
+}
+
+/// An ordinary bot's author remains mentionable; a webhook or the current user does not.
+fn reply_author_can_mention(message: &Message, me: Snowflake) -> bool {
+    message.author.id != me && message.webhook_id.is_none()
+}
+
+/// Eligibility for a new reply or when answering a mention control.
+fn reply_can_mention(ctx: &ChatCtx<'_>, channel_id: Snowflake, message_id: Snowflake) -> bool {
+    let Some(channel) = ctx.channels.by_id.get(&channel_id) else { return false; };
+    if channel.guild_id.is_none() { return false; }
+    ctx.messages
+        .by_channel
+        .get(&channel_id)
+        .and_then(|messages| messages.items.get(&message_id))
+        .filter(|record| record.state == MessageState::Sent)
+        .is_some_and(|record| reply_author_can_mention(&record.message, ctx.me.id))
 }
 
 /// What a message's author prefers for replies: their choice for the guild, else for their
@@ -1770,4 +1989,66 @@ fn adjust_spans(mentions: &mut Vec<MentionSpan>, old: &str, new: &str) {
             false
         }
     });
+}
+
+#[cfg(test)]
+mod sed_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_optional_delimiter_escapes_and_outer_line_breaks() {
+        for text in ["s/a/b", "  s/a/b/\r\n", "\u{feff}s/a/b\n"] {
+            assert_eq!(
+                apply_sed_command("a A a", &parse_sed_command(text).unwrap()),
+                "b A a"
+            );
+        }
+        let escaped = parse_sed_command(r"s/a\/b/c\\d\/e/g").unwrap();
+        assert_eq!(apply_sed_command("a/b a/b", &escaped), r"c\d/e c\d/e");
+        assert_eq!(
+            apply_sed_command("ab", &parse_sed_command("s/a/").unwrap()),
+            "b"
+        );
+    }
+
+    #[test]
+    fn preserves_internal_line_breaks_and_js_trimming() {
+        let command = parse_sed_command("s/old\nline/new\r\nline/g\r\n").unwrap();
+        assert_eq!(apply_sed_command("old\nline old\nline", &command), "new\r\nline new\r\nline");
+        let command = parse_sed_command("s/a/b\u{2028}c").unwrap();
+        assert_eq!(apply_sed_command("a", &command), "b\u{2028}c");
+        let command = parse_sed_command("\u{feff}\u{2029}s/a/b ").unwrap();
+        assert_eq!(apply_sed_command("a", &command), "b ");
+    }
+
+    #[test]
+    fn substitution_is_literal_and_global_is_optional() {
+        let once = parse_sed_command("s/a/&$1/").expect("valid command");
+        assert_eq!(apply_sed_command("a a", &once), "&$1 a");
+        let global = parse_sed_command("s/a/b/g").expect("valid command");
+        assert_eq!(apply_sed_command("a a", &global), "b b");
+    }
+
+    #[test]
+    fn global_expansion_respects_the_utf16_limit() {
+        let command = parse_sed_command("s/a/🙂/g").expect("valid");
+        assert!(command.fits("aa", 4));
+        assert!(!command.fits("aa", 3));
+    }
+
+    #[test]
+    fn malformed_commands_are_not_parsed() {
+        for text in [
+            "s//replacement/",
+            "s/search",
+            "\u{85}s/a/b/",
+            "s/a/b/ ",
+            "s/a/b/c/",
+            "s/search/replacement/x",
+            "s/search/replacement/gg",
+            "S/a/b/",
+        ] {
+            assert_eq!(parse_sed_command(text), None, "{text:?}");
+        }
+    }
 }

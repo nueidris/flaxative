@@ -19,6 +19,35 @@ const MEMBER_DIRS: [&str; 2] = ["crates", "apps"];
 /// Where the notices go inside the packages' licences folder.
 pub(crate) const DEST_DIR: &str = "assets";
 
+/// Explicit notices for the path-pinned vendored crates already present in third_party.
+/// Keep the original relative paths below licenses/vendored; never walk the dependency
+/// graph or copy tests, models or source files into the licences directory.
+const VENDORED_NOTICE_FILES: &[&str] = &[
+    "README.md",
+    "cosmic-text/LICENSE-APACHE",
+    "cosmic-text/LICENSE-MIT",
+    "cosmic-text/PATCHES.md",
+    "cpal/LICENSE",
+    "cpal/PATCHES.md",
+    "deep_filter/LICENSE-APACHE",
+    "deep_filter/LICENSE-MIT",
+    "deep_filter/MODEL-PROVENANCE.md",
+    "deep_filter/PATCHES.md",
+    "iced_widget/LICENSE",
+    "iced_widget/PATCHES.md",
+    "image-webp/LICENSE-APACHE",
+    "image-webp/LICENSE-MIT",
+    "image-webp/PATCHES.md",
+    "livekit/LICENSE",
+    "livekit/PATCHES.md",
+    "rusty_ffmpeg/LICENSE",
+    "rusty_ffmpeg/PATCHES.md",
+    "webrtc-sys/LICENSE",
+    "webrtc-sys/NOTICE.md",
+    "webrtc-sys/PATCHES.md",
+    "webrtc-sys/src/lazy_load_deps_for/LICENSE.txt",
+];
+
 /// One notice to ship: `source` (absolute) is copied to `dest`, relative to the licences
 /// folder (`assets/<member>/<path below assets/>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,11 +154,36 @@ fn walk(
     Ok(())
 }
 
+/// Every expected vendored licence/provenance file must exist as a regular file.
+pub(crate) fn collect_vendored(root: &Path) -> Result<Vec<Notice>> {
+    let mut notices = Vec::with_capacity(VENDORED_NOTICE_FILES.len());
+    for relative in VENDORED_NOTICE_FILES {
+        let source = root.join("third_party").join(relative);
+        let metadata = fs::symlink_metadata(&source)
+            .with_context(|| format!("read vendored notice {}", source.display()))?;
+        ensure!(metadata.file_type().is_file(), "not a regular vendored notice: {}", source.display());
+        notices.push(Notice {
+            dest: Path::new("vendored").join(relative),
+            source,
+        });
+    }
+    notices.sort_by(|a, b| a.dest.cmp(&b.dest));
+    Ok(notices)
+}
+
+/// Copies the explicit vendored licence/provenance files unchanged.
+pub(crate) fn stage_vendored(root: &Path, licenses: &Path) -> Result<usize> {
+    copy_notices(&collect_vendored(root)?, licenses)
+}
+
 /// Copies the notices of `root`'s `assets/` directories into `licenses` (the packages'
 /// licences folder); returns how many were copied.
 pub(crate) fn stage(root: &Path, licenses: &Path) -> Result<usize> {
-    let notices = collect(root)?;
-    for notice in &notices {
+    copy_notices(&collect(root)?, licenses)
+}
+
+fn copy_notices(notices: &[Notice], licenses: &Path) -> Result<usize> {
+    for notice in notices {
         let to = licenses.join(&notice.dest);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -262,6 +316,45 @@ mod tests {
                 .is_file()
         );
         assert!(!licenses.join("assets/ui/flags/a.svg").exists());
+    }
+
+    #[test]
+    fn vendored_notices_are_copied_unchanged_without_models() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let licenses = scratch.path().join("licenses");
+        let notices = collect_vendored(&root).expect("vendored notices exist");
+        assert_eq!(stage_vendored(&root, &licenses).expect("stage"), VENDORED_NOTICE_FILES.len());
+        assert_eq!(notices.len(), VENDORED_NOTICE_FILES.len());
+        for notice in notices {
+            assert_eq!(
+                fs::read(licenses.join(&notice.dest)).expect("staged bytes"),
+                fs::read(&notice.source).expect("source bytes"),
+                "{}",
+                notice.dest.display()
+            );
+        }
+        for expected in [
+            "vendored/deep_filter/LICENSE-MIT",
+            "vendored/deep_filter/LICENSE-APACHE",
+            "vendored/deep_filter/MODEL-PROVENANCE.md",
+            "vendored/deep_filter/PATCHES.md",
+            "vendored/webrtc-sys/NOTICE.md",
+            "vendored/webrtc-sys/src/lazy_load_deps_for/LICENSE.txt",
+        ] {
+            assert!(licenses.join(expected).is_file(), "{expected}");
+        }
+        assert!(!licenses.join("vendored/deep_filter/models").exists());
+    }
+
+    #[test]
+    fn a_missing_vendored_notice_fails_before_copy() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let root = scratch.path();
+        tree(root, &["third_party/README.md"]);
+        let licenses = root.join("out/licenses");
+        assert!(stage_vendored(root, &licenses).is_err());
+        assert!(!licenses.exists());
     }
 
     /// A folder of assets with no notice in it or above it fails, naming each file; a notice

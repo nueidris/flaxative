@@ -1098,6 +1098,7 @@ fn a_tab_picture_hovered_after_an_idle_clock_plays_from_frame_0() {
         })
         .collect();
     daemon.update(UiMessage::Images(flaxative_ui::images::Message::Loaded {
+        load_id: daemon.local().media.images.loading_id(&animation).expect("load in flight"),
         url: animation,
         result: Ok(Picture::Animated {
             frames: handles

@@ -156,6 +156,8 @@ impl StreamDevicePicker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicesModel {
     pub input: DevicePicker,
+    /// Explains the effective default selection while the saved microphone is missing.
+    pub input_fallback_notice: Option<String>,
     pub output: DevicePicker,
     /// "Sounds and streams output device", under the output device (#933, #1000).
     pub stream_output: StreamDevicePicker,
@@ -164,6 +166,17 @@ pub struct DevicesModel {
 /// Computes the dropdowns from the voice store.
 #[must_use]
 pub fn model(voice: &Voice, machine: &MachineVoice) -> DevicesModel {
+    let input = picker(&machine.devices.inputs, voice.input_device(machine));
+    let input_fallback_notice = (!machine.settings.input_device.is_system_default()
+        && input.selected.is_system_default())
+    .then(|| {
+        let default = input
+            .selected_option()
+            .map_or("system default", |option| option.label.as_str());
+        format!(
+            "The selected microphone is unavailable. The input selection is {default}; your saved choice is kept."
+        )
+    });
     let output = picker(&machine.devices.outputs, voice.output_device(machine));
     let mut options = vec![StreamDeviceOption {
         id: None,
@@ -174,7 +187,8 @@ pub fn model(voice: &Voice, machine: &MachineVoice) -> DevicesModel {
         label: option.label.clone(),
     }));
     DevicesModel {
-        input: picker(&machine.devices.inputs, voice.input_device(machine)),
+        input,
+        input_fallback_notice,
         output,
         stream_output: StreamDevicePicker {
             options,
@@ -215,7 +229,7 @@ pub fn view<'a>(model: &DevicesModel) -> Element<'a, Message> {
     let content = column![
         control_row(
             INPUT_DEVICE,
-            None,
+            model.input_fallback_notice.as_deref(),
             dropdown(&model.input, Message::InputDevice)
         ),
         control_row(

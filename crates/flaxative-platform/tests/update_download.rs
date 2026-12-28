@@ -36,6 +36,7 @@ fn asset_on(server: &MockServer, bytes: &[u8]) -> Asset {
         sha256: sha256(bytes),
         size: u64::try_from(bytes.len()).expect("size"),
         kind: AssetKind::AppImage,
+        velopack: None,
     }
 }
 

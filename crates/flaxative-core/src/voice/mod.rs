@@ -65,16 +65,15 @@ pub use port::{
     CaptureSources, CaptureTarget, Chime, ClipRef, ClipTag, CodecCap, Degradation, Denoise,
     DenoiseStatus, DeviceId, DisconnectReason, EncodeParams, EncoderBackend, EndReason, GateLevel,
     GateThreshold, NotificationSoundPack, PlaybackSource, ShareId, SourceChoice, SourceKind,
-    TrackSource, VideoCodec,
-    VoiceCommand, VoiceEvent, WindowHints,
+    TrackSource, VideoCodec, VoiceCommand, VoiceEvent, WindowHints,
 };
 pub use settings::{
-    AudioSourceMatch, CallLayout, CameraResolution, CodecPreference, InputLevel, LinuxAudioCapture,
-    LinuxAudioCaptureChange, MAX_AUDIO_SOURCES, MAX_ENCODER_GPU_ID_BYTES, MAX_PTT_KEY_BYTES,
-    MAX_SOUNDBOARD_VOLUME, MAX_VAD_THRESHOLD, NoiseSuppressionBackend, PipCorner,
-    ScreenShareAudioSourceMode, ScreenShareContentHint, ScreenShareEncoderMode,
-    ScreenShareScalabilityMode, ScreenshareResolution, StoredValue, StreamingMode,
-    VIDEO_FRAME_RATE_MAX, VIDEO_FRAME_RATE_MIN, VideoSettings, VoiceProcessingMode,
+    AudioSourceMatch, CallLayout, CameraResolution, CodecPreference, DeviceShareAudioMode,
+    InputLevel, LinuxAudioCapture, LinuxAudioCaptureChange, MAX_AUDIO_SOURCES,
+    MAX_ENCODER_GPU_ID_BYTES, MAX_PTT_KEY_BYTES, MAX_SOUNDBOARD_VOLUME, MAX_VAD_THRESHOLD,
+    NoiseSuppressionBackend, PipCorner, ScreenShareAudioSourceMode, ScreenShareContentHint,
+    ScreenShareEncoderMode, ScreenShareScalabilityMode, ScreenshareResolution, StoredValue,
+    StreamingMode, VIDEO_FRAME_RATE_MAX, VIDEO_FRAME_RATE_MIN, VideoSettings, VoiceProcessingMode,
     VoiceSettingChange, VoiceSettings, WindowShareAudioMode, capture_config, gate_threshold,
     gate_threshold_rms, mic_bitrate, stream_output_route,
 };

@@ -641,6 +641,31 @@ fn account_tier_members() {
     assert!(out.get("verification_need").is_none() && out.get("account_limited").is_none());
 }
 
+/// `USER_UPDATE` carries the account's pending deletion (official fluxer #4953); an update
+/// without one, or with `null`, still decodes.
+#[test]
+fn user_update_carries_the_pending_deletion() {
+    let frame: Envelope = serde_json::from_str(USER_UPDATE).expect("frame");
+    let pending = |value: Option<Value>| {
+        let mut d = frame.d.clone().expect("d");
+        if let Some(value) = value {
+            d["pending_deletion_at"] = value;
+        }
+        let event = GatewayEvent::from_dispatch("USER_UPDATE", d).expect("typed");
+        let GatewayEvent::UserUpdate(user) = event else {
+            panic!("USER_UPDATE is a user update");
+        };
+        user.pending_deletion_at
+    };
+    let at: fluxer_proto::Timestamp = "2026-12-30T12:00:00.000Z".parse().expect("timestamp");
+    assert_eq!(
+        pending(Some(serde_json::json!("2026-12-30T12:00:00.000Z"))),
+        Some(at)
+    );
+    assert_eq!(pending(None), None);
+    assert_eq!(pending(Some(Value::Null)), None);
+}
+
 /// #1095: the badge preview's answer reads every own badge with `hidden`; the user carries
 /// the hidden keys and the variants; a patch sends only the members set.
 #[test]

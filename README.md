@@ -25,7 +25,7 @@ Aurora is an independent, community-made Fluxer desktop client. It's for people 
 
 Aurora is built on the open-source Flaxative project. It connects to Fluxer; it isn't a new chat service, and you don't need to create a different kind of account.
 
-> **Development preview:** Our Windows x64 portable builds are being tested with friends. Public release downloads, a dedicated installer, validated Linux packages and Aurora's own automatic update channel are still being prepared. For now, use a trusted Aurora preview package and update it manually. Do not download Flaxative from the original project's releases expecting Aurora.
+> **Development preview:** The Windows x64 portable Preview 1 ZIP is available from the [Aurora release](https://github.com/nueidris/flaxative/releases/download/aurora-preview-1/Aurora-Preview-1-Windows-x64.zip). A dedicated installer, validated Linux packages and Aurora's own automatic update channel are still being prepared. Update the preview manually. Do not download Flaxative from the original project's releases expecting Aurora.
 
 ## 💖 Made for everyday use
 
@@ -43,9 +43,9 @@ Some newer or experimental Fluxer features remain in progress. For screen sharin
 
 If a maintainer sends you the Aurora Windows preview ZIP:
 
-1. Download the ZIP from the trusted Aurora maintainer or our own Releases page **when assets are published**.
+1. Download the published [Aurora-Preview-1-Windows-x64.zip](https://github.com/nueidris/flaxative/releases/download/aurora-preview-1/Aurora-Preview-1-Windows-x64.zip).
 2. Right-click the ZIP → **Extract All**. Keep the extracted files together.
-3. Open the extracted folder and double-click **Open Aurora.cmd**, if included.
+3. Open the extracted folder and double-click **Open Aurora.cmd**.
 4. In Aurora, enter `https://fluxer.com` for the public Fluxer service, or your own instance's address. Sign in with your regular Fluxer account.
 5. Pick a theme under Settings → Themes. You're ready!
 

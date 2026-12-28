@@ -238,7 +238,13 @@ pub fn file(paths: &Paths) -> PathBuf {
 #[must_use]
 pub fn load(paths: &Paths) -> LocalSettings {
     let (mut settings, complete) = match read_file::<SettingsFile>(&file(paths)) {
-        Read::Parsed(parsed) => parsed.into_settings(),
+        Read::Parsed(parsed) => {
+            // Generic reads also serve diagnostics and failed-upgrade fallback. Never
+            // rewrite a per-account file with the single-account writer.
+            let per_account = parsed.accounts.is_some() || parsed.next_account_key.is_some();
+            let (settings, complete) = parsed.into_settings();
+            (settings, complete || per_account)
+        }
         Read::Missing | Read::Invalid => (defaults(), false),
         Read::Unreadable => (defaults(), true),
     };
@@ -1237,6 +1243,9 @@ struct StatusApiFile {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct VoiceFile {
+    /// Per-file marker. Missing means linear microphone and exponential playback.
+    #[serde(default)]
+    cubic_volume_curve: bool,
     self_mute: Option<bool>,
     self_deaf: Option<bool>,
     /// User ids the listener muted for themselves, sorted.
@@ -1313,8 +1322,49 @@ struct SoundboardFile {
 }
 
 impl VoiceFile {
+    /// Migrate each file independently, preserving microphone and voice playback gain.
+    /// Entrance and soundboard controls retain their linear formulas and stored values;
+    /// the shared output slider is migrated for voice, so a linear consumer's effective
+    /// gain may change (old output 50 becomes 63). One shared slider cannot preserve
+    /// both the previous linear and exponential output gains simultaneously.
+    fn migrate_volume_curve(&mut self) {
+        use flaxative_core::voice::volumes::{
+            migrate_legacy_input_percent, migrate_legacy_volume_percent,
+        };
+
+        if self.cubic_volume_curve {
+            return;
+        }
+        let slider = |value: i64| {
+            u8::try_from(value.max(0))
+                .unwrap_or(MAX_VOLUME_PERCENT)
+                .min(MAX_VOLUME_PERCENT)
+        };
+        let migrate = |value: &mut i64| {
+            *value = i64::from(migrate_legacy_volume_percent(slider(*value)));
+        };
+        if let Some(toml::Value::Integer(percent)) = self.settings.get_mut("input_volume") {
+            *percent = i64::from(migrate_legacy_input_percent(slider(*percent)));
+        }
+        for percent in self.volumes.values_mut() {
+            migrate(percent);
+        }
+        if let Some(streams) = &mut self.stream_audio {
+            for entry in streams.entries.values_mut() {
+                if let Some(percent) = &mut entry.volume {
+                    migrate(percent);
+                }
+            }
+        }
+        if let Some(toml::Value::Integer(percent)) = self.settings.get_mut("output_volume") {
+            migrate(percent);
+        }
+        self.cubic_volume_curve = true;
+    }
+
     fn from_settings(settings: &LocalSettings) -> Self {
         Self {
+            cubic_volume_curve: true,
             self_mute: Some(settings.voice.self_mute),
             self_deaf: Some(settings.voice.self_deaf),
             settings: voice_settings_to_file(&settings.voice_settings),
@@ -1331,6 +1381,7 @@ impl VoiceFile {
     /// `[voice.settings]`, none of the account's tables.
     fn from_machine(machine: &MachineSettings) -> Self {
         Self {
+            cubic_volume_curve: true,
             self_mute: Some(machine.voice.self_mute),
             self_deaf: Some(machine.voice.self_deaf),
             settings: voice_settings_to_file(&machine.voice_settings),
@@ -1358,6 +1409,7 @@ impl VoiceFile {
         let mut local_mutes: Vec<u64> = volumes.local_mutes.iter().map(|user| user.0).collect();
         local_mutes.sort_unstable();
         Self {
+            cubic_volume_curve: true,
             self_mute: None,
             self_deaf: None,
             local_mutes: local_mutes.iter().map(u64::to_string).collect(),
@@ -1413,7 +1465,8 @@ impl VoiceFile {
     }
 
     /// The account's half of `[voice]`: what [`Self::from_account`] writes.
-    fn account_local(&self, instance_url: Url) -> AccountLocal {
+    fn account_local(mut self, instance_url: Url) -> AccountLocal {
+        self.migrate_volume_curve();
         let mut local = AccountLocal::new(instance_url);
         *local.participant_volumes = self.participant_volumes();
         *local.soundboard = self.soundboard();
@@ -1652,7 +1705,8 @@ impl SettingsFile {
 
     /// The settings, and whether the file had both generated values (if not, the caller
     /// writes the result back so they stay the same from now on).
-    fn into_settings(self) -> (LocalSettings, bool) {
+    fn into_settings(mut self) -> (LocalSettings, bool) {
+        self.voice.migrate_volume_curve();
         let installation_id = self
             .installation_id
             .as_deref()
@@ -2234,8 +2288,8 @@ pub(crate) enum MachineRead {
 
 /// The machine's half and the account list from `settings.toml` (see [`MachineRead`]). An
 /// invalid file is set aside as [`load`] does. As [`load`], generated values (installation
-/// id, status token) are written back at once.
-pub(crate) fn load_machine(paths: &Paths) -> MachineRead {
+/// id, status token) and migrated voice sliders are written back only by the instance owner.
+pub(crate) fn load_machine(paths: &Paths, exclusive: bool) -> MachineRead {
     let mut parsed = match read_file::<SettingsFile>(&file(paths)) {
         Read::Parsed(parsed) => parsed,
         Read::Missing | Read::Invalid => return MachineRead::NotLayout,
@@ -2245,9 +2299,14 @@ pub(crate) fn load_machine(paths: &Paths) -> MachineRead {
         return MachineRead::NotLayout;
     };
     let removed = parsed.take_removed();
+    let needs_volume_migration = !parsed.voice.cubic_volume_curve;
     let (settings, complete) = parsed.into_settings();
     let (mut machine, _) = settings.split();
-    if !complete && let Err(error) = save_machine(paths, &machine, &accounts, &removed) {
+    // The layout-aware writer preserves the account list. Only the instance owner
+    // persists the migration or generated values; other readers use them in memory.
+    if exclusive && (!complete || needs_volume_migration)
+        && let Err(error) = save_machine(paths, &machine, &accounts, &removed)
+    {
         tracing::warn!(%error, "cannot write the settings file");
     }
     machine.utc_offset_minutes = i16::try_from(local_utc_offset_minutes()).unwrap_or(0);
@@ -2304,6 +2363,8 @@ pub(crate) fn save_machine(
 pub(crate) struct AccountRead {
     /// The account's half, on the instance given to [`read_account`].
     pub(crate) local: AccountLocal,
+    /// Persist migrated listener preferences on the normal guarded account rewrite.
+    pub(crate) volume_curve_stale: bool,
     /// The `[account]` table: who the folder belongs to (review of #1278, F1). `None` in a
     /// file written before it was kept, in a missing file and in one that cannot be read.
     pub(crate) identity: Option<AccountIdentity>,
@@ -2331,6 +2392,11 @@ pub(crate) fn read_account(path: &Path, instance_url: Url) -> AccountRead {
                 .and_then(toml::Value::as_integer)
                 .and_then(|secs| u64::try_from(secs).ok());
             AccountRead {
+                volume_curve_stale: !parsed.voice.cubic_volume_curve
+                    && (!parsed.voice.volumes.is_empty()
+                        || parsed.voice.stream_audio.as_ref().is_some_and(|streams| {
+                            streams.entries.values().any(|entry| entry.volume.is_some())
+                        })),
                 local: parsed.into_local(instance_url),
                 identity,
                 unreadable: false,
@@ -2339,6 +2405,7 @@ pub(crate) fn read_account(path: &Path, instance_url: Url) -> AccountRead {
         }
         read => AccountRead {
             local: AccountLocal::new(instance_url),
+            volume_curve_stale: false,
             identity: None,
             unreadable: matches!(read, Read::Unreadable),
             changed_at: None,
@@ -2613,5 +2680,60 @@ fn accounts_from_file(
         front,
         next_key,
         last_instance: None,
+    }
+}
+
+#[cfg(test)]
+mod volume_curve_migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_input_and_playback_once_and_preserves_linear_entrance() {
+        let mut voice = VoiceFile {
+            settings: BTreeMap::from([
+                ("input_volume".to_owned(), toml::Value::Integer(50)),
+                ("output_volume".to_owned(), toml::Value::Integer(50)),
+            ]),
+            volumes: BTreeMap::from([
+                ("1".to_owned(), 50),
+                ("2".to_owned(), 0),
+                ("3".to_owned(), 150),
+            ]),
+            entrance: EntranceFile {
+                volumes: BTreeMap::from([("1".to_owned(), 50)]),
+                ..EntranceFile::default()
+            },
+            stream_audio: Some(StreamAudioFile {
+                entries: BTreeMap::from([(
+                    "stream".to_owned(),
+                    StreamAudioEntryFile {
+                        volume: Some(50),
+                        ..StreamAudioEntryFile::default()
+                    },
+                )]),
+                ..StreamAudioFile::default()
+            }),
+            ..VoiceFile::default()
+        };
+
+        voice.migrate_volume_curve();
+        assert_eq!(voice.settings["input_volume"], toml::Value::Integer(79));
+        assert_eq!(voice.settings["output_volume"], toml::Value::Integer(63));
+        assert_eq!(voice.volumes["1"], 63);
+        assert_eq!(voice.volumes["2"], 0);
+        assert_eq!(voice.volumes["3"], 150);
+        assert_eq!(voice.entrance.volumes["1"], 50);
+        assert_eq!(
+            voice.stream_audio.as_ref().unwrap().entries["stream"].volume,
+            Some(63)
+        );
+
+        let encoded = toml::to_string(&voice).expect("encode");
+        let mut voice: VoiceFile = toml::from_str(&encoded).expect("decode");
+        assert!(voice.cubic_volume_curve);
+        voice.migrate_volume_curve();
+        assert_eq!(voice.settings["input_volume"], toml::Value::Integer(79));
+        assert_eq!(voice.volumes["1"], 63);
+        assert_eq!(voice.settings["output_volume"], toml::Value::Integer(63));
     }
 }

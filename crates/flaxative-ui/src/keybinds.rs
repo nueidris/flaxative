@@ -817,9 +817,14 @@ pub fn split_focused_channel(app: &App) -> Option<(u64, fluxer_proto::Snowflake)
     if settings.desktop_tabs.split_focus != flaxative_core::desktop_tabs::DesktopTabSide::Right {
         return None;
     }
-    let split = settings.desktop_tabs.split?;
+    let split = settings.desktop_tabs.shown_split()?;
+    let left = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == split.left)?;
     let tab = settings.desktop_tabs.tabs.iter().find(|tab| tab.id == split.right)?;
-    (app.machine.front == Some(tab.account)).then_some((tab.id, tab.channel))
+    (app.machine.front == Some(tab.account) && app.ui.selected_channel == Some(left.channel)
+        && app.channels.by_id.get(&tab.channel).is_some_and(|channel|
+            flaxative_core::selectors::sidebar::can_view(app, channel)
+                && flaxative_core::desktop_tabs::conversation_channel(channel.r#type)))
+        .then_some((tab.id, tab.channel))
 }
 
 /// Ctrl+Shift+U ("Upload a file"): the file picker of the composer in use (the thread side

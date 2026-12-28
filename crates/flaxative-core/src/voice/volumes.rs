@@ -13,10 +13,42 @@ pub const MAX_VOLUME_PERCENT: u8 = 200;
 /// The volume of a user nothing was chosen for, in percent.
 pub const DEFAULT_VOLUME_PERCENT: u8 = 100;
 
-/// Gain at [`MAX_VOLUME_PERCENT`] on the curve.
-const MAX_GAIN: f32 = 4.0;
-/// Exponent of the quiet half of the curve: 0 % sits 1.2 decades below unity.
-const QUIET_RANGE_EXPONENT: f32 = 1.2;
+// Share the pure slider math without linking the device and DSP backends into core.
+#[path = "../../../flaxative-audio/src/gain.rs"]
+mod gain;
+
+/// Inverse of the voice slider, rounded to a whole percentage.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "gain is finite and bounded by the legacy sliders"
+)]
+fn slider_for_gain(gain: f64) -> u8 {
+    let fraction = if gain <= 1.0 {
+        gain.cbrt()
+    } else {
+        1.0 + gain.log(f64::from(gain::MAX_GAIN))
+    };
+    (100.0 * fraction).round() as u8
+}
+
+/// Old microphone settings were linear on both sides of unity.
+#[must_use]
+pub fn migrate_legacy_input_percent(percent: u8) -> u8 {
+    slider_for_gain(f64::from(percent.min(MAX_VOLUME_PERCENT)) / 100.0)
+}
+
+/// Converts a percentage stored with the legacy quiet-side curve to the nearest percentage
+/// on the cubic curve with the same playback gain. Values at or above unity and explicit
+/// silence already have the same meaning on both curves.
+#[must_use]
+pub fn migrate_legacy_volume_percent(percent: u8) -> u8 {
+    if percent == 0 || percent >= DEFAULT_VOLUME_PERCENT {
+        return percent.min(MAX_VOLUME_PERCENT);
+    }
+    let old_gain = 10_f64.powf((f64::from(percent) - 100.0) / 100.0 * 1.2);
+    slider_for_gain(old_gain)
+}
 
 /// How loud the user wants to hear each other user, and whom they do not want to hear.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -73,25 +105,10 @@ impl ParticipantVolumes {
     }
 }
 
-/// The gain of one volume slider (the original's `boostedVoiceVolumePercentToTrackVolume`,
-/// facts §3):
-///
-/// - up to 100 %: `10^(((p - 100) / 100) * 1.2)`, so 50 % is `10^-0.6`;
-/// - above 100 %: `4^((p - 100) / 100)`, so 150 % is 2 and 200 % (and anything beyond) is 4;
-/// - exactly 0 % is silence.
-///
-/// `flaxative-audio` has the same curve for its own use; this crate does not depend on it.
+/// The same curve that the audio chain applies to the microphone.
 #[must_use]
 pub fn volume_gain(percent: u8) -> f32 {
-    let percent = f32::from(percent.min(MAX_VOLUME_PERCENT));
-    let unity = f32::from(DEFAULT_VOLUME_PERCENT);
-    if percent == 0.0 {
-        0.0
-    } else if percent <= unity {
-        10_f32.powf((percent - unity) / unity * QUIET_RANGE_EXPONENT)
-    } else {
-        MAX_GAIN.powf((percent - unity) / (f32::from(MAX_VOLUME_PERCENT) - unity))
-    }
+    gain::percent(f32::from(percent))
 }
 
 /// The playback gain of a remote user: the curve of their volume times the output volume.
@@ -119,6 +136,17 @@ mod tests {
     }
 
     #[test]
+    fn linear_microphone_migration_preserves_the_old_gain() {
+        for (old, new) in [(0, 0), (50, 79), (100, 100), (200, 150), (255, 150)] {
+            assert_eq!(migrate_legacy_input_percent(old), new);
+        }
+        for old in 0..=MAX_VOLUME_PERCENT {
+            let gain = volume_gain(migrate_legacy_input_percent(old));
+            assert!((gain - f32::from(old) / 100.0).abs() < 0.016, "{old}");
+        }
+    }
+
+    #[test]
     fn curve_is_monotonic_and_continuous_at_unity() {
         let mut last = -1.0;
         for percent in 0..=u8::MAX {
@@ -127,6 +155,21 @@ mod tests {
             last = gain;
         }
         assert!((volume_gain(100) - 1.0).abs() < 1e-6);
-        assert!((volume_gain(1) - 10_f32.powf(-1.188)).abs() < 1e-4);
+        assert!((volume_gain(50) - 0.125).abs() < 1e-6);
+        assert!((volume_gain(150) - 2.0).abs() < 1e-6);
+        assert!((volume_gain(200) - 4.0).abs() < 1e-6);
+        assert_eq!(migrate_legacy_volume_percent(50), 63);
+        assert_eq!(migrate_legacy_volume_percent(0), 0);
+        assert_eq!(migrate_legacy_volume_percent(100), 100);
+        assert_eq!(migrate_legacy_volume_percent(150), 150);
+        for percent in 1..100 {
+            let migrated = migrate_legacy_volume_percent(percent);
+            let old_gain = 10_f64.powf((f64::from(percent) - 100.0) / 100.0 * 1.2);
+            let new_gain = f64::from(volume_gain(migrated));
+            assert!(
+                (new_gain - old_gain).abs() < 0.025,
+                "{percent} -> {migrated}"
+            );
+        }
     }
 }

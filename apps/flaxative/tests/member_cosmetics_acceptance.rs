@@ -536,15 +536,15 @@ impl Window {
     /// The task `Images::request_restricted` returned, run here: its answer goes back to
     /// `Images::update`.
     async fn load(&mut self, url: Url, kind: RestrictedKind) {
-        if self.images.picture(&url).is_some() {
+        let Some(load_id) = self.images.loading_id(&url) else {
             return;
-        }
+        };
         let result = match self.loader.load_restricted(url.clone(), kind).await {
             Ok(RestrictedBytes::Image(image)) => Ok(Picture::from_loaded(image)),
             Ok(RestrictedBytes::Font(_)) => Err(ImageError("a font for a banner".to_owned())),
             Err(error) => Err(error),
         };
-        self.images.update(ImageMessage::Loaded { url, result });
+        self.images.update(ImageMessage::Loaded { url, load_id, result });
     }
 
     /// Opens "Edit community profile" of `guild` as its menu row does.

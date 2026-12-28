@@ -121,6 +121,113 @@ fn muted_dm_row_still_opens() {
     assert_eq!(hits, vec![Message::SelectChannel(DM_ADA)]);
 }
 
+#[test]
+fn bot_dm_row_reopens_the_conversation_covered_by_friends() {
+    let mut app = app();
+    let mut local = Local::default();
+    let channel = Snowflake(1_554_246_065_299_914_805);
+    let ready: serde_json::Value = serde_json::from_str(common::TEXTCHAT_READY).expect("READY");
+    let bot = ready["d"]["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|user| user["bot"] == true)
+        .expect("bot recipient");
+    let create = fluxer_proto::GatewayEvent::from_dispatch(
+        "CHANNEL_CREATE",
+        serde_json::json!({
+            "id": channel.to_string(), "type": 1, "recipients": [bot], "last_message_id": null,
+        }),
+    )
+    .expect("bot DM");
+    app.apply(CoreEvent::Gateway(create));
+    assert!(
+        matches!(dm_welcome(&app, channel), Some(flaxative_core::selectors::DmWelcome::Dm {
+        bot: true, friend_buttons, ..
+    }) if friend_buttons.is_empty())
+    );
+    user(&mut app, UserAction::SelectChannel(channel));
+    for action in main::update(
+        &mut local,
+        Message::Friends(main::friends::Message::Open),
+        &app,
+    ) {
+        user(&mut app, action);
+    }
+    local.account.friends.sync(&app);
+    assert!(main::friends::shown(&app, &local.account.friends));
+
+    let row = dms::rows(&app)
+        .into_iter()
+        .find(|row| row.channel_id == channel)
+        .expect("listed DM");
+    let mut harness = Harness::new();
+    let hits = {
+        let mut frame = harness
+            .frame(container(dms::row_view(&row, false, true, &local.media, None)).width(240.0));
+        harness.click(&mut frame, Point::new(80.0, 21.0), mouse::Button::Left)
+    };
+    assert_eq!(hits, [Message::SelectChannel(channel)]);
+    let actions = main::update(&mut local, hits[0].clone(), &app);
+    assert!(matches!(actions.as_slice(), [UserAction::SelectChannel(id)] if *id == channel));
+    for action in actions {
+        user(&mut app, action);
+    }
+    local.account.friends.sync(&app);
+    assert!(!main::friends::shown(&app, &local.account.friends));
+    assert_eq!(
+        dms::header_model(&app).expect("open DM").channel_id,
+        channel
+    );
+}
+
+#[test]
+fn friends_cover_expires_when_switching_from_a_dm_to_a_group() {
+    let mut app = app();
+    let mut local = Local::default();
+    user(&mut app, UserAction::SelectChannel(DM_ADA));
+    for action in main::update(
+        &mut local,
+        Message::Friends(main::friends::Message::Open),
+        &app,
+    ) {
+        user(&mut app, action);
+    }
+    assert!(main::friends::shown(&app, &local.account.friends));
+    for channel in [GROUP, DM_ADA] {
+        user(&mut app, UserAction::SelectChannel(channel));
+        local.account.friends.sync(&app);
+        assert!(!main::friends::shown(&app, &local.account.friends));
+    }
+}
+
+#[test]
+fn friends_cover_expires_on_guild_navigation_and_explicit_friends_still_opens() {
+    let mut app = app();
+    let mut local = Local::default();
+    user(&mut app, UserAction::SelectChannel(DM_ADA));
+    for action in main::update(&mut local, Message::Friends(main::friends::Message::Open), &app) {
+        user(&mut app, action);
+    }
+    assert!(main::friends::shown(&app, &local.account.friends));
+    for guild in [Some(GUILD), None] {
+        for action in main::update(&mut local, Message::SelectGuild(guild), &app) {
+            user(&mut app, action);
+        }
+        local.account.friends.sync(&app);
+        assert!(!main::friends::shown(&app, &local.account.friends));
+    }
+    assert_eq!(app.ui.selected_channel, Some(DM_ADA));
+    for action in main::update(&mut local, Message::SelectGuild(Some(GUILD)), &app) {
+        user(&mut app, action);
+    }
+    for action in main::update(&mut local, Message::Friends(main::friends::Message::Open), &app) {
+        user(&mut app, action);
+    }
+    local.account.friends.sync(&app);
+    assert!(main::friends::shown(&app, &local.account.friends));
+}
+
 /// Escape closes "Select friends" (#383).
 #[test]
 fn escape_closes_the_friend_picker() {

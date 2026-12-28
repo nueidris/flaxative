@@ -2,7 +2,7 @@
 //! distribution (Foundation spec §8), with the pinned LGPL FFmpeg (`tools/ffmpeg`, fetched by
 //! [`crate::ffmpeg`]) and its licence notices.
 //!
-//! - `linux` → `dist/Flaxative-<version>-linux-x86_64.AppImage`: the binary, the desktop
+//! - `linux` → `dist/Aurora-<version>-linux-x86_64.AppImage`: the binary, the desktop
 //!   entry, the icon and `AppRun` from `packaging/linux`, the FFmpeg libraries under
 //!   `usr/lib/flaxative/` (with their soname links; each has `RUNPATH=$ORIGIN`) and the
 //!   licences under `usr/share/doc/flaxative/licenses/{ffmpeg,dav1d}/` (with those of the
@@ -20,8 +20,8 @@
 //!   `apps/flaxative/build.rs`), the FFmpeg DLLs next to it and `licenses/…` (the LGPL lets a
 //!   user replace the FFmpeg libraries, which needs them as separate DLLs, so they cannot be
 //!   folded into the exe). The exe is smoke-run from there (`--debug-info`), then the pinned
-//!   `vpk` packs the folder and `dist/` gets `Flaxative-<version>-win-x64-Setup.exe`, the full
-//!   `Flaxative-<pack version>-nightly-full.nupkg` and `releases.nightly.json`, checked by
+//!   `vpk` packs the folder and `dist/` gets `Aurora-<version>-win-x64-Setup.exe`, the full
+//!   `AuroraFluxer-<pack version>-nightly-full.nupkg` and `releases.nightly.json`, checked by
 //!   [`velopack::check_output`]. Velopack's portable zip is deleted: there is no portable
 //!   package. Needs the .NET 8 SDK (`vpk` is a .NET tool) and a release `--version`.
 //!
@@ -125,7 +125,7 @@ impl Channel {
 /// its own ids, file names, AppDir and desktop file, so it installs beside the daily build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Variant {
-    /// Flaxative (the default).
+    /// Aurora (the default).
     #[default]
     Standard,
     /// Aurora Preview.
@@ -138,7 +138,7 @@ impl Variant {
     pub fn pack_id(self) -> &'static str {
         match self {
             Self::Standard => velopack::PACK_ID,
-            Self::Preview => "FlaxativePreview",
+            Self::Preview => "AuroraFluxerPreview",
         }
     }
 
@@ -156,7 +156,7 @@ impl Variant {
     pub fn shortcut_aumid(self) -> &'static str {
         match self {
             Self::Standard => velopack::SHORTCUT_AUMID,
-            Self::Preview => "Forked.FlaxativePreview",
+            Self::Preview => "AuroraContributors.AuroraFluxerPreview",
         }
     }
 
@@ -173,10 +173,9 @@ impl Variant {
     /// The first part of the package file names and of the AppDir.
     fn file_prefix(self) -> &'static str {
         match self {
-            // Keep the asset prefix until the release workflows and updater manifest contract
-            // are migrated together; these names are consumed by CI and existing feeds.
-            Self::Standard => "Flaxative",
-            Self::Preview => "Flaxative-Preview",
+            // `fluxer_proto::update` accepts an Aurora installer only under these names.
+            Self::Standard => "Aurora",
+            Self::Preview => "Aurora-Preview",
         }
     }
 
@@ -269,6 +268,7 @@ pub fn run(
     }
     // An asset folder without its licence file fails here, not after the build (#1529).
     notices::collect(root)?;
+    notices::collect_vendored(root)?;
 
     let lock = ffmpeg::read_lock(root)?;
     let ffmpeg_dir = ffmpeg::fetch(root, target)?;
@@ -816,6 +816,8 @@ pub(crate) fn stage_licenses(
     onnxruntime::stage_licenses(root, dest)?;
     let assets = notices::stage(root, dest)?;
     eprintln!("==> xtask package: {assets} licence and provenance files of the bundled assets");
+    let vendored = notices::stage_vendored(root, dest)?;
+    eprintln!("==> xtask package: {vendored} licence and provenance files of vendored crates");
     Ok(())
 }
 
@@ -1542,11 +1544,11 @@ mod tests {
     fn package_file_names_match_release_contract() {
         assert_eq!(
             Target::Linux.package_name(Variant::Standard, "2026.1111.0"),
-            "Flaxative-2026.1111.0-linux-x86_64.AppImage"
+            "Aurora-2026.1111.0-linux-x86_64.AppImage"
         );
         assert_eq!(
             Target::Windows.package_name(Variant::Standard, "2026.1111.0"),
-            "Flaxative-2026.1111.0-win-x64-Setup.exe"
+            "Aurora-2026.1111.0-win-x64-Setup.exe"
         );
         assert_eq!(Target::Linux.binary_name(), "flaxative");
         assert_eq!(Target::Windows.binary_name(), "flaxative.exe");
@@ -1593,20 +1595,20 @@ mod tests {
 
     #[test]
     fn sums_replace_the_package_and_keep_the_other_platform() {
-        let existing = "aa  Flaxative-1-win-x64-Setup.exe\n\
-                        bb  Flaxative-1-linux-x86_64.AppImage\n\
-                        cc  Flaxative-0-linux-x86_64.AppImage\n";
+        let existing = "aa  Aurora-1-win-x64-Setup.exe\n\
+                        bb  Aurora-1-linux-x86_64.AppImage\n\
+                        cc  Aurora-0-linux-x86_64.AppImage\n";
         let merged = merge_sums(
             existing,
-            "Flaxative-1-linux-x86_64.AppImage",
+            "Aurora-1-linux-x86_64.AppImage",
             "dd",
             // The package of version 0 was deleted from the directory.
             |file| !file.contains("-0-"),
         );
         assert_eq!(
             merged,
-            "dd  Flaxative-1-linux-x86_64.AppImage\n\
-             aa  Flaxative-1-win-x64-Setup.exe\n"
+            "dd  Aurora-1-linux-x86_64.AppImage\n\
+             aa  Aurora-1-win-x64-Setup.exe\n"
         );
     }
 
@@ -1625,22 +1627,18 @@ mod tests {
 
     #[test]
     fn fragment_kind_follows_the_target() {
-        let (_dir, appimage) =
-            fake_package("Flaxative-2026.1113.412-linux-x86_64.AppImage", b"ELF");
+        let (_dir, appimage) = fake_package("Aurora-2026.1113.412-linux-x86_64.AppImage", b"ELF");
         let linux = asset_fragment(Target::Linux, &appimage, None).expect("Linux fragment");
         assert_eq!(linux["platform"], "linux-x86_64");
         assert_eq!(linux["kind"], "appimage");
-        assert_eq!(
-            linux["name"],
-            "Flaxative-2026.1113.412-linux-x86_64.AppImage"
-        );
+        assert_eq!(linux["name"], "Aurora-2026.1113.412-linux-x86_64.AppImage");
         assert_eq!(linux["sha256"], hex(&Sha256::digest(b"ELF")));
         assert_eq!(linux["size"], 3);
         assert_eq!(linux.get("velopack"), None);
 
-        let (_dir, setup) = fake_package("Flaxative-2026.1113.412-win-x64-Setup.exe", b"MZ");
+        let (_dir, setup) = fake_package("Aurora-2026.1113.412-win-x64-Setup.exe", b"MZ");
         let package = velopack::PackageRef {
-            name: "Flaxative-2026.1113.412-nightly-full.nupkg".to_owned(),
+            name: "AuroraFluxer-2026.1113.412-nightly-full.nupkg".to_owned(),
             sha256: "ab".repeat(32),
             size: 22,
         };
@@ -1656,7 +1654,7 @@ mod tests {
         .expect("Windows fragment");
         assert_eq!(windows["platform"], "windows-x86_64");
         assert_eq!(windows["kind"], "velopack");
-        assert_eq!(windows["name"], "Flaxative-2026.1113.412-win-x64-Setup.exe");
+        assert_eq!(windows["name"], "Aurora-2026.1113.412-win-x64-Setup.exe");
 
         // Each target has exactly its own kind of extra data.
         assert!(asset_fragment(Target::Windows, &setup, None).is_err());
@@ -1679,14 +1677,14 @@ mod tests {
         // `vpk pack` output from the fixtures, through Text chat 63's `check_output`.
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/velopack");
         let dir = tempfile::tempdir().expect("scratch directory");
-        let nupkg = "Flaxative-2026.1113.412-nightly-full.nupkg";
+        let nupkg = "AuroraFluxer-2026.1113.412-nightly-full.nupkg";
         fs::copy(
             fixtures.join("releases.nightly.json"),
             dir.path().join("releases.nightly.json"),
         )
         .unwrap();
         fs::copy(fixtures.join("fake-full.nupkg"), dir.path().join(nupkg)).unwrap();
-        let setup = dir.path().join("Flaxative-2026.1113.412-win-x64-Setup.exe");
+        let setup = dir.path().join("Aurora-2026.1113.412-win-x64-Setup.exe");
         fs::write(&setup, b"MZ installer").unwrap();
         let checked =
             velopack::check_output(dir.path(), "2026.1113.412", "nightly", Variant::Standard)
@@ -1732,13 +1730,12 @@ mod tests {
 
     #[test]
     fn fragment_file_is_one_line_next_to_the_package() {
-        let (dir, appimage) = fake_package("Flaxative-1-linux-x86_64.AppImage", b"ELF");
+        let (dir, appimage) = fake_package("Aurora-1-linux-x86_64.AppImage", b"ELF");
         let fragment = asset_fragment(Target::Linux, &appimage, None).unwrap();
         let path = write_fragment(dir.path(), &appimage, &fragment).unwrap();
         assert_eq!(
             path,
-            dir.path()
-                .join("Flaxative-1-linux-x86_64.AppImage.asset.json")
+            dir.path().join("Aurora-1-linux-x86_64.AppImage.asset.json")
         );
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -1845,8 +1842,11 @@ mod tests {
             Some("Desktop,StartMenuRoot")
         );
         // Both shortcuts carry the client's AppUserModelID (#544).
-        assert_eq!(value("--aumid").as_deref(), Some("Forked.Flaxative"));
-        assert_eq!(velopack::SHORTCUT_AUMID, "Forked.Flaxative");
+        assert_eq!(
+            value("--aumid").as_deref(),
+            Some("AuroraContributors.AuroraFluxer")
+        );
+        assert_eq!(velopack::SHORTCUT_AUMID, "AuroraContributors.AuroraFluxer");
         assert_eq!(
             args.iter().filter(|arg| *arg == "--shortcuts").count(),
             1,
@@ -2018,11 +2018,11 @@ mod tests {
     fn preview_package_names_are_their_own() {
         assert_eq!(
             Target::Linux.package_name(Variant::Preview, "2026.1124.7"),
-            "Flaxative-Preview-2026.1124.7-linux-x86_64.AppImage"
+            "Aurora-Preview-2026.1124.7-linux-x86_64.AppImage"
         );
         assert_eq!(
             Target::Windows.package_name(Variant::Preview, "2026.1124.7"),
-            "Flaxative-Preview-2026.1124.7-win-x64-Setup.exe"
+            "Aurora-Preview-2026.1124.7-win-x64-Setup.exe"
         );
         assert!(Variant::Standard.features().is_empty());
         assert_eq!(Variant::Preview.features(), ["--features", "preview"]);
@@ -2050,10 +2050,7 @@ mod tests {
                 format!("'{}.lnk'", velopack::PACK_TITLE),
             ),
             ("the executable", format!("'{}'", velopack::MAIN_EXE)),
-            (
-                "the legacy Start-menu folder",
-                format!("'{}'", velopack::PACK_AUTHORS),
-            ),
+            ("the publisher", format!("'{}'", velopack::PACK_AUTHORS)),
             ("the client's scheme", "'flaxative'".to_owned()),
             ("the Electron client's scheme", "'fluxer'".to_owned()),
         ] {

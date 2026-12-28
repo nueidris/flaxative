@@ -950,8 +950,8 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
     if let Some(channel_id) =
         super::voice_chat::preview_channel(app, local.account.voice_chat_preview)
     {
-        for (_, avatar) in super::call::preview_participants(app, channel_id) {
-            add_avatar(&avatar, false);
+        for participant in super::call::preview_participants(app, channel_id) {
+            add_avatar(&participant.avatar, false);
         }
     }
     for (avatar, speaking) in super::calls::avatars(app) {
@@ -1302,10 +1302,7 @@ pub fn wanted(model: &MainModel, app: &App, local: &crate::app::Local) -> (Vec<U
 /// fallback state.
 #[must_use]
 pub fn split_right_visible(tabs: &flaxative_core::desktop_tabs::DesktopTabs) -> bool {
-    tabs.enabled
-        && tabs.split.is_some_and(|split| {
-            tabs.active == Some(split.left) && (!tabs.split_is_narrow || tabs.split_narrow_right)
-        })
+    tabs.shown_split().is_some() && (!tabs.split_is_narrow || tabs.split_narrow_right)
 }
 
 /// The media requested by one visible split-pane message list. This deliberately follows

@@ -182,11 +182,16 @@ fn differences(a: &LocalSettings, b: &LocalSettings) -> Vec<String> {
     out
 }
 
-/// `expected` as a load gives it back: the system's UTC offset instead of the stored one
-/// (`utc_offset_minutes` is never written).
+/// `expected` as a load gives it back: current UTC offset and transient split focus/layout.
+/// The tab relation is persisted; focus and narrow presentation are not.
 fn as_loaded(mut expected: LocalSettings) -> LocalSettings {
     expected.utc_offset_minutes =
         i16::try_from(settings::local_utc_offset_minutes()).expect("an offset");
+    expected.desktop_tabs.split_focus = flaxative_core::desktop_tabs::DesktopTabSide::Left;
+    expected.desktop_tabs.split_is_narrow = expected.desktop_tabs.split.is_some()
+        && expected.window.w.saturating_sub(u32::from(expected.sidebar_width)).saturating_sub(120) < 560;
+    expected.desktop_tabs.split_narrow_right = false;
+    expected.desktop_tabs.pending_new_tab = false;
     expected
 }
 
@@ -222,6 +227,7 @@ fn every_field_set_differs_from_the_defaults_and_is_already_normal() {
         "installation_id",
         "sidebar_width",
         "window",
+        "desktop_tabs",
         "notifications_enabled",
         "status_api",
         "voice",
@@ -280,6 +286,8 @@ fn every_field_set_differs_from_the_defaults_and_is_already_normal() {
         "screen_share_audio_exclude_sources",
         "window_share_audio_include_sources",
         "screen_share_audio_device_id",
+        "device_share_audio_include_sources",
+        "device_share_audio_exclude_sources",
     ] {
         assert!(voice.contains_key(name), "{name} is written");
     }
@@ -353,7 +361,7 @@ fn the_upgrade_keeps_every_setting_on_its_side() {
             .get(&AccountKey::FIRST)
             .expect("account 1")
             .clone();
-        let (machine, account) = settings.clone().split();
+        let (machine, account) = as_loaded(settings.clone()).split();
         let mut machine = machine;
         machine.utc_offset_minutes = client.machine.utc_offset_minutes;
         assert_eq!(client.machine, machine, "{name}: the machine's half");

@@ -121,6 +121,7 @@ fn every_auth_error_has_its_own_text() {
         AuthError::Network("connection refused".to_owned()),
         AuthError::SessionExpired,
         AuthError::Other("HTTP 500: boom".to_owned()),
+        AuthError::OtherInstallation,
     ] {
         let mut app = app();
         app.session.auth = Auth::LoggedOut { error: Some(error) };

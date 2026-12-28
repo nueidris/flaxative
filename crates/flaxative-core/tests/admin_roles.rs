@@ -18,7 +18,7 @@ use flaxative_core::menus::{MenuItemId, MenuItemKind};
 use flaxative_core::notif_settings::Clock;
 use flaxative_core::{ApiRequest, ApiResult, App, Auth, CoreConfig, CoreError, CoreEvent, Effect};
 use flaxative_core::{IdKind, UserAction};
-use fluxer_proto::models::{RoleCreateRequest, RolePosition, RoleUpdateRequest};
+use fluxer_proto::models::{RoleCreateRequest, RolePosition, RoleUpdateRequest, SelfAssignableRole, SelfAssignableRoleSection};
 use fluxer_proto::{
     GatewayEvent, GuildReadyData, LoginResponse, Permissions, ReadyPayload, Role, Snowflake,
     Timestamp, WellKnown,
@@ -749,6 +749,52 @@ fn locked_role_cannot_move_or_be_crossed() {
     assert_eq!(list_ids(&app), vec![BELOW, ABOVE, ACTOR, LOW2, ZERO, GUILD]);
     mv(&mut app, ABOVE, RoleMoveTarget::Below(GUILD));
     assert_eq!(list_ids(&app), vec![BELOW, ABOVE, ACTOR, LOW2, ZERO, GUILD]);
+}
+
+#[test]
+fn removing_self_assignable_role_saves_normalized_section_without_membership_changes() {
+    let mut app = Setup::owner().app();
+    app.guilds.by_id.get_mut(&GUILD).expect("guild").guild.features.push(
+        fluxer_proto::models::guild_features::SELF_ASSIGNABLE_ROLES.to_owned(),
+    );
+    // This reducer fixture models an enabled experiment with guild-specific eligibility.
+    // READY alone leaves the authenticated rollout loading; a guild feature is not enough.
+    let owner_id = app.session.user().expect("synthetic signed-in owner").id;
+    app.session.self_assignable_roles =
+        flaxative_core::SelfAssignableRolesEligibility::Enabled {
+            owner_id,
+            user_assigned: false,
+        };
+    assert!(app.session.self_assignable_roles_admin_active(true));
+    app.guilds.by_id.get_mut(&GUILD).expect("guild").guild.self_assignable_role_sections = vec![
+        SelfAssignableRoleSection {
+            id: Snowflake(1_533_500_000_000_000_020),
+            content: "Choose roles".to_owned(),
+            roles: vec![BELOW, LOW2, ZERO].into_iter().map(|id| SelfAssignableRole {
+                id, description: String::new(),
+            }).collect(),
+            max_roles: Some(3),
+            required_role_ids: Vec::new(),
+        },
+    ];
+
+    select(&mut app, BELOW);
+    assert!(act(&mut app, RoleAction::SetSelfAssignable(false)).is_empty());
+    let staged = editor(&app).self_assignable_sections.as_ref().expect("staged sections");
+    assert_eq!(staged[0].max_roles, Some(2));
+    let expected_sections = staged.to_vec();
+
+    let effects = save(&mut app);
+    let saved = effects.iter().filter_map(|effect| match effect {
+        Effect::Api { req: ApiRequest::UpdateSelfAssignableRoleSections { guild_id, request }, .. }
+            if *guild_id == GUILD => Some(request.sections.clone()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(saved, vec![expected_sections]);
+    assert!(!effects.iter().any(|effect| matches!(effect, Effect::Api { req:
+        ApiRequest::AddMemberRole { .. } | ApiRequest::RemoveMemberRole { .. }
+        | ApiRequest::AddOwnMemberRole { .. } | ApiRequest::RemoveOwnMemberRole { .. }, ..
+    })), "editing the configuration never changes a member's roles");
 }
 
 #[test]

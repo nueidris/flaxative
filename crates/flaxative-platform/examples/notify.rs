@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         body: "@Charlie look: 1 < 2 && <b>not bold</b>".to_owned(),
         channel_id: Snowflake(1_554_245_923_565_993_984),
         message_id: Snowflake(1_554_260_000_000_000_000),
+        scope: None,
         icon: None,
     })?;
     println!(

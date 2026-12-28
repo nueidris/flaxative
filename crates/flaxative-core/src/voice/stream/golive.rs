@@ -33,7 +33,9 @@
 //! - A capture device is a source like a screen (Capture card spec §3): picked in the
 //!   picker's Devices tab (or the Devices-only picker of
 //!   [`UserAction::OpenDevicePicker`]), started with `audio: None`, its sound the line
-//!   input of [`device`](crate::voice::stream::device); refused while it is the camera's.
+//!   input of [`device`](crate::voice::stream::device), or, on Linux, applications or the
+//!   system mix: a rule the capture gets once the share is live and the backend is known to
+//!   route applications ([`device_audio`]); refused while it is the camera's.
 //!
 //! The capture target and the encoding follow the stream settings ([`params`]): a settings
 //! change while live tells the capture its new target (`CaptureCommand::Update`) and the
@@ -67,8 +69,10 @@ use crate::voice::port::{
     SourceKind, TrackSource, VideoCodec, VoiceCommand, VoiceEvent,
 };
 use crate::voice::stream::audio_sources::{
-    AudioReason, AudioTarget, ShareAudio, SharedApplication, application_audio, screen_audio,
+    AudioReason, AudioTarget, ShareAudio, SharedApplication, application_audio, device_audio,
+    screen_audio,
 };
+use crate::voice::stream::device::DeviceNotice;
 use crate::voice::stream::entitlement::QualityEntitlement;
 use crate::voice::stream::params::{ShareContext, ShareProfile};
 use crate::voice::stream::state::{AudioTargets, Streams};
@@ -247,6 +251,11 @@ pub(crate) struct GoLiveLink {
     /// The shared application's sound could not be captured: the share has the whole
     /// system's sound instead.
     app_audio_failed: bool,
+    /// The rule of a device share the capture could not serve: not given again until the
+    /// choice or the source changes.
+    device_audio_failed: Option<AudioRule>,
+    /// The backend was asked whether it routes applications, for this device share.
+    device_audio_asked: bool,
     /// What the stream audio the capture was last given sends.
     audio_target: Option<AudioTarget>,
     /// The running share's capture sends no new frames (`Stalled`, until `Resumed`): the
@@ -447,14 +456,7 @@ impl Voice {
         effects: &mut Effects<'_>,
     ) {
         match action {
-            UserAction::RefreshAudioSources => {
-                if self.streams.audio_targets != AudioTargets::Loading {
-                    self.streams.audio_targets = AudioTargets::Loading;
-                    self.streams.audio_targets_timer =
-                        Some(effects.schedule(AUDIO_TARGETS_TIMEOUT));
-                    effects.push(Effect::Capture(CaptureCommand::ListAudioTargets));
-                }
-            }
+            UserAction::RefreshAudioSources => self.list_audio_targets(effects),
             UserAction::OpenScreenSharePicker { switch: false } => {
                 if self.streams.outgoing != GoLive::Idle
                     || self.stream_block(me, guilds, channels).is_err()
@@ -561,6 +563,15 @@ impl Voice {
         }
     }
 
+    /// Asks the capture backend for the audio sources, unless an answer is outstanding.
+    fn list_audio_targets(&mut self, effects: &mut Effects<'_>) {
+        if self.streams.audio_targets != AudioTargets::Loading {
+            self.streams.audio_targets = AudioTargets::Loading;
+            self.streams.audio_targets_timer = Some(effects.schedule(AUDIO_TARGETS_TIMEOUT));
+            effects.push(Effect::Capture(CaptureCommand::ListAudioTargets));
+        }
+    }
+
     /// Whether the capture backend has an in-app picker, once it has listed its sources.
     fn known_in_app_picker(&self) -> Option<bool> {
         self.streams
@@ -590,7 +601,7 @@ impl Voice {
         }
         self.streams.golive.audio_target = share_audio.as_ref().map(|audio| audio.target);
         let audio = share_audio.and_then(|audio| audio.rule);
-        // A device's sound is the line input, opened once live (Capture card spec §5.2).
+        // A device's sound comes once it is live (Capture card spec §5.2).
         self.streams.golive.with_audio = if device.is_some() {
             machine.settings.video.share_device_audio
         } else {
@@ -613,11 +624,11 @@ impl Voice {
         };
     }
 
-    /// The stream audio of a share of `source` (`None` for a device, whose sound is its
-    /// line input): an application share — a window, or the game of "Stream <game>" — sends
-    /// that application's sound by default ([`application_audio`]); a screen, or whatever
-    /// the system's picker chose outside a quick share, the screen share settings
-    /// ([`screen_audio`]).
+    /// The stream audio of a share of `source`: an application share — a window, or the game
+    /// of "Stream <game>" — sends that application's sound by default
+    /// ([`application_audio`]); a screen, or whatever the system's picker chose outside a
+    /// quick share, the screen share settings ([`screen_audio`]); a device
+    /// [`Self::routed_device_audio`].
     fn share_audio(&self, machine: &MachineVoice, source: &SourceChoice) -> Option<ShareAudio> {
         let video = &machine.settings.video;
         let failed = self.streams.golive.app_audio_failed;
@@ -626,7 +637,7 @@ impl Voice {
             ShareProfile::Settings => None,
         };
         let app = match source {
-            SourceChoice::Device(_) => return None,
+            SourceChoice::Device(_) => return self.routed_device_audio(machine),
             SourceChoice::Source(id) => {
                 let info = self
                     .streams
@@ -663,6 +674,109 @@ impl Voice {
         Some(application_audio(video, &app))
     }
 
+    /// The stream audio of a live device share ([`device_audio`]), once the backend is
+    /// known to route applications: one that cannot would send the whole system instead.
+    /// `None` while the share starts, for an audio input, and for a rule that failed.
+    fn routed_device_audio(&self, machine: &MachineVoice) -> Option<ShareAudio> {
+        if !self.device_share_is_live() || self.streams.routes_audio != Some(true) {
+            return None;
+        }
+        device_audio(&machine.settings.video)
+            .filter(|audio| audio.rule != self.streams.golive.device_audio_failed)
+    }
+
+    fn device_share_is_live(&self) -> bool {
+        matches!(
+            self.running_share(),
+            Some(GoLive::Live {
+                source: SourceChoice::Device(_),
+                ..
+            })
+        )
+    }
+
+    /// The stream audio of the running share; none when it was started without sound.
+    fn running_share_audio(
+        &self,
+        machine: &MachineVoice,
+        source: &SourceChoice,
+    ) -> Option<ShareAudio> {
+        if self.streams.golive.with_audio {
+            self.share_audio(machine, source)
+        } else {
+            None
+        }
+    }
+
+    /// Gives the running share's capture its target and stream audio, when one changed.
+    fn update_capture(
+        &mut self,
+        target: CaptureTarget,
+        share_audio: Option<&ShareAudio>,
+        effects: &mut Effects<'_>,
+    ) {
+        let audio = share_audio.and_then(|audio| audio.rule.clone());
+        if self.streams.golive.audio != audio
+            && let Some(share_audio) = share_audio
+        {
+            log_share_audio(share_audio, "changes to");
+        }
+        self.streams.golive.audio_target = share_audio.map(|audio| audio.target);
+        if self.streams.golive.target == Some(target) && self.streams.golive.audio == audio {
+            return;
+        }
+        if audio.is_some() {
+            // Both feed the share's one sound track.
+            self.close_line_input(effects);
+        }
+        self.streams.golive.target = Some(target);
+        self.streams.golive.audio.clone_from(&audio);
+        effects.push(Effect::Capture(CaptureCommand::Update { target, audio }));
+    }
+
+    /// Brings the routed sound of a live device share in line with the settings and the
+    /// backend, which is first asked whether it routes applications. Until it answers, and
+    /// when it does not, the share is silent.
+    pub(crate) fn sync_device_audio(&mut self, machine: &MachineVoice, effects: &mut Effects<'_>) {
+        if !self.device_share_is_live() || !self.streams.golive.with_audio {
+            return;
+        }
+        let Some(target) = self.streams.golive.target else {
+            return;
+        };
+        let wanted = device_audio(&machine.settings.video);
+        if self.streams.golive.device_audio_failed.as_ref()
+            != wanted.as_ref().and_then(|audio| audio.rule.as_ref())
+        {
+            self.streams.golive.device_audio_failed = None;
+        }
+        if wanted.is_some()
+            && self.streams.routes_audio.is_none()
+            && !self.streams.golive.device_audio_asked
+        {
+            self.streams.golive.device_audio_asked = true;
+            self.list_audio_targets(effects);
+        }
+        let allowed = self.streams.routes_audio == Some(true)
+            && self.streams.golive.device_audio_failed.is_none();
+        self.update_capture(target, wanted.as_ref().filter(|_| allowed), effects);
+    }
+
+    /// The routed sound of a live device share failed: the share goes on without it, as
+    /// without a line input. `false` when that is not what failed.
+    fn device_audio_lost(&mut self) -> bool {
+        if !self.device_share_is_live() || self.streams.golive.audio.is_none() {
+            return false;
+        }
+        tracing::warn!("voice: the device share's routed sound failed; it goes on without");
+        self.streams
+            .golive
+            .device_audio_failed
+            .clone_from(&self.streams.golive.audio);
+        self.streams.device.notice = Some(DeviceNotice::RoutedAudioFailed);
+        true
+    }
+
     /// "Change stream": the capture takes another source; the publication stays.
     fn switch_source(
         &mut self,
@@ -688,6 +802,14 @@ impl Voice {
         self.streams.device.preview = None;
         self.streams.device.mode = None;
         self.streams.device.no_picture = false;
+        // The capture drops the stream audio when it switches from or to a device: it is
+        // told again, also when the rule stays the same.
+        let audio_dropped = self.streams.golive.audio.is_some()
+            && (device.is_some() || self.device_share_is_live());
+        if audio_dropped {
+            self.streams.golive.target = None;
+        }
+        self.streams.golive.device_audio_failed = None;
         self.resume_share();
         if let Some(GoLive::Live {
             source: current, ..
@@ -698,7 +820,7 @@ impl Voice {
         }
         // Between a screen and a device the quality, the encoding and the sound change
         // (Capture card spec §3); between screens and windows nothing more is said.
-        if context_changed {
+        if context_changed || audio_dropped {
             self.refresh_share(machine, quality, effects);
         }
     }
@@ -843,7 +965,7 @@ impl Voice {
                 // An application share whose application's sound could not be captured
                 // takes the whole system's instead (Game activity spec §10).
                 // The backend's error is not logged here: it may name the process.
-                if self.app_audio_fallback(machine, effects) {
+                if self.app_audio_fallback(machine, effects) || self.device_audio_lost() {
                     return;
                 }
                 // As the original: a share that asked for its sound does not go on without
@@ -856,6 +978,9 @@ impl Voice {
             }
             CaptureEvent::AudioTargets(nodes) => {
                 self.streams.audio_targets_timer = None;
+                // A listing that fails later does not take a running share's sound away.
+                self.streams.routes_audio =
+                    Some(nodes.is_some() || self.streams.routes_audio == Some(true));
                 self.streams.audio_targets = nodes
                     .clone()
                     .map_or(AudioTargets::Unavailable, AudioTargets::Listed);
@@ -1282,24 +1407,8 @@ impl Voice {
         let target = self
             .share_params_context(machine, quality, Some(&source))
             .capture_target(codec);
-        let share_audio = if self.streams.golive.with_audio {
-            self.share_audio(machine, &source)
-        } else {
-            None
-        };
-        let audio_target = share_audio.as_ref().map(|audio| audio.target);
-        let audio = share_audio.as_ref().and_then(|audio| audio.rule.clone());
-        if self.streams.golive.audio != audio
-            && let Some(share_audio) = &share_audio
-        {
-            log_share_audio(share_audio, "changes to");
-        }
-        self.streams.golive.audio_target = audio_target;
-        if self.streams.golive.target != Some(target) || self.streams.golive.audio != audio {
-            self.streams.golive.target = Some(target);
-            self.streams.golive.audio.clone_from(&audio);
-            effects.push(Effect::Capture(CaptureCommand::Update { target, audio }));
-        }
+        let share_audio = self.running_share_audio(machine, &source);
+        self.update_capture(target, share_audio.as_ref(), effects);
         self.refresh_encoding(machine, quality, effects);
     }
 
@@ -1364,6 +1473,7 @@ fn log_share_audio(audio: &ShareAudio, verb: &str) {
         AudioReason::ApplicationUnknown => "a window share whose process is not known",
         AudioReason::ApplicationSoundFailed => "the application's own sound could not be captured",
         AudioReason::WindowSetting => "the stream audio menu's choice for window shares",
+        AudioReason::DeviceSetting => "the stream audio menu's choice for device shares",
     };
     tracing::info!("stream audio {verb} {target}: {why}");
 }

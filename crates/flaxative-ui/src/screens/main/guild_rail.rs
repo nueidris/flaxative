@@ -173,7 +173,7 @@ pub fn view<'a>(
         } else {
             None
         };
-        let favorites = favorites_selected && group.front;
+        let favorites = favorites_selected && group.front && group.show_favorites;
         items.push(wrap(home_item(
             &group.home,
             mark,
@@ -182,7 +182,9 @@ pub fn view<'a>(
         if grouped && (group.health == AccountHealth::Rejected || group.collapsed) {
             continue;
         }
-        items.push(wrap(favorites_item(favorites)));
+        if group.show_favorites {
+            items.push(wrap(favorites_item(favorites)));
+        }
         let dms = group.rail_dms.iter();
         items.extend(dms.map(|dm| wrap(dm_item(dm, media, group.front, images))));
         items.push(divider());

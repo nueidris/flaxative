@@ -246,6 +246,7 @@ pub fn load_every_font(app: &App, local: &mut flaxative_ui::Local) -> (Vec<Url>,
         for font in &batch {
             let bytes = bytes_for(font);
             local.media.images.update(ImageMessage::FontLoaded {
+                load_id: local.media.images.loading_id(&font.url).expect("load in flight"),
                 url: font.url.clone(),
                 result: Ok(bytes.clone()),
             });

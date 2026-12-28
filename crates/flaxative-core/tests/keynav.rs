@@ -511,6 +511,35 @@ fn slots_1_to_9() {
 }
 
 #[test]
+fn direct_private_selection_preserves_guild_history_without_visiting_old_dm() {
+    let notes = Snowflake(1_554_240_000_000_000_001);
+    for (target, previous_dm) in [(DM, GROUP), (GROUP, DM), (notes, DM)] {
+        let mut app = app();
+        assert!(app.channels.by_id.contains_key(&target), "known private destination");
+        select(&mut app, None, previous_dm);
+        select(&mut app, Some(GUILD), NEWS);
+        app.apply(CoreEvent::User(UserAction::SelectChannel(target)));
+        assert_eq!(at(&app), (None, Some(target)));
+        assert_eq!(app.ui.last_channel_per_guild.get(&Some(GUILD)), Some(&NEWS));
+        assert_eq!(app.ui.last_channel_per_guild.get(&None), Some(&target));
+        nav(&mut app, NavAction::History(Dir::Previous));
+        assert_eq!(at(&app), (Some(GUILD), Some(NEWS)), "no intermediate remembered DM");
+        nav(&mut app, NavAction::History(Dir::Next));
+        assert_eq!(at(&app), (None, Some(target)));
+    }
+}
+
+#[test]
+fn direct_unknown_selection_does_not_guess_private_scope() {
+    let mut app = app();
+    select(&mut app, Some(GUILD), NEWS);
+    let unknown = Snowflake(1_554_299_999_999_901);
+    assert!(!app.channels.by_id.contains_key(&unknown));
+    app.apply(CoreEvent::User(UserAction::SelectChannel(unknown)));
+    assert_eq!(at(&app), (Some(GUILD), Some(unknown)));
+}
+
+#[test]
 fn history_back_forward() {
     let mut app = app();
     select(&mut app, Some(GUILD), GENERAL);

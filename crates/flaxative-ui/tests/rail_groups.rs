@@ -131,6 +131,93 @@ fn one_account_rail_model_is_todays() {
     assert_eq!(labels(&rail), vec![None]);
 }
 
+#[test]
+fn favorites_visibility_is_account_scoped_and_hidden_replay_cannot_route() {
+    use fluxer_proto::prefs::{FavoriteChannelEdit, SyncedPreferences};
+    use fluxer_proto::{GatewayEvent, UserSettings};
+
+    let mut hidden = first();
+    let mut visible = second_world_app();
+    for (app, on) in [(&mut hidden, false), (&mut visible, true)] {
+        let mut prefs = SyncedPreferences::default();
+        prefs.accessibility.show_favorites = Some(on);
+        assert!(prefs.favorites.apply_channel(&FavoriteChannelEdit {
+            channel_id: common::GENERAL.to_string(),
+            guild_id: GUILD.to_string(),
+            favorite: true,
+        }));
+        app.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+            UserSettings::from(serde_json::json!({"synced_preferences": prefs.encode()})),
+        )));
+    }
+    // Make the hidden account's current route distinct from its first favorite.
+    common::user(&mut hidden, UserAction::SelectGuild(None));
+    let route = (hidden.ui.selected_guild, hidden.ui.selected_channel);
+    let favorites = hidden.user_settings.queue.prefs().unwrap().favorites.clone();
+    assert_eq!(route.0, None);
+    assert!(favorites.channels.iter().any(|channel|
+        channel.channel_id == common::GENERAL.to_string()));
+    let two = || vec![hidden.clone(), visible.clone()];
+    for front in [0, 1] {
+        let rail = rail_model(&client_with(two(), front));
+        assert!(!rail.groups[0].show_favorites);
+        assert!(rail.groups[1].show_favorites);
+    }
+    assert!(!RailModel::solo(&hidden).groups[0].show_favorites);
+
+    // Both kinds of stale favorite presses from another group are refused even before
+    // an account transition. The next same-front snapshot must not replay either press.
+    for message in [
+        main::Message::SelectFavorites,
+        main::Message::SelectFavoriteChannel(common::GENERAL),
+    ] {
+        let mut booted = Booted::new(client_with(two(), 1));
+        booted.daemon.update(UiMessage::Main(main::Message::InAccount(
+            key(1),
+            Box::new(message),
+        )));
+        assert!(booted.drain().is_empty(), "hidden press must not bring A to front");
+        assert_eq!(booted.daemon.shown(), key(2));
+        booted.show(client_with(two(), 1));
+        assert!(booted.drain().is_empty(), "no deferred action");
+        assert_eq!(booted.daemon.shown(), key(2));
+        let (_, account) = booted.daemon.client().accounts.iter()
+            .find(|(listed, _)| *listed == key(1)).unwrap();
+        assert_eq!((account.ui.selected_guild, account.ui.selected_channel), route);
+        assert_eq!(account.user_settings.queue.prefs().unwrap().favorites, favorites);
+    }
+
+    // Separate race: the entry was genuinely visible when the shell accepted the
+    // click. A subsequent A-front snapshot hides it, so the replay must not route,
+    // but the already accepted account transition remains in effect.
+    let mut shown_a = hidden.clone();
+    let mut prefs = shown_a.user_settings.queue.prefs().unwrap().clone();
+    prefs.accessibility.show_favorites = Some(true);
+    shown_a.apply(CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+        UserSettings::from(serde_json::json!({"synced_preferences": prefs.encode()})),
+    )));
+    let before_hide = || vec![shown_a.clone(), visible.clone()];
+    assert!(rail_model(&client_with(before_hide(), 1)).groups[0].show_favorites);
+    for message in [
+        main::Message::SelectFavorites,
+        main::Message::SelectFavoriteChannel(common::GENERAL),
+    ] {
+        let mut booted = Booted::new(client_with(before_hide(), 1));
+        booted.daemon.update(UiMessage::Main(main::Message::InAccount(
+            key(1),
+            Box::new(message),
+        )));
+        assert_sent(booted.drain(),
+            vec![ClientEvent::Client(ClientAction::BringToFront(key(1)))]);
+        booted.show(client_with(two(), 0));
+        assert!(booted.drain().is_empty(), "newly hidden replay cannot route or roll back");
+        assert_eq!(booted.daemon.shown(), key(1));
+        let account = booted.daemon.app();
+        assert_eq!((account.ui.selected_guild, account.ui.selected_channel), route);
+        assert_eq!(account.user_settings.queue.prefs().unwrap().favorites, favorites);
+    }
+}
+
 /// One group per account, in rail order, each labelled by its instance's host; two accounts
 /// on one instance are told apart by their usernames, the host in the tooltip. Only the
 /// front group shows what is selected. The client's account list, when it names an

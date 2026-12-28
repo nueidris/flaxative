@@ -166,6 +166,7 @@ pub fn notification_click() -> CoreEvent {
     user(UserAction::NotificationClicked {
         channel_id: TEXT,
         message_id: Snowflake(1_554_250_000_000_000_002),
+        scope: None,
     })
 }
 
@@ -177,10 +178,12 @@ pub fn client_event(key: AccountKey, event: &CoreEvent) -> ClientEvent {
         CoreEvent::User(UserAction::NotificationClicked {
             channel_id,
             message_id,
+            scope,
         }) => ClientEvent::Client(ClientAction::NotificationClicked {
             key,
             channel_id: *channel_id,
             message_id: *message_id,
+            scope: *scope,
         }),
         event => ClientEvent::Front(event.clone()),
     }

@@ -114,7 +114,7 @@ async fn a_fresh_start_names_no_instance_and_sends_nothing() {
     }
     let discovered = tokio::time::timeout(STEP, async {
         while let Some(event) = applied.recv().await {
-            if matches!(event, CoreEvent::Api(ApiResult::Discover(_))) {
+            if matches!(event, CoreEvent::Api(ApiResult::Discovered { .. })) {
                 return true;
             }
         }

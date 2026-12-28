@@ -467,6 +467,7 @@ fn hover_after_an_idle_clock_plays_from_frame_0() {
         .map(|shade| Handle::from_rgba(320, 64, plain(shade).into_raw()))
         .collect();
     daemon.update(UiMessage::Images(flaxative_ui::images::Message::Loaded {
+        load_id: daemon.local().media.images.loading_id(&animation).expect("load in flight"),
         url: animation,
         result: Ok(Picture::Animated {
             frames: handles

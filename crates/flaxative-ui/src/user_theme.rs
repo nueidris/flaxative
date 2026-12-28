@@ -8,7 +8,7 @@
 //! a copy of the linked one. A press of "Download" is the only thing that makes a request, for
 //! that one address ([`Downloads`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -49,6 +49,12 @@ const FONT_FILTER: FileFilter = FileFilter {
 
 /// How long after a resize the theme is compiled for the new size.
 const RESIZE_PAUSE: Duration = Duration::from_millis(120);
+/// How long after the player refused the kept video it is asked for again.
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
+
+const TOO_MANY_WAIT: &str =
+    "The video was not opened: too many others are waiting. Try again in a moment.";
+const NOT_RUNNING: &str = "The video was not opened: the player is not running.";
 
 /// The built-in, asset-free preset. No distributor sidecar or local CSS file is needed.
 pub const PRESET_NAME: &str = "Luna's Theme";
@@ -177,12 +183,23 @@ pub fn may_download(address: &Url) -> bool {
 /// frame bus under `VideoKey::Wallpaper`. Implemented by the application.
 pub trait WallpaperPlayer: Send + Sync {
     /// Opens `file`. The one before stays on the bus until this one shows a picture, which it
-    /// does while paused too, and for good when it shows none. The future ends with whether it
-    /// does.
-    fn open(&self, file: SoundBytes, playing: bool) -> BoxFuture<'static, bool>;
+    /// does while paused too, and for good when it shows none. The future ends once it is known
+    /// whether it does.
+    fn open(&self, file: SoundBytes, playing: bool) -> BoxFuture<'static, Result<(), NotShown>>;
     fn play(&self, playing: bool);
     /// Closes the file and takes its frame off the bus.
     fn close(&self);
+}
+
+/// Why a file is not shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotShown {
+    /// It was tried and showed no picture.
+    NoPicture,
+    /// It was not tried, since too many wait already. What was shown stays.
+    Busy,
+    /// It was closed first, or the player does not run.
+    Closed,
 }
 
 /// What the shell is handed: the store, and what it held when the client started.
@@ -229,6 +246,8 @@ pub struct Surroundings {
 struct Worn {
     skin: Arc<Skin>,
     report: Arc<Report>,
+    /// Every option declared by the active sheet, including ones not drawn as controls.
+    declared_options: BTreeSet<String>,
     /// The options that change something here, as they are set.
     settings: Vec<Setting>,
     over: Surroundings,
@@ -247,8 +266,10 @@ impl Worn {
             over.viewport,
             over.reduced_motion,
         )?;
-        let settings = sheet.options().into_iter();
-        let settings = settings
+        let declared = sheet.options();
+        let declared_options = declared.iter().map(|option| option.name.clone()).collect();
+        let settings = declared
+            .into_iter()
             .filter(|own| skin.compiled().uses(&own.name))
             .map(|own| Setting {
                 range: own.value.range(),
@@ -260,11 +281,18 @@ impl Worn {
             })
             .collect();
         Ok(Self {
+            declared_options,
             settings,
             report: Arc::new(Report::new(&skin.compiled().coverage)),
             skin,
             over,
         })
+    }
+
+    /// Whether a saved option belongs to the currently worn sheet. The imported and
+    /// preset source share a saved map; a declaration absent from this sheet is dormant.
+    fn declares_option(&self, name: &str) -> bool {
+        self.declared_options.contains(name)
     }
 
     /// Whether `sheet`, which this was compiled from, looks the same over `over`.
@@ -312,12 +340,20 @@ struct Candidate {
     video: bool,
 }
 
+/// The file and transform a queued preparation needs. Queued work holds this weakly, so a
+/// superseded task waiting for the decoder turn does not retain its file.
+struct Preparation {
+    file: SoundBytes,
+    look: Look,
+    layer: Layer,
+}
+
 /// Names one preparation, so that a late answer is told apart.
 #[derive(Default)]
 struct Request {
     version: u32,
-    /// Its work looks whether this is still held before it starts.
-    wanted: Arc<()>,
+    /// Strong only while this request is still wanted or its decode is running.
+    work: Option<Arc<Preparation>>,
 }
 
 /// What has to be written to disk, from less to more.
@@ -357,15 +393,20 @@ pub struct UserTheme {
     pictures: [Prepared; 2],
     /// How many preparations were asked for.
     requests: u32,
+    /// While the timer runs: the last request for the kept video that the player refused.
+    retry: Option<u32>,
     /// The faces of the saved font files.
     faces: Vec<FaceInfo>,
     /// Families, weight and text polarity. A change needs fresh face IDs in the glyph atlas.
     lettering: Option<(Vec<String>, Vec<String>, u16, bool, AppFontKind)>,
     in_use: InUse,
     problem: Option<String>,
+    /// A failed disk write remains visible until its unsaved changes are written.
+    save_problem: Option<String>,
     report_open: bool,
-    /// The save running.
-    saving: Option<Change>,
+    /// The revision and contents of the save running.
+    saving: Option<(u64, Change)>,
+    save_version: u64,
     /// What the next save has to write: what changed since that one started, and what one
     /// that failed did not write.
     unsaved: Option<Change>,
@@ -415,12 +456,15 @@ impl UserTheme {
             worn: None,
             pictures: [Prepared::default(), Prepared::default()],
             requests: 0,
+            retry: None,
             faces: Vec::new(),
             lettering: None,
             in_use: InUse::default(),
             problem,
+            save_problem: None,
             report_open: false,
             saving: None,
+            save_version: 0,
             unsaved: None,
             save_again: false,
         };
@@ -645,7 +689,10 @@ impl UserTheme {
                 .is_some_and(|saved| !saved.css.is_empty()),
             without: self.without,
             removable: about.is_some() || self.damaged,
-            problem: self.problem.clone(),
+            problem: match (&self.problem, &self.save_problem) {
+                (Some(problem), Some(save)) => Some(format!("{problem}\n{save}")),
+                _ => self.problem.clone().or_else(|| self.save_problem.clone()),
+            },
             pictures: pictures
                 .filter(|(_, (_, prepared))| prepared.look.is_some())
                 .map(|(index, (layer, prepared))| Picture {
@@ -670,12 +717,13 @@ impl UserTheme {
                 in_use: self.in_use.clone(),
             }),
             settings: self.settings(),
-            settings_changed: self.worn.is_some()
-                && about.is_some_and(|about| {
-                    !about.options.is_empty()
+            settings_changed: self.worn.as_ref().is_some_and(|worn| {
+                about.is_some_and(|about| {
+                    about.options.keys().any(|name| worn.declares_option(name))
                         || about.sidebar_width.is_some()
                         || about.voice_chat_width.is_some()
-                }),
+                })
+            }),
             sidebar_width: about.and_then(|about| about.sidebar_width),
             voice_chat_width: about.and_then(|about| about.voice_chat_width),
             report: self.worn.as_ref().map(|worn| Arc::clone(&worn.report)),
@@ -726,7 +774,7 @@ impl UserTheme {
     ) -> Task<Message> {
         let recovers = matches!(
             message,
-            Message::Enable(_) | Message::Remove | Message::Saved(_)
+            Message::Enable(_) | Message::Remove | Message::Saved { .. }
         );
         if self.without.is_some() && !recovers {
             return Task::none();
@@ -867,10 +915,25 @@ impl UserTheme {
                 version,
                 backdrop,
             } => {
+                let kept = self.pictures[index(layer)].request.version == version;
+                if kept && backdrop == Err(NotShown::Busy) {
+                    return self.retry_later(version);
+                }
                 if !self.prepared(index(layer), version, backdrop) {
                     return Task::none();
                 }
                 Change::All
+            }
+            // The shell prepares what is stale after every message.
+            Message::Retry => {
+                let refused = self.retry.take();
+                let mut pictures = self.pictures.iter_mut();
+                if let Some(picture) =
+                    pictures.find(|picture| Some(picture.request.version) == refused)
+                {
+                    picture.stale = true;
+                }
+                return Task::none();
             }
             Message::SlideOption { name, css } => {
                 self.sliding = Some((name, css));
@@ -905,7 +968,10 @@ impl UserTheme {
             }
             Message::ResetOptions => {
                 if let Some(saved) = &mut self.saved {
-                    saved.about.options.clear();
+                    if let Some(worn) = &self.worn {
+                        // Do not erase edits belonging to a stylesheet that is not selected.
+                        saved.about.options.retain(|name, _| !worn.declares_option(name));
+                    }
                     saved.about.sidebar_width = None;
                     saved.about.voice_chat_width = None;
                 }
@@ -918,18 +984,25 @@ impl UserTheme {
                 self.report_open = !self.report_open;
                 return Task::none();
             }
-            Message::Saved(result) => {
-                let written = self.saving.take();
+            Message::Saved { version, result } => {
+                let Some((_, written)) = self.saving.filter(|(pending, _)| *pending == version)
+                else {
+                    return Task::none();
+                };
+                self.saving = None;
                 let again = std::mem::take(&mut self.save_again);
-                if let Err(error) = result {
-                    self.unsaved = self.unsaved.max(written);
-                    if !again {
-                        self.problem = Some(match error {
-                            FileError::Io(message) => {
-                                format!("The theme could not be saved: {message}")
-                            }
-                            _ => "The theme could not be saved.".to_owned(),
-                        });
+                match result {
+                    Ok(()) => self.save_problem = None,
+                    Err(error) => {
+                        self.unsaved = self.unsaved.max(Some(written));
+                        if !again {
+                            self.save_problem = Some(match error {
+                                FileError::Io(message) => {
+                                    format!("The theme could not be saved: {message}")
+                                }
+                                _ => "The theme could not be saved.".to_owned(),
+                            });
+                        }
                     }
                 }
                 if !again {
@@ -1034,9 +1107,9 @@ impl UserTheme {
             return Task::none();
         };
         self.withdraw(index);
-        let request = self.request();
+        let mut request = self.request();
         let video = self.plays(layer, &file);
-        let work = self.prepare(layer, &request, file.clone(), look, video);
+        let work = self.prepare(layer, &mut request, file.clone(), look, video);
         self.pictures[index].candidate = Some(Candidate {
             request,
             file,
@@ -1059,12 +1132,31 @@ impl UserTheme {
         }
     }
 
-    /// Takes the answer of the preparation `version`. Whether another file is kept now.
-    fn prepared(&mut self, index: usize, version: u32, backdrop: Option<Backdrop>) -> bool {
+    /// Asks for the kept video again in a moment, after the player refused its request
+    /// `version`: it may show a file that was given up. One timer runs at a time.
+    fn retry_later(&mut self, version: u32) -> Task<Message> {
+        if self.retry.replace(version).is_some() {
+            return Task::none();
+        }
+        Task::perform(later(BUSY_PAUSE), |()| Message::Retry)
+    }
+
+    /// Takes the answer of the preparation `version`, unless it is a refusal of the kept video
+    /// ([`UserTheme::retry_later`]). Whether another file is kept now.
+    fn prepared(
+        &mut self,
+        index: usize,
+        version: u32,
+        backdrop: Result<Backdrop, NotShown>,
+    ) -> bool {
         let picture = &mut self.pictures[index];
         if picture.request.version == version {
-            picture.failed = backdrop.is_none();
-            picture.backdrop = backdrop;
+            picture.request.work = None;
+            if backdrop == Err(NotShown::Closed) {
+                self.problem = Some(NOT_RUNNING.to_owned());
+            }
+            picture.failed = backdrop == Err(NotShown::NoPicture);
+            picture.backdrop = backdrop.ok();
             return false;
         }
         let tried = picture
@@ -1074,19 +1166,27 @@ impl UserTheme {
             return false;
         };
         let kept = &mut saved.pictures[index];
-        if backdrop.is_none() {
-            // Opening the other file stopped the kept one before it had shown anything.
-            picture.stale |= tried.video && picture.video && picture.backdrop.is_none();
-            let stays = if kept.is_some() {
-                " The one before stays."
-            } else {
-                ""
-            };
-            self.problem = Some(format!(
-                "The file is not a picture {} can show.{stays}", crate::app::TITLE
-            ));
-            return false;
-        }
+        let backdrop = match backdrop {
+            Ok(backdrop) => backdrop,
+            Err(why) => {
+                let problem = match why {
+                    NotShown::NoPicture => {
+                        // Opening the other file stopped the kept one before it had shown anything.
+                        picture.stale |= tried.video && picture.video && picture.backdrop.is_none();
+                        format!("The file is not a picture {} can show.", crate::app::TITLE)
+                    }
+                    NotShown::Busy => TOO_MANY_WAIT.to_owned(),
+                    NotShown::Closed => NOT_RUNNING.to_owned(),
+                };
+                let stays = if kept.is_some() {
+                    " The one before stays."
+                } else {
+                    ""
+                };
+                self.problem = Some(format!("{problem}{stays}"));
+                return false;
+            }
+        };
         if let Some(player) = &self.player
             && picture.video
             && !tried.video
@@ -1094,11 +1194,13 @@ impl UserTheme {
             player.close();
         }
         *kept = Some(tried.file);
+        let mut request = tried.request;
+        request.work = None;
         *picture = Prepared {
-            request: tried.request,
+            request,
             look: Some(tried.look),
             video: tried.video,
-            backdrop,
+            backdrop: Some(backdrop),
             ..Prepared::default()
         };
         true
@@ -1108,7 +1210,7 @@ impl UserTheme {
         self.requests = self.requests.wrapping_add(1);
         Request {
             version: self.requests,
-            wanted: Arc::default(),
+            work: None,
         }
     }
 
@@ -1177,13 +1279,17 @@ impl UserTheme {
             self.save_again = true;
             return Task::none();
         }
-        self.saving = self.unsaved.take();
-        let saved = match (self.saving, &self.saved) {
-            (None, _) => return Task::none(),
-            (Some(Change::About), Some(saved)) => self.store.save_about(saved.about.clone()),
+        let Some(change) = self.unsaved.take() else {
+            return Task::none();
+        };
+        self.save_version = self.save_version.wrapping_add(1);
+        let version = self.save_version;
+        self.saving = Some((version, change));
+        let saved = match (change, &self.saved) {
+            (Change::About, Some(saved)) => self.store.save_about(saved.about.clone()),
             _ => self.store.save(self.saved.clone()),
         };
-        Task::perform(saved, Message::Saved)
+        Task::perform(saved, move |result| Message::Saved { version, result })
     }
 
     /// Prepares the pictures whose file or look changed, away from the UI thread.
@@ -1212,9 +1318,9 @@ impl UserTheme {
         let video = file
             .as_ref()
             .is_some_and(|(_, file)| self.plays(layer, file));
-        let request = self.request();
+        let mut request = self.request();
         let work = match file {
-            Some((look, file)) => self.prepare(layer, &request, file, look, video),
+            Some((look, file)) => self.prepare(layer, &mut request, file, look, video),
             None => {
                 if let Some(player) = self.player.as_ref().filter(|_| self.pictures[index].video) {
                     player.close();
@@ -1240,7 +1346,7 @@ impl UserTheme {
     fn prepare(
         &self,
         layer: Layer,
-        request: &Request,
+        request: &mut Request,
         file: SoundBytes,
         look: Look,
         video: bool,
@@ -1253,18 +1359,27 @@ impl UserTheme {
         };
         if let Some(player) = self.player.as_ref().filter(|_| video) {
             return Task::perform(player.open(file, self.playing), move |opened| {
-                answer(opened.then_some(Backdrop::Video))
+                answer(opened.map(|()| Backdrop::Video))
             });
         }
-        let wanted = Arc::downgrade(&request.wanted);
+        let preparation = Arc::new(Preparation { file, look, layer });
+        request.work = Some(Arc::clone(&preparation));
+        let queued = Arc::downgrade(&preparation);
         let work = move || {
-            // One at a time: each may take hundreds of megabytes.
+            // One at a time: each may take hundreds of megabytes. Queued work owns no file
+            // bytes while waiting; if its request was replaced, the weak upgrade fails.
             static TURN: Mutex<()> = Mutex::new(());
             let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-            wanted.upgrade()?;
-            wallpaper::decode(file, look, layer)
+            let preparation = queued.upgrade()?;
+            wallpaper::decode(
+                preparation.file.clone(),
+                preparation.look,
+                preparation.layer,
+            )
         };
-        Task::perform(off_thread(work), answer)
+        Task::perform(off_thread(work), move |decoded| {
+            answer(decoded.ok_or(NotShown::NoPicture))
+        })
     }
 }
 
@@ -1448,9 +1563,13 @@ mod tests {
     }
 
     impl WallpaperPlayer for Outside {
-        fn open(&self, file: SoundBytes, playing: bool) -> BoxFuture<'static, bool> {
+        fn open(
+            &self,
+            file: SoundBytes,
+            playing: bool,
+        ) -> BoxFuture<'static, Result<(), NotShown>> {
             self.tell(format!("open {} {playing}", file.as_slice().len()));
-            Box::pin(async { true })
+            Box::pin(async { Ok(()) })
         }
 
         fn play(&self, playing: bool) {
@@ -1498,6 +1617,11 @@ mod tests {
         let files: Arc<dyn SoundFileReader> = Arc::new(NoFiles);
         drop(theme.update(message, &files, None));
         drop(theme.prepare_pictures());
+    }
+
+    fn finish_save(theme: &mut UserTheme, result: Result<(), FileError>) {
+        let version = theme.saving.expect("a write is running").0;
+        send(theme, Message::Saved { version, result });
     }
 
     #[test]
@@ -1604,9 +1728,9 @@ mod tests {
             ..saved(CSS).about
         };
         assert_eq!(store.told(), [Write::About(off)]);
-        send(&mut theme, Message::Saved(Ok(())));
+        finish_save(&mut theme, Ok(()));
         assert_eq!(store.told(), [Write::All(None)]);
-        send(&mut theme, Message::Saved(Ok(())));
+        finish_save(&mut theme, Ok(()));
         assert_eq!(store.told(), []);
     }
 
@@ -1652,15 +1776,122 @@ mod tests {
         let (mut theme, store) = started(None);
         send(&mut theme, read("Mine.css", CSS.as_bytes()));
         assert_eq!(store.told(), [Write::All(Some(saved(CSS)))]);
-        send(&mut theme, Message::Saved(Err(FileError::Unsupported)));
+        finish_save(&mut theme, Err(FileError::Unsupported));
         assert_eq!(store.told(), []);
         assert!(theme.model().problem.is_some());
 
         send(&mut theme, Message::Enable(true));
         assert_eq!(store.told(), [Write::All(Some(saved(CSS)))]);
-        send(&mut theme, Message::Saved(Ok(())));
+        finish_save(&mut theme, Ok(()));
         send(&mut theme, Message::Enable(true));
         assert_eq!(store.told(), [Write::About(saved(CSS).about)]);
+    }
+
+    #[test]
+    fn a_successful_retry_clears_only_its_save_error() {
+        let mut old = saved(CSS);
+        old.pictures[0] = Some(PNG.to_vec().into());
+        let (mut theme, store) = started(Some(old.clone()));
+        send(&mut theme, read("Replacement.css", OPTIONS.as_bytes()));
+        let mut replacement = saved(OPTIONS);
+        replacement.about.name = "Replacement".to_owned();
+        replacement.pictures = old.pictures;
+        assert_eq!(store.told(), [Write::All(Some(replacement.clone()))]);
+        let failed = theme.saving.unwrap().0;
+        finish_save(&mut theme, Err(FileError::Unsupported));
+        assert_eq!(store.told(), []);
+        let warning = "The theme could not be saved.";
+        assert_eq!(theme.model().problem.as_deref(), Some(warning));
+
+        send(&mut theme, set("--round", "9px"));
+        replacement
+            .about
+            .options
+            .insert("--round".to_owned(), "9px".to_owned());
+        assert_eq!(store.told(), [Write::All(Some(replacement.clone()))]);
+        let retry = theme.saving.unwrap().0;
+        assert_ne!(failed, retry);
+
+        // A newer change waits for the retry. A stale answer cannot consume the
+        // current save, clear its warning, or start the queued write.
+        send(&mut theme, set("--round", "8px"));
+        send(
+            &mut theme,
+            Message::Saved {
+                version: failed,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(theme.saving.unwrap().0, retry);
+        assert!(theme.save_again);
+        assert_eq!(theme.model().problem.as_deref(), Some(warning));
+        assert_eq!(store.told(), []);
+
+        // The failed All write has now succeeded; a newer About write follows.
+        finish_save(&mut theme, Ok(()));
+        replacement
+            .about
+            .options
+            .insert("--round".to_owned(), "8px".to_owned());
+        assert_eq!(theme.model().problem, None);
+        assert_eq!(store.told(), [Write::About(replacement.about.clone())]);
+        finish_save(&mut theme, Ok(()));
+        send(
+            &mut theme,
+            Message::Saved {
+                version: retry,
+                result: Err(FileError::Unsupported),
+            },
+        );
+        assert!(theme.saving.is_none() && theme.unsaved.is_none());
+        assert_eq!(theme.model().problem, None);
+        assert_eq!(store.told(), []);
+        assert_eq!(theme.saved.as_ref(), Some(&replacement));
+    }
+
+    #[test]
+    fn a_retry_saving_successfully_does_not_hide_a_newer_action_error() {
+        let errors = [
+            (
+                read("Bad.css", b"\xff\xfe"),
+                "The file is not UTF-8 text, so it cannot be a theme.",
+            ),
+            (
+                Message::Read(Some(("big.css".to_owned(), Err(FileError::TooLarge)))),
+                "The file is too large.",
+            ),
+            (
+                Message::Downloaded {
+                    layer: Layer::Wallpaper,
+                    number: 1,
+                    read: Err(DownloadError::Failed),
+                },
+                "The picture was not downloaded. Check your connection and try again.",
+            ),
+        ];
+        for (message, problem) in errors {
+            let (mut theme, store) = started(Some(saved(CSS)));
+            send(&mut theme, read("Replacement.css", OPTIONS.as_bytes()));
+            store.told();
+            finish_save(&mut theme, Err(FileError::Unsupported));
+            send(&mut theme, set("--round", "9px"));
+            let pending = theme.saved.clone();
+            assert_eq!(store.told(), [Write::All(pending.clone())]);
+
+            // A synthetic download already in flight, with no network or media access.
+            if matches!(&message, Message::Downloaded { .. }) {
+                theme.downloading[0] = Some(1);
+            }
+            send(&mut theme, message);
+            let both = format!("{problem}\nThe theme could not be saved.");
+            assert_eq!(theme.model().problem.as_deref(), Some(both.as_str()));
+            assert_eq!(theme.saved, pending);
+            assert_eq!(store.told(), []);
+            finish_save(&mut theme, Ok(()));
+            assert_eq!(theme.model().problem.as_deref(), Some(problem));
+            assert_eq!(theme.saved, pending);
+            assert_eq!(store.told(), []);
+        }
     }
 
     #[test]
@@ -1693,10 +1924,10 @@ mod tests {
                 ..about.clone()
             };
             assert_eq!(store.told(), [Write::About(off)]);
-            send(&mut theme, Message::Saved(Ok(())));
+            finish_save(&mut theme, Ok(()));
             send(&mut theme, Message::Enable(true));
             assert_eq!(theme.theme(), Theme::DARK);
-            send(&mut theme, Message::Saved(Ok(())));
+            finish_save(&mut theme, Ok(()));
             store.told();
 
             send(&mut theme, Message::Remove);
@@ -1848,6 +2079,10 @@ mod tests {
     }
 
     fn answer(version: u32, backdrop: Option<Backdrop>) -> Message {
+        outcome(version, backdrop.ok_or(NotShown::NoPicture))
+    }
+
+    fn outcome(version: u32, backdrop: Result<Backdrop, NotShown>) -> Message {
         Message::Prepared {
             layer: Layer::Wallpaper,
             version,
@@ -1876,6 +2111,28 @@ mod tests {
             number,
             read: read.map(|bytes| bytes.to_vec().into()),
         }
+    }
+
+    #[test]
+    fn superseded_queued_preparation_does_not_own_its_file() {
+        let sheet = theme_css::Theme::parse(CSS).unwrap();
+        let skin = Skin::new(&sheet, Theme::DARK, OVER.viewport, false).unwrap();
+        let preparation = Arc::new(Preparation {
+            file: vec![0; 1024].into(),
+            look: Look::of(&skin, Layer::Wallpaper).unwrap(),
+            layer: Layer::Wallpaper,
+        });
+        let queued = Arc::downgrade(&preparation);
+        let request = Request {
+            version: 1,
+            work: Some(Arc::clone(&preparation)),
+        };
+        drop(preparation);
+
+        // Replacing the current request drops its only strong owner. A queued worker keeps
+        // only `queued`, so the file is released before that worker reaches the mutex.
+        drop(request);
+        assert!(queued.upgrade().is_none());
     }
 
     #[test]
@@ -2066,6 +2323,216 @@ mod tests {
         assert_eq!(player.told(), ["open 13 true", "close"]);
     }
 
+    /// With `WEBM` kept and shown, an option set, and all of it saved.
+    fn showing_a_video() -> (UserTheme, Arc<Outside>) {
+        let (mut theme, player) = connected(CSS);
+        send(&mut theme, chosen(WEBM));
+        let version = tried(&theme);
+        send(&mut theme, answer(version, Some(Backdrop::Video)));
+        send(&mut theme, Message::SidebarResized(365));
+        finish_save(&mut theme, Ok(()));
+        finish_save(&mut theme, Ok(()));
+        assert!(theme.saving.is_none() && theme.unsaved.is_none());
+        player.told();
+        (theme, player)
+    }
+
+    #[test]
+    fn a_refused_video_leaves_what_is_shown_and_saved() {
+        let (mut theme, player) = showing_a_video();
+        let before = theme.saved.clone();
+        send(&mut theme, chosen(&[WEBM, b"other"].concat()));
+        let version = tried(&theme);
+        send(&mut theme, outcome(version, Err(NotShown::Busy)));
+
+        assert_eq!(player.told(), ["open 13 true"]);
+        assert_eq!(theme.pictures(), Some([Some(Backdrop::Video), None]));
+        assert!(theme.moving_video());
+        assert_eq!(theme.saved, before);
+        assert!(theme.saving.is_none() && theme.unsaved.is_none());
+        let model = theme.model();
+        assert!(!model.pictures[0].checking);
+        assert_eq!(model.pictures[0].file, PictureFile::Chosen);
+        assert_eq!(
+            model.problem,
+            Some(format!("{TOO_MANY_WAIT} The one before stays."))
+        );
+    }
+
+    #[test]
+    fn a_kept_video_refused_when_opened_again_stays_and_is_asked_for_again() {
+        let (mut theme, player) = showing_a_video();
+        let before = theme.saved.clone();
+        // The player may show the other one already when a picture is chosen instead of it.
+        send(&mut theme, chosen(&[WEBM, b"other"].concat()));
+        send(&mut theme, chosen(PNG));
+        assert_eq!(player.told(), ["open 13 true", "open 8 true"]);
+
+        let refused = theme.pictures[0].request.version;
+        send(&mut theme, outcome(refused, Err(NotShown::Busy)));
+        assert_eq!(player.told(), Vec::<String>::new());
+        send(&mut theme, Message::Retry);
+        assert_eq!(player.told(), ["open 8 true"]);
+        let again = theme.pictures[0].request.version;
+        assert_ne!(again, refused);
+        for (version, backdrop) in [
+            (refused, Err(NotShown::NoPicture)),
+            (again, Ok(Backdrop::Video)),
+        ] {
+            send(&mut theme, outcome(version, backdrop));
+            assert_eq!(theme.pictures(), Some([Some(Backdrop::Video), None]));
+            assert_eq!(theme.saved, before);
+            let model = theme.model();
+            assert_eq!(model.pictures[0].file, PictureFile::Chosen);
+            assert_eq!(model.problem, None);
+            assert_eq!(player.told(), Vec::<String>::new());
+        }
+    }
+
+    /// A timer starts only where `retry` goes from `None` to a request.
+    #[test]
+    fn refusals_share_one_timer_that_only_asks_for_what_is_still_wanted() {
+        let nothing = Vec::<String>::new();
+        let kept = |theme: &UserTheme| theme.pictures[0].request.version;
+        let (mut theme, player) = showing_a_video();
+        let before = theme.saved.clone();
+        let other = [WEBM, b"other"].concat();
+
+        // New files are refused at once, without a timer.
+        for _ in 0..3 {
+            send(&mut theme, chosen(&other));
+            let version = tried(&theme);
+            send(&mut theme, outcome(version, Err(NotShown::Busy)));
+            assert_eq!(player.told(), ["open 13 true"]);
+            let notice = format!("{TOO_MANY_WAIT} The one before stays.");
+            assert_eq!(theme.model().problem, Some(notice));
+            assert_eq!(theme.retry, None);
+        }
+
+        // A file given up means that the kept one is opened again; its refusals share a timer.
+        let mut refused = Vec::new();
+        for _ in 0..3 {
+            send(&mut theme, chosen(&other));
+            send(&mut theme, chosen(&other));
+            let version = tried(&theme);
+            send(&mut theme, outcome(version, Err(NotShown::Busy)));
+            assert_eq!(
+                player.told(),
+                ["open 13 true", "open 13 true", "open 8 true"]
+            );
+            assert_eq!(theme.retry, refused.last().copied());
+            let version = kept(&theme);
+            send(&mut theme, outcome(version, Err(NotShown::Busy)));
+            assert_eq!(theme.retry, Some(version));
+            refused.push(version);
+            assert_eq!(player.told(), nothing);
+            assert_eq!(theme.pictures(), Some([Some(Backdrop::Video), None]));
+            assert_eq!(theme.saved, before);
+        }
+        // A late refusal of a replaced request is not noted.
+        send(&mut theme, outcome(refused[0], Err(NotShown::Busy)));
+        assert_eq!(theme.retry, refused.last().copied());
+
+        send(&mut theme, Message::Retry);
+        assert_eq!(player.told(), ["open 8 true"]);
+        assert!(theme.retry.is_none() && !refused.contains(&kept(&theme)));
+
+        // Turned off while the timer runs.
+        let version = kept(&theme);
+        send(&mut theme, outcome(version, Err(NotShown::Busy)));
+        assert_eq!(theme.retry, Some(version));
+        send(&mut theme, Message::Enable(false));
+        assert_eq!(player.told(), ["close"]);
+        send(&mut theme, Message::Retry);
+        assert_eq!(player.told(), nothing);
+        assert!(theme.retry.is_none() && theme.pictures().is_none());
+
+        // Opened again before the timer ends.
+        send(&mut theme, Message::Enable(true));
+        let version = kept(&theme);
+        send(&mut theme, outcome(version, Err(NotShown::Busy)));
+        send(&mut theme, Message::Enable(false));
+        send(&mut theme, Message::Enable(true));
+        let version = kept(&theme);
+        send(&mut theme, outcome(version, Ok(Backdrop::Video)));
+        assert_eq!(player.told(), ["open 8 true", "close", "open 8 true"]);
+        send(&mut theme, Message::Retry);
+        assert_eq!(player.told(), nothing);
+        assert!(theme.retry.is_none() && kept(&theme) == version);
+        assert_eq!(theme.pictures(), Some([Some(Backdrop::Video), None]));
+
+        // Another file takes its place while the timer runs.
+        send(&mut theme, Message::Enable(false));
+        send(&mut theme, Message::Enable(true));
+        let version = kept(&theme);
+        send(&mut theme, outcome(version, Err(NotShown::Busy)));
+        send(&mut theme, chosen(PNG));
+        let version = tried(&theme);
+        send(&mut theme, answer(version, Some(still())));
+        assert_eq!(player.told(), ["close", "open 8 true", "close"]);
+        send(&mut theme, Message::Retry);
+        assert_eq!(player.told(), nothing);
+        assert!(theme.retry.is_none() && kept(&theme) == version);
+        assert_eq!(theme.pictures(), Some([Some(still()), None]));
+    }
+
+    #[test]
+    fn a_late_answer_changes_nothing_once_the_theme_or_the_file_is_another() {
+        let (mut theme, player) = showing_a_video();
+        let mut late = vec![theme.pictures[0].request.version];
+        send(&mut theme, Message::Enable(false));
+        send(&mut theme, Message::Enable(true));
+        late.push(theme.pictures[0].request.version);
+        send(&mut theme, Message::Enable(false));
+        send(&mut theme, Message::SelectPreset(true));
+        send(&mut theme, chosen(&[WEBM, b"other"].concat()));
+        late.push(tried(&theme));
+        send(&mut theme, chosen(PNG));
+        late.push(theme.pictures[0].request.version);
+        let version = tried(&theme);
+        send(&mut theme, answer(version, Some(still())));
+
+        let now = theme.saved.clone();
+        player.told();
+        for version in late {
+            for backdrop in [
+                Ok(Backdrop::Video),
+                Err(NotShown::NoPicture),
+                Err(NotShown::Busy),
+                Err(NotShown::Closed),
+            ] {
+                send(&mut theme, outcome(version, backdrop));
+                assert_eq!(theme.pictures(), Some([Some(still()), None]));
+                assert_eq!(theme.saved, now);
+                assert_eq!(theme.model().problem, None);
+                assert_eq!(player.told(), Vec::<String>::new());
+            }
+        }
+    }
+
+    #[test]
+    fn a_player_that_does_not_run_is_not_blamed_on_the_file() {
+        let (mut theme, _) = connected(CSS);
+        send(&mut theme, chosen(WEBM));
+        let version = tried(&theme);
+        send(&mut theme, outcome(version, Err(NotShown::Closed)));
+        let model = theme.model();
+        assert_eq!(model.problem.as_deref(), Some(NOT_RUNNING));
+        assert_eq!(model.pictures[0].file, PictureFile::Missing);
+
+        let (mut theme, player) = showing_a_video();
+        send(&mut theme, Message::Enable(false));
+        send(&mut theme, Message::Enable(true));
+        let version = theme.pictures[0].request.version;
+        send(&mut theme, outcome(version, Err(NotShown::Closed)));
+        let model = theme.model();
+        assert_eq!(model.problem.as_deref(), Some(NOT_RUNNING));
+        assert_eq!(model.pictures[0].file, PictureFile::Chosen);
+        assert_eq!(theme.pictures(), None);
+        // It is not asked for again.
+        assert_eq!(player.told(), ["close", "open 8 true"]);
+    }
+
     const OPTIONS: &str = "
         @property --Side { syntax: 'left | right'; inherits: true; initial-value: left }
         body { container-name: body; --round: 4px; --Side: left; --idle: 3px }
@@ -2125,6 +2592,121 @@ mod tests {
         assert!(theme.model().settings_changed);
         send(&mut theme, Message::ResetOptions);
         assert_eq!(radius(&theme), Some(5.0));
+        assert!(!theme.model().settings_changed);
+    }
+
+    /// Capture the actual About write from the fake store, then finish that save before
+    /// the next action. No stylesheet/media files are opened or rewritten.
+    fn saved_about(theme: &mut UserTheme, store: &Kept, message: Message) -> About {
+        send(theme, message);
+        let written = store.told();
+        let [Write::About(about)] = written.as_slice() else {
+            panic!("expected one about-only save")
+        };
+        let about = about.clone();
+        finish_save(theme, Ok(()));
+        assert!(store.told().is_empty());
+        about
+    }
+
+    #[test]
+    fn resetting_preset_options_preserves_dormant_import_edits_and_assets() {
+        let mut original = saved(OPTIONS);
+        original.pictures[0] = Some(PNG.to_vec().into());
+        original.pictures[1] = Some(PNG.to_vec().into());
+        original
+            .about
+            .options
+            .insert("--unknown-legacy".to_owned(), "7px".to_owned());
+        let (mut theme, store) = started(Some(original.clone()));
+        let radius = |theme: &UserTheme| {
+            let skin = &theme.worn.as_ref().unwrap().skin;
+            skin.style(Part::GuildNavbar, States::NONE).border_radius[0].map(|corner| corner.px)
+        };
+        assert_eq!(radius(&theme), Some(4.0));
+        assert!(!theme.model().settings_changed);
+        let _ = saved_about(&mut theme, &store, set("--round", "9px"));
+        assert_eq!(radius(&theme), Some(9.0));
+        assert!(theme.model().settings_changed);
+
+        let _ = saved_about(&mut theme, &store, Message::SelectPreset(true));
+        assert!(theme.is_worn() && theme.model().preset);
+        assert!(!theme.worn.as_ref().unwrap().declares_option("--round"));
+        assert!(!theme.model().settings_changed, "dormant import is not a preset edit");
+
+        // A delayed/direct reset event is harmless to the dormant import too.
+        let about = saved_about(&mut theme, &store, Message::ResetOptions);
+        assert_eq!(about.options.get("--round").map(String::as_str), Some("9px"));
+        assert!(!theme.model().settings_changed);
+
+        // Change a real declaration in the bundled preset, then reset it.
+        let option = theme
+            .sheet
+            .as_ref()
+            .unwrap()
+            .options()
+            .into_iter()
+            .find(|option| option.name == "--SquareAvatars")
+            .expect("bundled option");
+        let default = option.value.to_string();
+        let changed = if default == "on" { "off" } else { "on" };
+        let about = saved_about(&mut theme, &store, set(&option.name, changed));
+        assert_eq!(about.options.get(&option.name).map(String::as_str), Some(changed));
+        assert!(theme.model().settings_changed);
+        let about = saved_about(&mut theme, &store, Message::ResetOptions);
+        assert!(!about.options.contains_key(&option.name));
+        assert_eq!(about.options.get("--round").map(String::as_str), Some("9px"));
+        assert_eq!(
+            about.options.get("--unknown-legacy").map(String::as_str),
+            Some("7px")
+        );
+        assert!(!theme.model().settings_changed);
+
+        let about = saved_about(&mut theme, &store, Message::SelectPreset(false));
+        assert_eq!(radius(&theme), Some(9.0));
+        assert_eq!(theme.saved.as_ref().unwrap().css.as_ref(), OPTIONS);
+        assert_eq!(theme.saved.as_ref().unwrap().pictures, original.pictures);
+        // Reconstruct the restart from the actual metadata write and untouched saved assets.
+        let (mut restarted, restarted_store) = started(Some(SavedTheme {
+            about,
+            ..original.clone()
+        }));
+        assert!(!restarted.model().preset);
+        assert_eq!(radius(&restarted), Some(9.0));
+        assert_eq!(restarted.saved.as_ref().unwrap().pictures, original.pictures);
+        let about = saved_about(&mut restarted, &restarted_store, Message::ResetOptions);
+        assert_eq!(radius(&restarted), Some(4.0));
+        assert!(!about.options.contains_key("--round"));
+        assert_eq!(
+            about.options.get("--unknown-legacy").map(String::as_str),
+            Some("7px")
+        );
+        assert!(!restarted.model().settings_changed);
+        assert_eq!(restarted.saved.as_ref().unwrap().pictures, original.pictures);
+    }
+
+    #[test]
+    fn resetting_active_declared_options_also_clears_hidden_controls_not_unknown_keys() {
+        let mut original = saved(OPTIONS);
+        original.about.options.insert("--idle".to_owned(), "8px".to_owned());
+        original
+            .about
+            .options
+            .insert("--unknown-legacy".to_owned(), "7px".to_owned());
+        let (mut theme, store) = started(Some(original));
+        assert!(theme.worn.as_ref().unwrap().declares_option("--idle"));
+        assert!(!theme.model().settings.iter().any(|option| option.name == "--idle"));
+        assert!(theme.model().settings_changed, "a hidden declared edit is still active");
+        let _ = saved_about(&mut theme, &store, Message::SidebarResized(365));
+        let _ = saved_about(&mut theme, &store, Message::VoiceChatResized(560));
+        let about = saved_about(&mut theme, &store, Message::ResetOptions);
+        assert!(!about.options.contains_key("--idle"));
+        assert_eq!(
+            about.options.get("--unknown-legacy").map(String::as_str),
+            Some("7px")
+        );
+        assert_eq!(about.sidebar_width, None);
+        assert_eq!(about.voice_chat_width, None);
         assert!(!theme.model().settings_changed);
     }
 

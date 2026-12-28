@@ -188,9 +188,18 @@ impl UiState {
             .collect()
     }
 
+    /// Old builds could remember a known private channel under a guild, never a valid visit.
+    pub(crate) fn drop_private_guild_channels(&mut self, channels: &Channels) {
+        self.last_channel_per_guild.retain(|guild, channel| {
+            guild.is_none()
+                || !channels.by_id.get(channel).is_some_and(crate::chat::dms::is_private)
+        });
+    }
+
     /// Drops the last channels that no longer exist, once the live `READY` says what does: a
     /// channel unknown is dropped, unless its guild is in an outage (it comes back).
     pub(crate) fn drop_gone_channels(&mut self, channels: &Channels, guilds: &Guilds) {
+        self.drop_private_guild_channels(channels);
         self.last_channel_per_guild.retain(|guild, channel| {
             channels.by_id.contains_key(channel)
                 || guild.is_some_and(|guild| {

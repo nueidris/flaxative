@@ -842,6 +842,7 @@ mod tests {
         assert!(matches!(resolve(&images, &source), Source::Placeholder));
 
         images.update(images::Message::Loaded {
+            load_id: images.loading_id(&url).expect("load in flight"),
             url,
             result: Ok(Picture::Still(Handle::from_rgba(1, 1, vec![0, 0, 0, 255]))),
         });

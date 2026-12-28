@@ -23,10 +23,12 @@
 //!
 //! For a capture device (the picker's Devices tab, or a device share; Capture card spec §5,
 //! `StreamSettingsMenuContent.tsx:139,427-445,506-512,812,850-915`): no "Screen share" mode
-//! (it counts as "Gaming"), the sound checkbox is "Capture device audio", no Linux audio
-//! submenus, and while it is on the "Audio device" submenu: "Device audio only" with its
-//! subtext, every audio input but the system default by name, then "Listen to this device"
-//! with its subtext.
+//! (it counts as "Gaming"), the sound checkbox is "Capture device audio", and while it is on
+//! the "Audio device" submenu: "Device audio only" with its subtext, every audio input but
+//! the system default by name, then "Listen to this device" with its subtext. Where the
+//! backend said it routes applications (PipeWire), "Audio sources" and "Audio settings"
+//! come before it: "Entire system audio" and "Include apps" instead of an input, over lists
+//! of the device share's own.
 //!
 //! For an application share (a window, or the game of "Stream <game>"), the same
 //! "Audio sources" submenu holds the window share setting, kept apart from the screen's:
@@ -40,14 +42,14 @@ use flaxative_core::App;
 use flaxative_core::voice::stream::audio_sources::{self, AudioSourceFilter, AudioSourceItem};
 use flaxative_core::voice::stream::device::{
     AUDIO_DEVICE, CAPTURE_DEVICE_AUDIO, DEVICE_AUDIO_ONLY, DEVICE_AUDIO_ONLY_HINT,
-    LISTEN_TO_DEVICE, LISTEN_TO_DEVICE_HINT,
+    LISTEN_TO_DEVICE, LISTEN_TO_DEVICE_HINT, routed_summary,
 };
 use flaxative_core::voice::stream::{
     AudioTargets, QualityOption, StreamSettingsModel, stream_settings_model,
 };
 use flaxative_core::voice::{
-    AudioNode, AudioSourceMatch, LinuxAudioCaptureChange, ScreenShareAudioSourceMode,
-    StreamingMode, WindowShareAudioMode,
+    AudioNode, AudioSourceMatch, DeviceShareAudioMode, LinuxAudioCaptureChange,
+    ScreenShareAudioSourceMode, StreamingMode, WindowShareAudioMode,
 };
 
 use super::{Entry, Message, ShareContext, share_context};
@@ -235,15 +237,17 @@ fn device_audio(app: &App, context: Option<ShareContext>) -> Vec<Entry> {
         .device_audio_input
         .as_deref()
         .filter(|chosen| inputs.iter().any(|input| input.id.0 == *chosen));
+    // Then "Audio sources" says where the sound comes from.
+    let routed = video.device_audio_mode.is_routed();
     let mut entries = vec![Entry::HintedRadio {
         label: DEVICE_AUDIO_ONLY,
         hint: DEVICE_AUDIO_ONLY_HINT,
-        selected: chosen.is_none(),
+        selected: !routed && chosen.is_none() && !video.needs_device_microphone(),
         on_select: Message::DeviceAudioInput(None),
     }];
     entries.extend(inputs.iter().map(|input| Entry::Radio {
         label: input.name.clone(),
-        selected: chosen == Some(input.id.0.as_str()),
+        selected: !routed && chosen == Some(input.id.0.as_str()),
         badge: false,
         on_select: Message::DeviceAudioInput(Some(input.id.0.clone())),
     }));
@@ -262,7 +266,8 @@ fn device_audio(app: &App, context: Option<ShareContext>) -> Vec<Entry> {
 
 /// The "Audio sources" and "Audio settings" submenus, for a screen share (or a share not
 /// started yet) while its sound is captured and the backend did not say it has no PipeWire
-/// (`showManualAudioSources`; audio spec §3.3); nothing otherwise.
+/// (`showManualAudioSources`; audio spec §3.3); for a device share only once the backend
+/// said it routes applications; nothing otherwise.
 fn linux_audio(app: &App, context: Option<ShareContext>) -> Vec<Entry> {
     let nodes: &[AudioNode] = match &app.voice.streams.audio_targets {
         // An application share still offers its two radios (Windows has no sound server
@@ -272,26 +277,28 @@ fn linux_audio(app: &App, context: Option<ShareContext>) -> Vec<Entry> {
         AudioTargets::Listed(nodes) => nodes,
         AudioTargets::NotAsked | AudioTargets::Loading => &[],
     };
-    // A device share's sound is the device's or none (spec §10 D3).
-    if context == Some(ShareContext::Device) || !captures_audio(app, context) {
+    if !captures_audio(app, context) {
         return Vec::new();
     }
-    if context == Some(ShareContext::App) {
-        return vec![window_audio_submenu(app, nodes)];
-    }
-    vec![
-        audio_sources_submenu(app, nodes),
-        audio_settings_submenu(app),
-    ]
+    let sources = match context {
+        Some(ShareContext::App) => return vec![window_audio_submenu(app, nodes)],
+        Some(ShareContext::Device) if app.voice.streams.routes_audio() != Some(true) => {
+            return Vec::new();
+        }
+        _ => audio_sources_submenu(app, nodes, context == Some(ShareContext::Device)),
+    };
+    vec![sources, audio_settings_submenu(app)]
 }
 
-/// "Audio sources: <summary>" (`AudioSourcePickerLinuxSubmenu`): "Capture" with the two
-/// radios, "Include apps", "Exclude from system" (in "system" mode only), each group only
-/// with items, then "Refresh audio sources".
-fn audio_sources_submenu(app: &App, nodes: &[AudioNode]) -> Entry {
+/// Device shares use their own lists. Their capture toggle supplies "No audio".
+fn audio_sources_submenu(app: &App, nodes: &[AudioNode], device: bool) -> Entry {
     let video = &app.machine.voice.settings.video;
     let filter = AudioSourceFilter::from(&video.linux_capture);
-    let mode = video.audio_source_mode;
+    let system = if device {
+        video.device_audio_mode == DeviceShareAudioMode::System
+    } else {
+        video.audio_source_mode == ScreenShareAudioSourceMode::System
+    };
     let mut entries = vec![
         Entry::Label {
             text: CAPTURE,
@@ -299,31 +306,53 @@ fn audio_sources_submenu(app: &App, nodes: &[AudioNode]) -> Entry {
         },
         Entry::Radio {
             label: ENTIRE_SYSTEM_AUDIO.to_owned(),
-            selected: mode == ScreenShareAudioSourceMode::System,
+            selected: system,
             badge: false,
-            on_select: Message::PickSystemAudio,
-        },
-        Entry::Radio {
-            label: NO_AUDIO.to_owned(),
-            selected: mode == ScreenShareAudioSourceMode::None,
-            badge: false,
-            on_select: Message::PickNoAudio,
+            on_select: if device {
+                Message::PickDeviceSystemAudio
+            } else {
+                Message::PickSystemAudio
+            },
         },
     ];
-    let include = audio_sources::menu_items(nodes, filter, &video.audio_include_sources);
+    if !device {
+        entries.push(Entry::Radio {
+            label: NO_AUDIO.to_owned(),
+            selected: video.audio_source_mode == ScreenShareAudioSourceMode::None,
+            badge: false,
+            on_select: Message::PickNoAudio,
+        });
+    }
+    let included = if device {
+        audio_sources::device_include_sources(video)
+    } else {
+        &video.audio_include_sources
+    };
     entries.extend(source_group(
         INCLUDE_APPS,
-        include,
-        &video.audio_include_sources,
-        Message::ToggleIncludeSource,
+        audio_sources::menu_items(nodes, filter, included),
+        included,
+        if device {
+            Message::ToggleDeviceIncludeSource
+        } else {
+            Message::ToggleIncludeSource
+        },
     ));
-    if mode == ScreenShareAudioSourceMode::System {
-        let exclude = audio_sources::menu_items(nodes, filter, &video.audio_exclude_sources);
+    if system {
+        let excluded = if device {
+            &video.device_audio_exclude_sources
+        } else {
+            &video.audio_exclude_sources
+        };
         entries.extend(source_group(
             EXCLUDE_FROM_SYSTEM,
-            exclude,
-            &video.audio_exclude_sources,
-            Message::ToggleExcludeSource,
+            audio_sources::menu_items(nodes, filter, excluded),
+            excluded,
+            if device {
+                Message::ToggleDeviceExcludeSource
+            } else {
+                Message::ToggleExcludeSource
+            },
         ));
     }
     entries.push(Entry::Separator);
@@ -332,11 +361,13 @@ fn audio_sources_submenu(app: &App, nodes: &[AudioNode]) -> Entry {
         danger: false,
         on_press: Message::RefreshAudioSources,
     });
+    let summary = if device {
+        routed_summary(app).map_or_else(|| AUDIO_DEVICE.to_owned(), |routed| routed.text())
+    } else {
+        audio_sources::audio_summary(video).label()
+    };
     Entry::Submenu {
-        label: format!(
-            "{AUDIO_SOURCES_PREFIX}{}",
-            audio_sources::audio_summary(video).label()
-        ),
+        label: format!("{AUDIO_SOURCES_PREFIX}{summary}"),
         entries,
     }
 }

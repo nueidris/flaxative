@@ -92,6 +92,7 @@ pub enum PrefsMember {
     ShowUserAvatarsInCompactMode,
     ChannelTypingIndicatorMode,
     VoiceChannelJoinRequiresDoubleClick,
+    ShowFavorites,
     DmMessagePreviewMode,
     ShowFadedUnreadOnMutedChannels,
     ConfirmBeforeStartingCalls,
@@ -125,6 +126,7 @@ pub enum PrefsChange {
     ShowUserAvatarsInCompactMode(bool),
     ChannelTypingIndicatorMode(ChannelTypingMode),
     VoiceChannelJoinRequiresDoubleClick(bool),
+    ShowFavorites(bool),
     DmMessagePreviewMode(DmMessagePreviewMode),
     ShowFadedUnreadOnMutedChannels(bool),
     ConfirmBeforeStartingCalls(bool),
@@ -166,6 +168,7 @@ impl PrefsChange {
             Self::VoiceChannelJoinRequiresDoubleClick(_) => {
                 PrefsMember::VoiceChannelJoinRequiresDoubleClick
             }
+            Self::ShowFavorites(_) => PrefsMember::ShowFavorites,
             Self::DmMessagePreviewMode(_) => PrefsMember::DmMessagePreviewMode,
             Self::ShowFadedUnreadOnMutedChannels(_) => PrefsMember::ShowFadedUnreadOnMutedChannels,
             Self::ConfirmBeforeStartingCalls(_) => PrefsMember::ConfirmBeforeStartingCalls,
@@ -201,6 +204,7 @@ impl PrefsChange {
             Self::VoiceChannelJoinRequiresDoubleClick(v) => {
                 a.voice_channel_join_requires_double_click = Some(v);
             }
+            Self::ShowFavorites(v) => a.show_favorites = Some(v),
             Self::DmMessagePreviewMode(v) => a.dm_message_preview_mode = v,
             Self::ShowFadedUnreadOnMutedChannels(v) => {
                 a.show_faded_unread_on_muted_channels = Some(v);
@@ -508,6 +512,11 @@ impl SettingsQueue {
     /// Queues changes of synced-preferences members.
     pub(crate) fn change_prefs(&mut self, changes: &[PrefsChange], effects: &mut Effects<'_>) {
         for change in changes {
+            // A stale Favorites switch event can arrive after the snapshot became unreadable.
+            // Do not queue an edit from a disabled/unhydrated control.
+            if matches!(change, PrefsChange::ShowFavorites(_)) && self.view_prefs.is_none() {
+                continue;
+            }
             self.pending.push_pref(*change);
         }
         self.rebuild();
@@ -1191,6 +1200,50 @@ mod tests {
             .to_bytes();
         assert_eq!(h.sent[1].base, Some(PrefsBase(base)), "and based on it");
         assert_eq!(h.sent[1].patch.theme, None);
+    }
+
+    #[test]
+    fn favorites_visibility_uses_the_active_account_snapshot() {
+        let mut first = Harness::new(settings(json!({"synced_preferences": snapshot("1")})));
+        first.act(SettingsAction::WritePrefs(vec![PrefsChange::ShowFavorites(false)]));
+        assert_eq!(
+            first.queue.prefs().map(|prefs| prefs.accessibility.values().show_favorites),
+            Some(false),
+        );
+        let sent = first.sent[0]
+            .patch
+            .synced_preferences
+            .clone()
+            .flatten()
+            .expect("one synced-preferences write");
+        assert!(!SyncedPreferences::decode(&sent)
+            .expect("sent snapshot decodes")
+            .accessibility
+            .values()
+            .show_favorites);
+
+        let second = Harness::new(settings(json!({"synced_preferences": snapshot("2")})));
+        assert_eq!(
+            second.queue.prefs().map(|prefs| prefs.accessibility.values().show_favorites),
+            Some(true),
+            "a fresh account snapshot keeps its own default",
+        );
+    }
+
+    #[test]
+    fn favorites_visibility_unreadable_control_does_not_defer_a_write() {
+        let mut h = Harness::new(settings(json!({"synced_preferences": "!!! not a snapshot"})));
+        assert!(h.queue.prefs_unreadable());
+        h.act(SettingsAction::WritePrefs(vec![PrefsChange::ShowFavorites(false)]));
+        assert!(h.sent.is_empty());
+        h.event(&CoreEvent::Gateway(GatewayEvent::UserSettingsUpdate(
+            settings(json!({"synced_preferences": snapshot("2")})),
+        )));
+        assert!(h.sent.is_empty(), "no delayed write from the previously disabled control");
+        assert!(h.queue.prefs().unwrap().accessibility.values().show_favorites);
+        h.act(SettingsAction::WritePrefs(vec![PrefsChange::ShowFavorites(false)]));
+        assert_eq!(h.sent.len(), 1);
+        assert!(!h.queue.prefs().unwrap().accessibility.values().show_favorites);
     }
 
     #[test]

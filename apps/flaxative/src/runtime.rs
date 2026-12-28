@@ -81,7 +81,8 @@ use flaxative_core::voice::MediaPurpose;
 use flaxative_core::{
     AccountKey, ApiRequest, ApiResult, App, Client, ClientAction, ClientEvent, ClientLoad,
     ClientSnapshot, CoreConfig, CoreError, CoreEvent, Effect, EffectId, GatewayState,
-    LocalSettings, Notification, PersistOp, PersistResult, Scope, WindowCommand, effect_scope,
+    LocalSettings, Notification, NotificationScope, PersistOp, PersistResult, Scope, WindowCommand,
+    effect_scope,
 };
 use flaxative_platform::NotificationIcon;
 use flaxative_platform::keep_awake::KeepAwake;
@@ -1156,6 +1157,7 @@ pub(crate) enum IoEvent {
         key: AccountKey,
         channel_id: Snowflake,
         message_id: Snowflake,
+        scope: Option<NotificationScope>,
         /// The notification server's activation token: the window is raised with it (#941).
         activation_token: Option<ActivationToken>,
     },
@@ -2380,6 +2382,8 @@ fn summary(app: &App) -> String {
         Auth::LoggedOut { error: Some(error) } => format!("logged out ({error:?})"),
         Auth::Discovering => "discovering the instance".to_owned(),
         Auth::LoggingIn => "logging in".to_owned(),
+        // Never the login, the ticket or the code.
+        Auth::Identifying => "signing in by identifier".to_owned(),
         Auth::Registering => "registering".to_owned(),
         Auth::Recovering => "recovering the account".to_owned(),
         Auth::AwaitingTotp { .. } => "waiting for a TOTP code".to_owned(),
@@ -2558,6 +2562,7 @@ impl Executor {
                 key,
                 channel_id,
                 message_id,
+                scope,
                 activation_token,
             } => self.dispatch_activated(
                 activation_token,
@@ -2565,6 +2570,7 @@ impl Executor {
                     key,
                     channel_id,
                     message_id,
+                    scope,
                 }),
             ),
             IoEvent::Activated { token, event } => {
@@ -2916,6 +2922,11 @@ impl Executor {
         tokens_before: &[(AccountKey, Option<SecretString>)],
     ) {
         for (key, effect) in effects {
+            // A tray Quit (or a close that really quits) is a Window effect, not Shell::Quit.
+            // Trace it before dispatch, without changing the existing window/shutdown path.
+            if matches!(&effect, Effect::Window(WindowCommand::Quit)) {
+                record_shell_quit_request();
+            }
             crate::voice_rt::log_effect(key, &effect);
             match effect {
                 Effect::Update(UpdateCommand::Apply { version, relaunch }) => {
@@ -3118,19 +3129,27 @@ pub(crate) async fn perform(
         ref progress,
     } = *services;
     Ok(match req {
-        ApiRequest::Discover => {
-            ApiResult::Discover(retry_get(GET_BACKOFF, || client.discover()).await?)
-        }
+        ApiRequest::Discover => ApiResult::Discovered {
+            id,
+            instance: client.instance().clone(),
+            answer: Box::new(retry_get(GET_BACKOFF, || client.discover()).await?),
+        },
         ApiRequest::Login { login, password } => {
             let request = LoginRequest {
                 login,
                 password: password.expose_secret().to_owned(),
             };
-            ApiResult::Login(client.login(&request).await?)
+            ApiResult::LoginAnswered {
+                id,
+                instance: client.instance().clone(),
+                answer: Box::new(client.login(&request).await?),
+            }
         }
-        ApiRequest::LoginTotp { ticket, code } => {
-            ApiResult::LoginTotp(client.login_totp(&MfaTotpRequest { code, ticket }).await?)
-        }
+        ApiRequest::LoginTotp { ticket, code } => ApiResult::LoginTotpAnswered {
+            id,
+            instance: client.instance().clone(),
+            answer: Box::new(client.login_totp(&MfaTotpRequest { code, ticket }).await?),
+        },
         ApiRequest::Register(form) => match client.register(&form.request()).await? {
             RegisterOutcome::Answered(answer) => ApiResult::Registered(answer),
             RegisterOutcome::Refused(fields) => ApiResult::RegistrationRefused(fields),
@@ -3145,6 +3164,15 @@ pub(crate) async fn perform(
         ApiRequest::ConfirmWebApp { origin } => ApiResult::WebAppConfirmed {
             api: fluxer_api::web_app_api(&origin).await?,
             origin,
+        },
+        // A public-only HTTP client reads the discovery-selected summary. It has no account
+        // headers or cookies, and never follows a redirect to another host.
+        ApiRequest::FetchStatusPage { page } => ApiResult::StatusPageRead {
+            id,
+            events: match templates {
+                Some(templates) => templates.status_events(&page).await,
+                None => None,
+            },
         },
         // A username change on an instance with tags (#1093).
         ApiRequest::CheckUsernameTag {
@@ -3209,6 +3237,42 @@ pub(crate) async fn perform(
                 .cancel_handoff(&code, poll_secret.expose_secret())
                 .await?;
             ApiResult::BrowserSignInCancelled
+        }
+        // Identifier-first sign-in (#29): sent without a token (`account_link.rs`); the ticket
+        // and the code go only into the bodies, never into a log line.
+        ApiRequest::Identify { serial, request, .. } => match client.identify(&request).await? {
+            FormOutcome::Answered(answer) => ApiResult::Identified { serial, answer },
+            FormOutcome::Refused(fields) => ApiResult::IdentifyRefused { serial, fields },
+        },
+        ApiRequest::SendSignInCode { serial, ticket } => {
+            let request = fluxer_proto::EmailCodeSendRequest {
+                ticket: ticket.expose_secret().to_owned(),
+            };
+            match client.send_email_code(&request).await? {
+                FormOutcome::Answered(answer) => ApiResult::SignInCodeSent { serial, answer },
+                FormOutcome::Refused(fields) => ApiResult::IdentifyRefused { serial, fields },
+            }
+        }
+        ApiRequest::VerifySignInCode {
+            serial,
+            ticket,
+            code,
+            consent,
+            global_name,
+        } => {
+            let request = fluxer_proto::EmailCodeVerifyRequest {
+                ticket: ticket.expose_secret().to_owned(),
+                code: code.expose_secret().to_owned(),
+                consent,
+                global_name,
+            };
+            match client.verify_email_code(&request).await? {
+                FormOutcome::Answered(answer) => ApiResult::SignInCodeVerified {
+                    serial,
+                    answer: Box::new(answer),
+                },
+                FormOutcome::Refused(fields) => ApiResult::IdentifyRefused { serial, fields },
+            }
         }
         // The link signs this client in with the request's own token (#1366).
         ApiRequest::Logout | ApiRequest::RevokeLogin { .. } => {
@@ -4308,6 +4372,9 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
         | ApiRequest::StartBrowserSignIn { .. }
         | ApiRequest::PollBrowserSignIn { .. }
         | ApiRequest::CancelBrowserSignIn { .. }
+        | ApiRequest::Identify { .. }
+        | ApiRequest::SendSignInCode { .. }
+        | ApiRequest::VerifySignInCode { .. }
         | ApiRequest::Register(_)
         | ApiRequest::RecoverAccount(_)
         | ApiRequest::CheckResetToken(_)
@@ -4316,6 +4383,7 @@ pub async fn perform_chat(client: &ApiClient, req: ApiRequest) -> Result<ApiResu
         | ApiRequest::CheckUsernameTag { .. }
         | ApiRequest::UsernameAvailability { .. }
         | ApiRequest::ConfirmWebApp { .. }
+        | ApiRequest::FetchStatusPage { .. }
         | ApiRequest::ResetPassword { .. }
         | ApiRequest::Logout
         | ApiRequest::RevokeLogin { .. }
@@ -5250,6 +5318,7 @@ fn notify_worker(
                 key,
                 channel_id: notification.channel_id,
                 message_id: notification.message_id,
+                scope: notification.scope,
                 activation_token: clicked.activation_token.clone(),
             });
         })
@@ -6865,6 +6934,11 @@ mod tests {
             body: "ping".to_owned(),
             channel_id,
             message_id: Snowflake(1),
+            scope: Some(if channel_id == DM {
+                NotificationScope::DirectMessages
+            } else {
+                NotificationScope::Guild(Snowflake(2))
+            }),
             icon: None,
         }
     }
@@ -6924,6 +6998,7 @@ mod tests {
                     key,
                     channel_id,
                     message_id,
+                    scope,
                     activation_token,
                 } => {
                     assert_eq!(
@@ -6931,6 +7006,16 @@ mod tests {
                         Some(CLICK_TOKEN),
                         "the click's activation token"
                     );
+                    let queued = queued
+                        .iter()
+                        .rev()
+                        .find(|(owner, notice)| {
+                            *owner == key
+                                && notice.channel_id == channel_id
+                                && notice.message_id == message_id
+                        })
+                        .expect("the clicked account and notification");
+                    assert_eq!(scope, queued.1.scope, "the click's navigation scope");
                     clicks.push((key, channel_id, message_id));
                 }
                 _ => panic!("unexpected event from the notify worker"),

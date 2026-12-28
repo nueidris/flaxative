@@ -85,6 +85,7 @@ fn child_side() {
             body: "never shown".to_owned(),
             channel_id: Snowflake(1),
             message_id: Snowflake(2),
+            scope: None,
             icon: None,
         };
         notifier

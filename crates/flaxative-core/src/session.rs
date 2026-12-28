@@ -25,17 +25,26 @@
 //! Registration (#1349) runs on the same states, with [`Auth::Registering`] while the form
 //! is on its way; [`crate::registration`] draws its flow. So does "Forgot your password?"
 //! (#1350), with [`Auth::Recovering`] while a recovery request is on its way;
-//! [`crate::recovery`] draws its flow.
+//! [`crate::recovery`] draws its flow. An instance that advertises it asks for the login first
+//! (official fluxer #4950), with [`Auth::Identifying`] while one of those requests is on its
+//! way; [`crate::identify`] draws its flow.
 //!
-//! REST answers carry no request id, so they are matched by state: an answer that arrives in
-//! a state that is not waiting for it (the user cancelled meanwhile) is dropped. Failures do
-//! carry the [`EffectId`] and are matched by it.
+//! Most REST answers carry no request id, so they are matched by state: an answer that arrives
+//! in a state that is not waiting for it (the user cancelled meanwhile) is dropped. A discovery
+//! answer names its request and the instance asked ([`ApiResult::Discovered`]), as everything
+//! after it goes where it says; so do a password login's and its second factor's
+//! ([`ApiResult::LoginAnswered`], [`ApiResult::LoginTotpAnswered`]), as a second attempt waits in
+//! the same state as the cancelled first. Failures carry the [`EffectId`] and are matched by it; an
+//! unauthorized answer to a request of before the login says nothing about the login's token.
 
 use fluxer_proto::limits::LimitConfig;
 use fluxer_proto::models::GifConfig;
 use fluxer_proto::{
-    AuthToken, Endpoints, GatewayEvent, LoginResponse, RegisterResponse, SoundboardSound,
-    SelfAssignableRolesAssignment, UserPartial, UserPrivate, UserSettings, WellKnown,
+    AuthToken, EmailCodePurpose, EmailCodeSendResponse, EmailCodeVerifyResponse, Endpoints,
+    GatewayEvent, IdentifiedAccount, IdentifiedRegistration, IdentifiedRegistrationMode,
+    IdentifyRequest, IdentifyResponse, LoginResponse, RegisterResponse,
+    SelfAssignableRolesAssignment, SignInMethod, SoundboardSound, Timestamp, UserPartial,
+    UserPrivate, UserSettings, WellKnown,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
@@ -43,15 +52,20 @@ use std::time::Duration;
 
 use url::Url;
 
+use crate::app::same_installation;
 use crate::browser_signin::{self, BrowserAction, BrowserFailure, BrowserSignIn, Outcome};
 use crate::effect::{ApiRequest, Effect, Effects, PersistOp};
 use crate::error::{AuthError, CoreError};
 use crate::event::{ApiResult, CoreEvent, GatewayState, PersistResult, UserAction};
+use crate::identify::{
+    self, Identify, IdentifyAction, IdentifyError, IdentifyStep, Refusal, Request,
+};
 use crate::ids::{EffectId, TimerId};
 use crate::recovery::{self, LinkStep, Recovery, RecoveryAction};
 use crate::registration::{
     Registration, RegistrationError, RegistrationForm, collect_field_errors,
 };
+use crate::status_page::StatusWatch;
 
 /// A recovery kit answered with a second factor this client cannot answer (a passkey or a
 /// security key, #1534): the recovery is finished in the web app.
@@ -90,6 +104,9 @@ pub enum Auth {
     /// "Sign in with your browser" (#1534): the hand-off is starting, or the browser has been
     /// sent to the web app and the client waits for its approval (see [`Session::browser`]).
     Browser,
+    /// A request of the identifier-first sign-in is on its way: how the login signs in, the
+    /// email with a code, or the check of the code (see [`Session::identify`]).
+    Identifying,
     /// The registration form was sent (`POST /auth/register`), waiting for the answer
     /// (#1349; see [`Session::registration`]).
     Registering,
@@ -280,6 +297,9 @@ pub struct Session {
     /// The instance's community guidelines, for the note of "Create a community" (#604).
     /// Set by discovery.
     pub guidelines: Option<fluxer_proto::models::CommunityGuidelines>,
+    /// The instance's status page and what it lists. The page is set by discovery, forgotten
+    /// when the instance changes.
+    pub status_page: StatusWatch,
     /// The instance's stock community on a single-community instance
     /// ([`WellKnown::stock_community`]), which nobody may delete. Set by discovery,
     /// forgotten when the instance changes.
@@ -299,6 +319,22 @@ pub struct Session {
     /// The instance each recent start was sent to, by serial (at most
     /// [`RECENT_STARTS`]): a late answer is withdrawn only on its own instance.
     browser_starts: Vec<(u64, Url)>,
+    /// The instance asks for the login first ([`WellKnown::identifier_first`], official fluxer
+    /// #4950). Set by discovery, forgotten when the instance changes. While it is `false` the
+    /// login screen shows the password form and no identify request is sent.
+    pub identifier_first: bool,
+    /// The instance can email sign-in codes ([`WellKnown::email_codes`]). Set by discovery.
+    pub email_codes: bool,
+    /// The identifier-first sign-in: its step, the login and the ticket.
+    pub identify: Identify,
+    /// A discovery was cancelled before its answer came: an answer that names no request may
+    /// be that one's, perhaps of another instance, and is dropped from then on.
+    discovery_abandoned: bool,
+    /// The same of a password login or its second factor.
+    login_abandoned: bool,
+    /// The first request id of the current login: an unauthorized answer to an earlier
+    /// request says nothing about its token.
+    session_from: EffectId,
 }
 
 /// Read-only account rollout state from authenticated `GET /experiments`.
@@ -421,12 +457,19 @@ impl Session {
             emails_enabled: false,
             interaction_tier_enforced: false,
             guidelines: None,
+            status_page: StatusWatch::default(),
             stock_community: None,
             personal_notes_enabled: true,
             recovery: Recovery::default(),
             browser: BrowserSignIn::default(),
             browser_serial: 0,
             browser_starts: Vec::new(),
+            identifier_first: false,
+            email_codes: false,
+            identify: Identify::default(),
+            discovery_abandoned: false,
+            login_abandoned: false,
+            session_from: EffectId(0),
         }
     }
 
@@ -463,15 +506,14 @@ impl Session {
     /// answer (multi-instance plan, Task 16: another user is another account).
     pub(crate) fn login_answer_user<'a>(&self, result: &'a ApiResult) -> Option<&'a UserPartial> {
         match result {
-            ApiResult::Login(LoginResponse::Ok(token))
-                if matches!(self.auth, Auth::LoggingIn) && self.restoring.is_none() =>
-            {
-                Some(&token.user)
+            ApiResult::Login(_) | ApiResult::LoginAnswered { .. } => {
+                match self.awaited_login(result)? {
+                    LoginResponse::Ok(token) => Some(&token.user),
+                    LoginResponse::Mfa { .. } => None,
+                }
             }
-            ApiResult::LoginTotp(token)
-                if matches!(self.auth, Auth::AwaitingTotp { .. }) && self.in_flight.is_some() =>
-            {
-                Some(&token.user)
+            ApiResult::LoginTotp(_) | ApiResult::LoginTotpAnswered { .. } => {
+                self.awaited_code(result).map(|token| &token.user)
             }
             // A new user registered signs in with it.
             ApiResult::Registered(RegisterResponse::Ok(token))
@@ -501,6 +543,12 @@ impl Session {
             {
                 answer.user.as_ref()
             }
+            // An emailed code's session, when it answers the check this session waits for.
+            ApiResult::SignInCodeVerified { serial, answer }
+                if self.awaits_identify(*serial, Request::Verify) =>
+            {
+                identify::session_of(answer).map(|token| &token.user)
+            }
             _ => None,
         }
     }
@@ -513,6 +561,11 @@ impl Session {
             ApiResult::Login(LoginResponse::Ok(token))
             | ApiResult::LoginTotp(token)
             | ApiResult::PasswordReset(LoginResponse::Ok(token)) => token.token.clone(),
+            ApiResult::LoginAnswered { answer, .. } => match &**answer {
+                LoginResponse::Ok(token) => token.token.clone(),
+                LoginResponse::Mfa { .. } => return None,
+            },
+            ApiResult::LoginTotpAnswered { answer, .. } => answer.token.clone(),
             ApiResult::Registered(RegisterResponse::Ok(token)) => token.token.clone(),
             ApiResult::AccountRecovered(answer) => match &answer.login {
                 LoginResponse::Ok(token) => token.token.clone(),
@@ -520,6 +573,9 @@ impl Session {
             },
             ApiResult::BrowserSignInStatus { answer, .. } => {
                 browser_signin::completed_token(answer)?.token
+            }
+            ApiResult::SignInCodeVerified { answer, .. } => {
+                identify::session_of(answer)?.token.clone()
             }
             _ => return None,
         };
@@ -535,11 +591,98 @@ impl Session {
             ApiResult::AccountRecovered(_) | ApiResult::PasswordReset(_) => {
                 matches!(self.auth, Auth::Recovering)
             }
-            ApiResult::LoginTotp(_) => {
-                matches!(self.auth, Auth::AwaitingTotp { .. }) && self.recovery.code_ends_sessions
+            ApiResult::LoginTotp(_) | ApiResult::LoginTotpAnswered { .. } => {
+                self.awaited_code(result).is_some() && self.recovery.code_ends_sessions
             }
             _ => false,
         }
+    }
+
+    /// The user and token `event` would finish signing in here: a login's answer this session
+    /// waits for, or "Done" on the new recovery key's card.
+    pub(crate) fn completes_sign_in(
+        &self,
+        event: &CoreEvent,
+    ) -> Option<(fluxer_proto::Snowflake, SecretString)> {
+        match event {
+            CoreEvent::Api(result) => {
+                let user = self.login_answer_user(result)?.id;
+                Some((user, self.login_answer_token(result)?))
+            }
+            CoreEvent::User(UserAction::Recovery(RecoveryAction::Done))
+                if matches!(self.auth, Auth::LoggedOut { .. })
+                    && self.recovery.new_kit.as_ref().is_some_and(|kit| kit.saved) =>
+            {
+                let token = self.recovery.signs_in.as_ref()?;
+                Some((token.user.id, SecretString::from(token.token.clone())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends the sign-in `event` would finish ([`Session::completes_sign_in`]) without taking
+    /// its session: [`AuthError::OtherInstallation`]. A recovery's new key still shows, as the
+    /// server has replaced the old one already; its "Done" then signs nothing in.
+    pub(crate) fn refuse_sign_in(&mut self, event: &CoreEvent) {
+        let kit = match event {
+            CoreEvent::Api(ApiResult::AccountRecovered(answer)) => Some(Recovery::new_kit(
+                &answer.recovery_key,
+                answer.recovery_kit_created_at,
+            )),
+            _ => self.recovery.kit_after_code.take(),
+        };
+        // Answered: nothing of this attempt is still on its way.
+        self.in_flight = None;
+        self.log_out(Some(AuthError::OtherInstallation));
+        self.close_sign_in_flows();
+        if let Some(kit) = kit {
+            self.recovery.open = true;
+            self.recovery.new_kit = Some(kit);
+        }
+    }
+
+    /// Whether the request `id`, sent to `instance`, is the one on its way.
+    fn awaits_request(&self, id: EffectId, instance: &Url) -> bool {
+        self.in_flight == Some(id) && same_installation(instance, &self.instance)
+    }
+
+    /// The answer `result` has for the password login on its way; `None` for a cancelled one's.
+    fn awaited_login<'a>(&self, result: &'a ApiResult) -> Option<&'a LoginResponse> {
+        if !matches!(self.auth, Auth::LoggingIn) || self.restoring.is_some() {
+            return None;
+        }
+        match result {
+            ApiResult::LoginAnswered {
+                id,
+                instance,
+                answer,
+            } if self.awaits_request(*id, instance) => Some(&**answer),
+            ApiResult::Login(answer) if !self.login_abandoned => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// The session `result` has for the second factor's code being checked; `None` for a
+    /// cancelled one's.
+    fn awaited_code<'a>(&self, result: &'a ApiResult) -> Option<&'a AuthToken> {
+        if !matches!(self.auth, Auth::AwaitingTotp { .. }) || self.in_flight.is_none() {
+            return None;
+        }
+        match result {
+            ApiResult::LoginTotpAnswered {
+                id,
+                instance,
+                answer,
+            } if self.awaits_request(*id, instance) => Some(&**answer),
+            ApiResult::LoginTotp(answer) if !self.login_abandoned => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// The request on its way was answered, and another account took the answer: ending the
+    /// attempt here leaves no late answer behind.
+    pub(crate) fn answered_elsewhere(&mut self) {
+        self.in_flight = None;
     }
 
     /// Whether the last check of the stored token could not reach the instance and the next
@@ -667,11 +810,11 @@ impl Session {
             .unwrap_or_default()
     }
 
-    pub(crate) fn reduce(&mut self, event: &CoreEvent, effects: &mut Effects<'_>) {
+    pub(crate) fn reduce(&mut self, event: &CoreEvent, now: Timestamp, effects: &mut Effects<'_>) {
         match event {
             CoreEvent::User(action) => self.on_user(action, effects),
-            CoreEvent::Api(result) => self.on_api(result, effects),
-            CoreEvent::EffectFailed { id, error } => self.on_failed(*id, error, effects),
+            CoreEvent::Api(result) => self.on_api(result, now, effects),
+            CoreEvent::EffectFailed { id, error } => self.on_failed(*id, error, now, effects),
             CoreEvent::GatewayState(state) => {
                 self.gateway = state.clone();
                 if *state == GatewayState::AuthFailed {
@@ -693,6 +836,10 @@ impl Session {
             }
             CoreEvent::Timer(id) if self.browser.owns_timer(*id) => {
                 self.on_browser_timer(*id, effects);
+            }
+            CoreEvent::Timer(id) if self.identify.owns_timer(*id) => self.on_identify_timer(*id),
+            CoreEvent::Timer(id) if self.status_page.owns_timer(*id) => {
+                self.status_page.timer_fired();
             }
             CoreEvent::Timer(_)
             | CoreEvent::Persisted(PersistResult::Ok | PersistResult::StatusToken(_))
@@ -717,6 +864,8 @@ impl Session {
             | CoreEvent::RequestProgress { .. }
             | CoreEvent::VoiceNote(_) => {}
         }
+        let signed_in = self.user().is_some();
+        self.status_page.sync(signed_in, effects);
     }
 
     /// The startup load: adopt the saved instance and, with a stored token, check it.
@@ -750,8 +899,7 @@ impl Session {
             self.auth = Auth::LoggingIn;
             self.in_flight = Some(effects.api(ApiRequest::Me));
         } else {
-            self.auth = Auth::Discovering;
-            self.in_flight = Some(effects.api(ApiRequest::Discover));
+            self.discover(effects);
         }
     }
 
@@ -786,8 +934,13 @@ impl Session {
         self.emails_enabled = false;
         self.interaction_tier_enforced = false;
         self.guidelines = None;
+        self.status_page = StatusWatch::default();
         self.stock_community = None;
         self.personal_notes_enabled = true;
+        self.identifier_first = false;
+        self.email_codes = false;
+        // A ticket is the instance's.
+        self.identify.reset();
         self.registration.policy = None;
         // A registration link's code is the instance's (#1550).
         self.registration.link = None;
@@ -834,8 +987,7 @@ impl Session {
                     self.send_login(credentials, effects);
                 } else {
                     self.credentials = Some(credentials);
-                    self.auth = Auth::Discovering;
-                    self.in_flight = Some(effects.api(ApiRequest::Discover));
+                    self.discover(effects);
                 }
             }
             UserAction::SubmitTotp { code } => {
@@ -875,6 +1027,8 @@ impl Session {
                 self.registration.link = None;
                 self.registration.clear_outcome();
                 self.registration.helpers = crate::registration::UsernameHelpers::default();
+                // The address it was filled in with.
+                self.identify.reset();
             }
             UserAction::SubmitRegistration(form) => self.submit_registration(form, effects),
             UserAction::RegistrationNames {
@@ -890,6 +1044,7 @@ impl Session {
             }
             UserAction::Recovery(action) => self.on_recovery(action, effects),
             UserAction::BrowserSignIn(action) => self.on_browser(action, effects),
+            UserAction::Identify(action) => self.on_identify(action, effects),
             UserAction::Logout => match self.auth {
                 Auth::LoggedIn { .. } => {
                     // The API call goes first: it still needs the token the next two drop.
@@ -911,6 +1066,10 @@ impl Session {
                 | Auth::Recovering => {
                     self.log_out(None);
                 }
+                Auth::Identifying => {
+                    self.log_out(None);
+                    self.identify.reset();
+                }
                 // The code is withdrawn on the server too.
                 Auth::Browser => self.cancel_browser(None, effects),
                 Auth::LoggedOut { .. } => {}
@@ -919,7 +1078,84 @@ impl Session {
         }
     }
 
-    fn on_api(&mut self, result: &ApiResult, effects: &mut Effects<'_>) {
+    /// Asks the instance for its discovery document; [`Self::discovered`] goes on from there.
+    fn discover(&mut self, effects: &mut Effects<'_>) {
+        self.auth = Auth::Discovering;
+        self.in_flight = Some(effects.api(ApiRequest::Discover));
+    }
+
+    /// The discovery on its way was answered: learns what the instance is and does what the
+    /// discovery was for.
+    fn discovered(&mut self, well_known: &WellKnown, effects: &mut Effects<'_>) {
+        self.in_flight = None;
+        self.endpoints = Some(well_known.endpoints.clone());
+        self.unique_usernames = well_known.uses_unique_usernames();
+        self.username_sign_in = well_known
+            .features
+            .get("account_identity")
+            .and_then(|value| value.as_str())
+            == Some("username");
+        self.limits.clone_from(&well_known.limits);
+        self.premium_features = shows_premium_features(well_known);
+        self.gif = well_known.gif.as_deref().cloned();
+        self.presigned_uploads = well_known
+            .features
+            .get("presigned_attachment_uploads")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        self.presence_activities = well_known.presence_activities();
+        self.member_cosmetics = well_known.member_cosmetics();
+        self.game_icons = well_known.game_icons();
+        self.personal_nameplates_advertised = well_known.personal_nameplates();
+        self.flag_banners_advertised = well_known.flag_banners();
+        self.guild_tags_advertised = well_known.guild_tags();
+        self.nameplate_switches_advertised = well_known.nameplate_switches();
+        self.unread_counts_advertised = well_known.unread_counts();
+        self.soundboard_advertised = well_known.soundboard();
+        self.registration.policy = Some(well_known.registration());
+        self.guidelines = well_known.community_guidelines();
+        self.status_page.set_page(well_known.status_page());
+        self.emails_enabled = well_known
+            .features
+            .get("emails_enabled")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        self.interaction_tier_enforced = well_known
+            .features
+            .get("interaction_tier")
+            .and_then(|value| value.as_str())
+            == Some("enforced");
+        self.stock_community = well_known.stock_community();
+        self.personal_notes_enabled = well_known.personal_notes_enabled();
+        self.identifier_first = well_known.identifier_first();
+        self.email_codes = well_known.email_codes();
+        if let Some(form) = self.registration.form.take() {
+            self.log_out(None);
+            self.send_registration(form, effects);
+            return;
+        }
+        if self.browser.pending_start {
+            self.browser.pending_start = false;
+            self.send_browser_start(effects);
+            return;
+        }
+        if self.identify.pending_start {
+            self.identify.pending_start = false;
+            self.send_identify(effects);
+            return;
+        }
+        match self.credentials.take() {
+            Some(credentials) => self.send_login(credentials, effects),
+            // The stored-token path: ask the instance who the token belongs to.
+            None if self.restoring.is_some() => {
+                self.auth = Auth::LoggingIn;
+                self.in_flight = Some(effects.api(ApiRequest::Me));
+            }
+            None => self.log_out(None),
+        }
+    }
+
+    fn on_api(&mut self, result: &ApiResult, now: Timestamp, effects: &mut Effects<'_>) {
         match result {
             // The probe answered 200: the instance has the soundboard. Only the answer to
             // the probe on its way counts (not one of an earlier session or instance); its
@@ -934,96 +1170,81 @@ impl Session {
                     self.probed_sounds = Some(sounds.clone());
                 }
             }
-            ApiResult::Discover(well_known) => {
-                if !matches!(self.auth, Auth::Discovering) {
+            ApiResult::Discovered {
+                id,
+                instance,
+                answer,
+            } => {
+                if !matches!(self.auth, Auth::Discovering) || !self.awaits_request(*id, instance) {
                     tracing::debug!("dropping a discovery answer nobody is waiting for");
                     return;
                 }
-                self.in_flight = None;
-                self.endpoints = Some(well_known.endpoints.clone());
-                self.unique_usernames = well_known.uses_unique_usernames();
-                self.username_sign_in = well_known
-                    .features
-                    .get("account_identity")
-                    .and_then(|value| value.as_str())
-                    == Some("username");
-                self.limits.clone_from(&well_known.limits);
-                self.premium_features = shows_premium_features(well_known);
-                self.gif = well_known.gif.as_deref().cloned();
-                self.presigned_uploads = well_known
-                    .features
-                    .get("presigned_attachment_uploads")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false);
-                self.presence_activities = well_known.presence_activities();
-                self.member_cosmetics = well_known.member_cosmetics();
-                self.game_icons = well_known.game_icons();
-                self.personal_nameplates_advertised = well_known.personal_nameplates();
-                self.flag_banners_advertised = well_known.flag_banners();
-                self.guild_tags_advertised = well_known.guild_tags();
-                self.nameplate_switches_advertised = well_known.nameplate_switches();
-                self.unread_counts_advertised = well_known.unread_counts();
-                self.soundboard_advertised = well_known.soundboard();
-                self.registration.policy = Some(well_known.registration());
-                self.guidelines = well_known.community_guidelines();
-                self.emails_enabled = well_known
-                    .features
-                    .get("emails_enabled")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false);
-                self.interaction_tier_enforced = well_known
-                    .features
-                    .get("interaction_tier")
-                    .and_then(|value| value.as_str())
-                    == Some("enforced");
-                self.stock_community = well_known.stock_community();
-                self.personal_notes_enabled = well_known.personal_notes_enabled();
-                if let Some(form) = self.registration.form.take() {
-                    self.log_out(None);
-                    self.send_registration(form, effects);
-                    return;
-                }
-                if self.browser.pending_start {
-                    self.browser.pending_start = false;
-                    self.send_browser_start(effects);
-                    return;
-                }
-                match self.credentials.take() {
-                    Some(credentials) => self.send_login(credentials, effects),
-                    // The stored-token path: ask the instance who the token belongs to.
-                    None if self.restoring.is_some() => {
-                        self.auth = Auth::LoggingIn;
-                        self.in_flight = Some(effects.api(ApiRequest::Me));
-                    }
-                    None => self.log_out(None),
-                }
+                self.discovered(answer, effects);
             }
-            ApiResult::Login(response) => {
-                if !matches!(self.auth, Auth::LoggingIn) || self.restoring.is_some() {
+            ApiResult::Discover(well_known) => {
+                if !matches!(self.auth, Auth::Discovering) || self.discovery_abandoned {
+                    tracing::debug!("dropping a discovery answer that names no request");
+                    return;
+                }
+                self.discovered(well_known, effects);
+            }
+            ApiResult::Login(_) | ApiResult::LoginAnswered { .. } => {
+                let Some(response) = self.awaited_login(result) else {
                     tracing::debug!("dropping a login answer nobody is waiting for");
                     return;
+                };
+                self.login_answered(response, effects);
+            }
+            ApiResult::Identified { serial, answer } => {
+                if !self.awaits_identify(*serial, Request::Identify) {
+                    tracing::debug!("dropping an identify answer nobody is waiting for");
+                    return;
                 }
-                self.in_flight = None;
-                match response {
-                    LoginResponse::Ok(auth_token) => self.finish_login(auth_token, effects),
-                    LoginResponse::Mfa {
-                        ticket,
-                        totp,
-                        allowed_methods,
+                self.identified(answer, effects);
+            }
+            ApiResult::SignInCodeSent { serial, answer } => {
+                if !self.awaits_identify(*serial, Request::Send) {
+                    tracing::debug!("dropping a code's times nobody is waiting for");
+                    return;
+                }
+                self.code_sent(answer, now, effects);
+            }
+            ApiResult::SignInCodeVerified { serial, answer } => {
+                if !self.awaits_identify(*serial, Request::Verify) {
+                    tracing::debug!("dropping a code's answer nobody is waiting for");
+                    return;
+                }
+                let signs_up = self.identify.signs_up();
+                self.identify.reset();
+                match &**answer {
+                    EmailCodeVerifyResponse::Login(response) => {
+                        self.login_answered(response, effects);
+                    }
+                    EmailCodeVerifyResponse::PendingApproval {
+                        registration_pending_approval: true,
                         ..
-                    } => {
-                        if *totp || allowed_methods.iter().any(|method| method == "totp") {
-                            self.auth = Auth::AwaitingTotp {
-                                ticket: ticket.clone(),
-                            };
-                        } else {
-                            // A passkey or a security key: the browser can use it (#1534).
-                            self.log_out(Some(AuthError::SecondFactorUnsupported {
-                                methods: allowed_methods.clone(),
-                            }));
-                        }
+                    } if signs_up => {
+                        self.log_out(None);
+                        self.registration.clear_outcome();
+                        self.registration.open = true;
+                        self.registration.pending_approval = true;
+                    }
+                    EmailCodeVerifyResponse::PendingApproval { .. } => {
+                        self.end_identify(IdentifyError::BadAnswer);
                     }
                 }
+            }
+            ApiResult::IdentifyRefused { serial, fields } => {
+                if !matches!(self.auth, Auth::Identifying)
+                    || self.in_flight.is_none()
+                    || !self.identify.awaits_any(*serial)
+                {
+                    tracing::debug!("dropping a sign-in refusal nobody is waiting for");
+                    return;
+                }
+                let refusal = identify::refusal_of_fields(fields);
+                let shown = identify::shown_fields(fields, &self.identify);
+                self.identify_failed(refusal, shown, None, effects);
             }
             ApiResult::Registered(response) => {
                 if !matches!(self.auth, Auth::Registering) {
@@ -1053,11 +1274,11 @@ impl Session {
                 self.log_out(None);
                 self.registration.refused(errors);
             }
-            ApiResult::LoginTotp(auth_token) => {
-                if !matches!(self.auth, Auth::AwaitingTotp { .. }) || self.in_flight.is_none() {
+            ApiResult::LoginTotp(_) | ApiResult::LoginTotpAnswered { .. } => {
+                let Some(auth_token) = self.awaited_code(result) else {
                     tracing::debug!("dropping an MFA answer nobody is waiting for");
                     return;
-                }
+                };
                 self.in_flight = None;
                 // A recovery's code was accepted: its new key works from now on and shows
                 // before the account signs in (#1350).
@@ -1157,6 +1378,14 @@ impl Session {
                         self.auth = Auth::LoggedOut { error: None };
                         self.refuse_link_origin(origin);
                     }
+                }
+            }
+            ApiResult::StatusPageRead { id, events } => {
+                if !self
+                    .status_page
+                    .answered(*id, events.as_deref(), now, effects)
+                {
+                    tracing::debug!("dropping a status page's answer nobody is waiting for");
                 }
             }
             ApiResult::ResetTokenChecked { valid } => {
@@ -1275,13 +1504,10 @@ impl Session {
             }
             // The profile save's answer is the user as changed (Profile plan, Task 3).
             // Disabling or deleting the account revokes every session (Settings spec §8.6):
-            // signed out by the server, as after "Log out" without its request.
+            // signed out by the server, as after "Log out" without its request. The client
+            // then forgets a deleted one (`Client::confirms_deletion`).
             ApiResult::AccountDisabled | ApiResult::AccountDeleted(_) => {
-                if matches!(self.auth, Auth::LoggedIn { .. }) {
-                    effects.push(Effect::DisconnectGateway);
-                    effects.push(Effect::Persist(PersistOp::ClearToken));
-                    self.log_out(None);
-                }
+                self.ended_by_server(None, effects);
             }
             ApiResult::ProfileSaved(me) => {
                 if let Auth::LoggedIn { user, .. } = &mut self.auth {
@@ -1293,7 +1519,16 @@ impl Session {
         }
     }
 
-    fn on_failed(&mut self, id: EffectId, error: &CoreError, effects: &mut Effects<'_>) {
+    fn on_failed(
+        &mut self,
+        id: EffectId,
+        error: &CoreError,
+        now: Timestamp,
+        effects: &mut Effects<'_>,
+    ) {
+        if self.status_page.answered(id, None, now, effects) {
+            return;
+        }
         if let Some(owner_id) = self.self_assignable_roles_requests.remove(&id) {
             if let SelfAssignableRolesEligibility::Loading {
                 owner_id: current_owner,
@@ -1402,12 +1637,24 @@ impl Session {
                 Auth::AwaitingTotp { .. } => {
                     self.totp_error = Some(AuthError::from_login_failure(error));
                 }
+                Auth::Identifying => {
+                    let refusal = self
+                        .identify
+                        .request
+                        .and_then(|request| identify::refusal(error, request));
+                    let wait = match error {
+                        CoreError::RateLimited { retry_after } => Some(*retry_after),
+                        _ => None,
+                    };
+                    let shown = identify::shown_error(error, &self.identify);
+                    self.identify_failed(refusal, shown, wait, effects);
+                }
                 Auth::LoggedOut { .. }
                 | Auth::LoggedIn { .. }
                 | Auth::Registering
                 | Auth::Recovering => {}
             }
-        } else if *error == CoreError::Unauthorized {
+        } else if *error == CoreError::Unauthorized && id.0 >= self.session_from.0 {
             self.expire(effects);
         }
     }
@@ -1442,6 +1689,15 @@ impl Session {
                 }
                 if let Some(owner_id) = owner_id {
                     self.fetch_self_assignable_roles(owner_id, effects);
+                }
+            }
+            // The own account's deletion was asked for, here or elsewhere (official fluxer
+            // #4953): the server revokes its sessions.
+            GatewayEvent::UserUpdate(updated) if updated.pending_deletion_at.is_some() => {
+                if self.user().is_some_and(|user| user.id == updated.id) {
+                    self.ended_by_server(None, effects);
+                } else {
+                    tracing::debug!("the deletion of another user is ignored");
                 }
             }
             GatewayEvent::UserUpdate(updated) => {
@@ -1554,10 +1810,10 @@ impl Session {
         }
         self.registration.open = true;
         self.registration.clear_outcome();
+        self.identify.reset();
         self.auth = Auth::LoggedOut { error: None };
         if self.registration.policy.is_none() {
-            self.auth = Auth::Discovering;
-            self.in_flight = Some(effects.api(ApiRequest::Discover));
+            self.discover(effects);
         }
     }
 
@@ -1589,8 +1845,7 @@ impl Session {
             self.send_registration(form.clone(), effects);
         } else {
             self.registration.form = Some(form.clone());
-            self.auth = Auth::Discovering;
-            self.in_flight = Some(effects.api(ApiRequest::Discover));
+            self.discover(effects);
         }
     }
 
@@ -1729,6 +1984,9 @@ impl Session {
                         self.endpoints = Some(endpoints);
                     }
                     self.finish_login(&token, effects);
+                } else {
+                    // Its sign-in was refused: the card closes on the login form.
+                    self.recovery = Recovery::default();
                 }
             }
             RecoveryAction::Close => {}
@@ -1740,6 +1998,7 @@ impl Session {
     fn open_recovery(&mut self, link: bool, effects: &mut Effects<'_>) {
         self.registration.open = false;
         self.registration.clear_outcome();
+        self.identify.reset();
         self.recovery = Recovery {
             open: true,
             ..Recovery::default()
@@ -1747,8 +2006,7 @@ impl Session {
         self.recovery.choose_link(link);
         self.auth = Auth::LoggedOut { error: None };
         if self.endpoints.is_none() {
-            self.auth = Auth::Discovering;
-            self.in_flight = Some(effects.api(ApiRequest::Discover));
+            self.discover(effects);
         }
     }
 
@@ -1884,13 +2142,13 @@ impl Session {
                 self.registration.open = false;
                 self.registration.clear_outcome();
                 self.recovery = Recovery::default();
+                self.identify.reset();
                 self.browser = BrowserSignIn::starting(login.clone());
                 if self.endpoints.is_some() {
                     self.send_browser_start(effects);
                 } else {
                     self.browser.pending_start = true;
-                    self.auth = Auth::Discovering;
-                    self.in_flight = Some(effects.api(ApiRequest::Discover));
+                    self.discover(effects);
                 }
             }
             BrowserAction::OpenAgain => {
@@ -2075,7 +2333,395 @@ impl Session {
         self.log_out(error);
     }
 
+    /// An action of the identifier-first sign-in ([`crate::identify`]). While a request is on
+    /// its way only the way back counts, so a code submitted twice is checked once.
+    fn on_identify(&mut self, action: &IdentifyAction, effects: &mut Effects<'_>) {
+        if matches!(action, IdentifyAction::Back) {
+            self.leave_identify();
+            return;
+        }
+        if !matches!(self.auth, Auth::LoggedOut { .. })
+            || self.registration.open
+            || self.recovery.open
+            || self.recovery.new_kit.is_some()
+        {
+            tracing::debug!(?action, "ignoring a sign-in action outside the sign-in form");
+            return;
+        }
+        match action {
+            IdentifyAction::Start {
+                login,
+                expected_instance,
+            } => {
+                // SetInstance and Start are separate queued actions. Even an ordered batch
+                // can interleave with another instance change: never send to that instance.
+                if !identify::matches_target(expected_instance, &self.instance) {
+                    tracing::debug!("ignoring identify for a different or invalid instance");
+                    return;
+                }
+                let login = login.trim();
+                if login.is_empty() {
+                    return;
+                }
+                self.totp_error = None;
+                self.identify.go_to(IdentifyStep::Entry, login.to_owned());
+                self.identify.expected_instance = Some(expected_instance.clone());
+                if self.endpoints.is_some() {
+                    self.send_identify(effects);
+                } else {
+                    self.identify.pending_start = true;
+                    self.discover(effects);
+                }
+            }
+            IdentifyAction::SendCode => {
+                if matches!(self.identify.step, IdentifyStep::NewAccount { .. })
+                    || self.identify.can_resend()
+                {
+                    self.send_code(effects);
+                }
+            }
+            IdentifyAction::SubmitCode {
+                code,
+                global_name,
+                consent,
+            } => {
+                let code = identify::normalize_code(code.expose_secret());
+                self.submit_code(code, global_name.as_deref(), *consent, effects);
+            }
+            IdentifyAction::UsePassword { login } => {
+                self.auth = Auth::LoggedOut { error: None };
+                self.identify
+                    .go_to(IdentifyStep::Password, login.trim().to_owned());
+            }
+            IdentifyAction::Back => {}
+        }
+    }
+
+    /// Back to the login field; the answer of a request on its way will be dropped.
+    fn leave_identify(&mut self) {
+        match self.auth {
+            Auth::Identifying => self.log_out(None),
+            Auth::Discovering if self.identify.pending_start && self.restoring.is_none() => {
+                self.log_out(None);
+            }
+            Auth::LoggedOut { .. } => self.auth = Auth::LoggedOut { error: None },
+            _ => return,
+        }
+        self.identify.reset();
+    }
+
+    /// `POST /auth/identify` for [`Identify::login`], only when the instance advertises it.
+    fn send_identify(&mut self, effects: &mut Effects<'_>) {
+        // Discovery can defer this request; verify the same selected target again.
+        let Some(expected_instance) = self
+            .identify
+            .expected_instance
+            .take()
+            .filter(|expected| identify::matches_target(expected, &self.instance))
+        else {
+            self.end_identify(IdentifyError::Refused);
+            return;
+        };
+        if !self.identifier_first {
+            self.end_identify(IdentifyError::NotOffered);
+            return;
+        }
+        let login = Some(self.identify.login.clone());
+        let request = if self.username_sign_in {
+            IdentifyRequest { email: None, login }
+        } else {
+            IdentifyRequest {
+                email: login,
+                login: None,
+            }
+        };
+        let serial = self.identify.sending(Request::Identify);
+        self.auth = Auth::Identifying;
+        self.in_flight = Some(effects.api(ApiRequest::Identify {
+            serial,
+            expected_instance,
+            request,
+        }));
+    }
+
+    /// `POST /auth/email-code/send` with the ticket held.
+    fn send_code(&mut self, effects: &mut Effects<'_>) {
+        let Some(ticket) = self.identify.ticket.clone() else {
+            tracing::debug!("not asking for a code: no ticket");
+            return;
+        };
+        let serial = self.identify.sending(Request::Send);
+        self.auth = Auth::Identifying;
+        self.in_flight = Some(effects.api(ApiRequest::SendSignInCode { serial, ticket }));
+    }
+
+    /// `POST /auth/email-code/verify`, once `code` is whole. An account is not created without
+    /// the consent the instance asks for.
+    fn submit_code(
+        &mut self,
+        code: String,
+        global_name: Option<&str>,
+        consent: bool,
+        effects: &mut Effects<'_>,
+    ) {
+        if !matches!(self.identify.step, IdentifyStep::Code { .. }) {
+            tracing::debug!("ignoring a code: none was emailed");
+            return;
+        }
+        let Some(ticket) = self.identify.ticket.clone() else {
+            tracing::debug!("not checking a code: no ticket");
+            return;
+        };
+        if !identify::is_complete_code(&code) {
+            return;
+        }
+        let sign_up = self.identify.signs_up();
+        if sign_up && self.identify.consent_required && !consent {
+            tracing::debug!("not creating an account: the terms were not accepted");
+            return;
+        }
+        let global_name = global_name
+            .map(str::trim)
+            .filter(|name| sign_up && !name.is_empty())
+            .map(str::to_owned);
+        let serial = self.identify.sending(Request::Verify);
+        self.auth = Auth::Identifying;
+        self.in_flight = Some(effects.api(ApiRequest::VerifySignInCode {
+            serial,
+            ticket,
+            code: SecretString::from(code),
+            consent: (sign_up && consent).then_some(true),
+            global_name,
+        }));
+    }
+
+    /// Whether the answer `serial` of `request` is the one this session waits for.
+    fn awaits_identify(&self, serial: u64, request: Request) -> bool {
+        matches!(self.auth, Auth::Identifying)
+            && self.in_flight.is_some()
+            && self.identify.awaits(serial, request)
+    }
+
+    /// The request ended and the step waits for the user. Not [`Self::log_out`]: what
+    /// discovery said of the instance stays for the login that follows.
+    fn identify_waits(&mut self, error: Option<AuthError>) {
+        self.auth = Auth::LoggedOut { error };
+        self.in_flight = None;
+        self.identify.request = None;
+    }
+
+    /// Back at the login field, with why.
+    fn end_identify(&mut self, error: IdentifyError) {
+        self.identify_waits(Some(AuthError::Identify(error)));
+        self.identify.reset();
+    }
+
+    /// The registration form with the login filled in: the sign-up needs what only it asks.
+    fn register_instead(&mut self, effects: &mut Effects<'_>) {
+        let login = self.identify.login.clone();
+        self.identify_waits(None);
+        self.open_registration(effects);
+        self.identify.go_to(IdentifyStep::Entry, login);
+    }
+
+    fn hold_ticket(&mut self, answer: &IdentifyResponse, effects: &mut Effects<'_>) {
+        self.identify.ticket = Some(SecretString::from(answer.ticket.clone()));
+        self.identify.ticket_timer = Some(effects.schedule(identify::TICKET_LIFETIME));
+    }
+
+    /// The instance said how the login signs in.
+    fn identified(&mut self, answer: &IdentifyResponse, effects: &mut Effects<'_>) {
+        match (
+            answer.account,
+            answer.sign_in_method,
+            answer.registration.as_ref(),
+        ) {
+            (IdentifiedAccount::Existing, Some(SignInMethod::Password), _) => {
+                self.identify_waits(None);
+                let login = self.identify.login.clone();
+                self.identify.go_to(IdentifyStep::Password, login);
+            }
+            (IdentifiedAccount::Existing, Some(SignInMethod::Code), _) if self.email_codes => {
+                self.hold_ticket(answer, effects);
+                self.send_code(effects);
+            }
+            (IdentifiedAccount::Existing, Some(SignInMethod::Code), _) => {
+                self.end_identify(IdentifyError::CodesUnavailable);
+            }
+            (IdentifiedAccount::New, _, Some(registration)) => {
+                self.identified_new(answer, *registration, effects);
+            }
+            _ => self.end_identify(IdentifyError::BadAnswer),
+        }
+    }
+
+    /// No account uses the login: a code creates one only where that is all the instance
+    /// asks for.
+    fn identified_new(
+        &mut self,
+        answer: &IdentifyResponse,
+        registration: IdentifiedRegistration,
+        effects: &mut Effects<'_>,
+    ) {
+        let approval = match registration.mode {
+            IdentifiedRegistrationMode::Open => false,
+            IdentifiedRegistrationMode::Approval => true,
+            IdentifiedRegistrationMode::Closed => {
+                self.end_identify(IdentifyError::NoAccount);
+                return;
+            }
+            IdentifiedRegistrationMode::Unknown => {
+                self.end_identify(IdentifyError::BadAnswer);
+                return;
+            }
+        };
+        let wants_birth_date = self
+            .registration
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.collect_date_of_birth);
+        if registration.requires_password
+            || !self.email_codes
+            || self.username_sign_in
+            || self.unique_usernames
+            || wants_birth_date
+        {
+            self.register_instead(effects);
+            return;
+        }
+        self.hold_ticket(answer, effects);
+        self.identify_waits(None);
+        self.identify.step = IdentifyStep::NewAccount { approval };
+        self.identify.consent_required = registration.consent_required;
+    }
+
+    /// A code was emailed; another may be asked for once the server allows it. A code for
+    /// something else than identify said (an account where there was none, or the reverse) is
+    /// not used: the person would confirm what the screen does not say.
+    fn code_sent(
+        &mut self,
+        answer: &EmailCodeSendResponse,
+        now: Timestamp,
+        effects: &mut Effects<'_>,
+    ) {
+        let expected = if self.identify.signs_up() {
+            EmailCodePurpose::SignUp
+        } else {
+            EmailCodePurpose::SignIn
+        };
+        if answer.purpose != expected {
+            self.end_identify(IdentifyError::BadAnswer);
+            return;
+        }
+        self.identify_waits(None);
+        self.identify.step = IdentifyStep::Code {
+            purpose: answer.purpose,
+        };
+        self.identify.resend_timer = identify::resend_wait(answer.resend_available_at, now)
+            .map(|wait| effects.schedule(wait));
+    }
+
+    /// The request on its way failed: `refusal` when that means something to the flow, else
+    /// `shown`. `wait` is the server's, if it named one.
+    fn identify_failed(
+        &mut self,
+        refusal: Option<Refusal>,
+        shown: AuthError,
+        wait: Option<Duration>,
+        effects: &mut Effects<'_>,
+    ) {
+        tracing::info!(request = ?self.identify.request, ?refusal, "a sign-in request failed");
+        let error = match refusal {
+            Some(Refusal::TicketGone) => {
+                self.end_identify(IdentifyError::Expired);
+                return;
+            }
+            Some(Refusal::NotOffered) => {
+                // Discovery promised it: the password form takes over.
+                self.identifier_first = false;
+                self.end_identify(IdentifyError::NotOffered);
+                return;
+            }
+            Some(Refusal::PasswordRequired) => {
+                self.identify_waits(None);
+                let login = self.identify.login.clone();
+                self.identify.go_to(IdentifyStep::Password, login);
+                return;
+            }
+            Some(Refusal::CodesUnavailable) => {
+                if matches!(self.identify.step, IdentifyStep::NewAccount { .. }) {
+                    self.register_instead(effects);
+                } else {
+                    self.end_identify(IdentifyError::CodesUnavailable);
+                }
+                return;
+            }
+            Some(Refusal::WrongCode) => AuthError::Identify(IdentifyError::WrongCode),
+            Some(Refusal::CodeExpired) => AuthError::Identify(IdentifyError::CodeExpired),
+            Some(Refusal::Cooldown) => {
+                if self.identify.request == Some(Request::Send)
+                    && matches!(self.identify.step, IdentifyStep::Code { .. })
+                {
+                    let wait = wait
+                        .unwrap_or(identify::RESEND_WAIT)
+                        .min(identify::RESEND_WAIT_MAX);
+                    self.identify.resend_timer = Some(effects.schedule(wait));
+                }
+                AuthError::Identify(IdentifyError::Cooldown)
+            }
+            None => shown,
+        };
+        self.identify_waits(Some(error));
+        if self.identify.step == IdentifyStep::Entry {
+            self.identify.reset();
+        }
+    }
+
+    /// "Send a new code" is allowed again, or the ticket ran out. With a request on its way
+    /// the server says whether the ticket still held.
+    fn on_identify_timer(&mut self, id: TimerId) {
+        if self.identify.resend_timer == Some(id) {
+            self.identify.resend_timer = None;
+            return;
+        }
+        self.identify.ticket_timer = None;
+        if matches!(self.auth, Auth::LoggedOut { .. }) && self.identify.ticket.is_some() {
+            self.end_identify(IdentifyError::Expired);
+        }
+    }
+
+    /// A password or an emailed code was right: a session, or the second factor the server
+    /// asks for.
+    fn login_answered(&mut self, response: &LoginResponse, effects: &mut Effects<'_>) {
+        self.in_flight = None;
+        match response {
+            LoginResponse::Ok(auth_token) => self.finish_login(auth_token, effects),
+            LoginResponse::Mfa {
+                ticket,
+                totp,
+                allowed_methods,
+                ..
+            } => {
+                if *totp || allowed_methods.iter().any(|method| method == "totp") {
+                    self.auth = Auth::AwaitingTotp {
+                        ticket: ticket.clone(),
+                    };
+                } else {
+                    // A passkey or a security key: the browser can use it (#1534).
+                    self.log_out(Some(AuthError::SecondFactorUnsupported {
+                        methods: allowed_methods.clone(),
+                    }));
+                }
+            }
+        }
+    }
+
     fn send_login(&mut self, credentials: Credentials, effects: &mut Effects<'_>) {
+        if self.identifier_first {
+            // A refused password is typed again where it was.
+            self.identify
+                .go_to(IdentifyStep::Password, credentials.login.clone());
+        }
         self.auth = Auth::LoggingIn;
         self.in_flight = Some(effects.api(ApiRequest::Login {
             login: credentials.login,
@@ -2100,8 +2746,18 @@ impl Session {
             e2ee_capable: false,
         });
         self.totp_error = None;
-        // A registration ends here too; after a logout the sign-in form shows. So does a
-        // recovery, and its secrets go.
+        self.close_sign_in_flows();
+        self.session_from = effects.next_id();
+        self.auth = Auth::LoggedIn {
+            token,
+            user: private_from_partial(&auth_token.user),
+            endpoints,
+        };
+    }
+
+    /// A registration ends with its sign-in; after a logout the sign-in form shows. So does a
+    /// recovery, and its secrets go.
+    fn close_sign_in_flows(&mut self) {
         let policy = self.registration.policy.take();
         self.registration = Registration {
             policy,
@@ -2109,11 +2765,7 @@ impl Session {
         };
         self.recovery = Recovery::default();
         self.browser = BrowserSignIn::default();
-        self.auth = Auth::LoggedIn {
-            token,
-            user: private_from_partial(&auth_token.user),
-            endpoints,
-        };
+        self.identify.reset();
     }
 
     /// The instance accepted the stored token: connect. Nothing is saved, the token is
@@ -2130,6 +2782,7 @@ impl Session {
             // The store sets it from the voice settings (`App::apply`).
             e2ee_capable: false,
         });
+        self.session_from = effects.next_id();
         self.auth = Auth::LoggedIn {
             token,
             user: me.clone(),
@@ -2160,15 +2813,25 @@ impl Session {
 
     /// The instance no longer accepts the token (a 401 on any call, or gateway close 4004).
     fn expire(&mut self, effects: &mut Effects<'_>) {
+        self.ended_by_server(Some(AuthError::SessionExpired), effects);
+    }
+
+    /// Token revocation needs local cleanup only, never a second logout request.
+    fn ended_by_server(&mut self, error: Option<AuthError>, effects: &mut Effects<'_>) {
         if !matches!(self.auth, Auth::LoggedIn { .. }) {
             return;
         }
         effects.push(Effect::DisconnectGateway);
         effects.push(Effect::Persist(PersistOp::ClearToken));
-        self.log_out(Some(AuthError::SessionExpired));
+        self.log_out(error);
     }
 
     fn log_out(&mut self, error: Option<AuthError>) {
+        self.discovery_abandoned |=
+            matches!(self.auth, Auth::Discovering) && self.in_flight.is_some();
+        self.login_abandoned |= matches!(self.auth, Auth::LoggingIn | Auth::AwaitingTotp { .. })
+            && self.in_flight.is_some()
+            && self.restoring.is_none();
         self.auth = Auth::LoggedOut { error };
         self.self_assignable_roles = SelfAssignableRolesEligibility::Unknown;
         self.user_settings = None;
@@ -2197,6 +2860,9 @@ impl Session {
         self.restore_failures = 0;
         // The hand-off's secret and timers go; a late answer finds nothing to wait for.
         self.browser = BrowserSignIn::default();
+        self.identify.pending_start = false;
+        self.identify.expected_instance = None;
+        self.identify.request = None;
     }
 }
 
@@ -2229,6 +2895,7 @@ fn private_from_partial(user: &UserPartial) -> UserPrivate {
         has_password: None,
         authenticator_types: Vec::new(),
         pending_bulk_message_deletion: None,
+        pending_deletion_at: None,
         tag: None,
         timezone: None,
         timezone_privacy_flags: None,
@@ -2295,6 +2962,7 @@ fn contacts_the_instance(action: &UserAction) -> bool {
             | UserAction::RegistrationNames { .. }
             | UserAction::Recovery(_)
             | UserAction::BrowserSignIn(BrowserAction::Start { .. })
+            | UserAction::Identify(IdentifyAction::Start { .. })
     )
 }
 

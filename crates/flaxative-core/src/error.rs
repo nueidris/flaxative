@@ -87,6 +87,11 @@ pub enum AuthError {
     SecondFactorUnsupported { methods: Vec<String> },
     /// "Sign in with your browser" ended without a session (#1534).
     Browser(crate::browser_signin::BrowserFailure),
+    /// The identifier-first sign-in did not go on (official fluxer #4950).
+    Identify(crate::identify::IdentifyError),
+    /// That user id is listed already on the same origin under another base URL. The client
+    /// tells accounts apart by origin and user id only, so the sign-in was not kept (#29).
+    OtherInstallation,
     /// Anything else, with a description.
     Other(String),
 }

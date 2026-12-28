@@ -1688,6 +1688,7 @@ fn still_banners_decoded_stay_within_40() {
         for url in &banners {
             if images.picture(url).is_none() {
                 images.update(flaxative_ui::images::Message::Loaded {
+                    load_id: images.loading_id(url).expect("load in flight"),
                     url: url.clone(),
                     result: Ok(flaxative_ui::images::Picture::from_loaded(
                         LoadedImage::Still(image::RgbaImage::new(640, 128)),

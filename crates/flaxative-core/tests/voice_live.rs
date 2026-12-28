@@ -569,15 +569,15 @@ fn gain_is_curve_times_output_volume() {
     // The original's curve (`boostedVoiceVolumePercentToTrackVolume`) at an output volume
     // of 100 %.
     assert_close(participant_gain(0, 100), 0.0);
-    assert_close(participant_gain(50, 100), 10_f32.powf(-0.6));
+    assert_close(participant_gain(50, 100), 0.125);
     assert_close(participant_gain(100, 100), 1.0);
     assert_close(participant_gain(150, 100), 2.0);
     assert_close(participant_gain(200, 100), 4.0);
     // Beyond the slider's range is its end.
     assert_close(participant_gain(255, 100), 4.0);
     // The output volume multiplies in, through the same curve (`composeVoiceVolumeGain`).
-    assert_close(participant_gain(150, 50), 2.0 * 10_f32.powf(-0.6));
-    assert_close(participant_gain(50, 200), 4.0 * 10_f32.powf(-0.6));
+    assert_close(participant_gain(150, 50), 2.0 * 0.125);
+    assert_close(participant_gain(50, 200), 4.0 * 0.125);
     assert_close(participant_gain(100, 150), 2.0);
     assert_close(participant_gain(200, 0), 0.0);
 
@@ -669,7 +669,7 @@ fn volumes_are_loaded_from_the_settings() {
 
     let effects = enter_with_mic(&mut app, ADA, ADAS);
     assert_eq!(subscriptions(&effects), [mic(identity(ADA, ADAS), true)]);
-    assert_close(gains(&effects)[0].1, 10_f32.powf(-0.6));
+    assert_close(gains(&effects)[0].1, 0.125);
     let effects = enter_with_mic(&mut app, BOB, BOBS);
     assert_eq!(subscriptions(&effects), [mic(identity(BOB, BOBS), false)]);
 

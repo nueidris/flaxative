@@ -147,9 +147,39 @@ pub enum GatewayState {
 /// The successful answer to an [`ApiRequest`](crate::ApiRequest).
 #[derive(Clone, Debug)]
 pub enum ApiResult {
+    /// A discovery document that names no request: fixtures and replays only, the runtime
+    /// answers with [`Discovered`](Self::Discovered). Ignored once a discovery was cancelled,
+    /// as it could then be the cancelled one's.
     Discover(WellKnown),
+    /// [`ApiRequest::Discover`](crate::ApiRequest::Discover): the document of `instance`, as
+    /// the request `id` read it. Counts only for the discovery on its way, on its own origin.
+    Discovered {
+        id: EffectId,
+        /// The instance that was asked.
+        instance: Url,
+        answer: Box<WellKnown>,
+    },
+    /// A password login's answer that names no request: fixtures and replays only, the runtime
+    /// answers with [`LoginAnswered`](Self::LoginAnswered). Ignored once a login was cancelled.
     Login(LoginResponse),
+    /// [`ApiRequest::Login`](crate::ApiRequest::Login): a session or a second-factor ticket, as
+    /// the request `id` got it from `instance`. Counts only for the login on its way.
+    LoginAnswered {
+        id: EffectId,
+        /// The instance that was asked.
+        instance: Url,
+        answer: Box<LoginResponse>,
+    },
+    /// A second factor's answer that names no request, as [`Login`](Self::Login).
     LoginTotp(AuthToken),
+    /// [`ApiRequest::LoginTotp`](crate::ApiRequest::LoginTotp): the session, as the request `id`
+    /// got it from `instance`. Counts only for the code being checked.
+    LoginTotpAnswered {
+        id: EffectId,
+        /// The instance that was asked.
+        instance: Url,
+        answer: Box<AuthToken>,
+    },
     /// [`ApiRequest::Register`](crate::ApiRequest::Register): the account exists.
     Registered(fluxer_proto::RegisterResponse),
     /// [`ApiRequest::Register`](crate::ApiRequest::Register): the server refused the form,
@@ -163,6 +193,13 @@ pub enum ApiResult {
     WebAppConfirmed {
         origin: Url,
         api: String,
+    },
+    /// [`ApiRequest::FetchStatusPage`](crate::ApiRequest::FetchStatusPage): what the page lists,
+    /// `None` when it could not be read. A failure is an answer too, so that another server's
+    /// 401 is never taken for the instance's word on the session.
+    StatusPageRead {
+        id: EffectId,
+        events: Option<Vec<fluxer_proto::models::StatusEvent>>,
     },
     /// [`ApiRequest::CheckResetToken`](crate::ApiRequest::CheckResetToken): whether the reset
     /// link is valid and unexpired.
@@ -210,6 +247,33 @@ pub enum ApiResult {
     },
     /// [`ApiRequest::CancelBrowserSignIn`](crate::ApiRequest::CancelBrowserSignIn): withdrawn.
     BrowserSignInCancelled,
+    /// [`ApiRequest::Identify`](crate::ApiRequest::Identify) (official fluxer #4950): how the
+    /// login signs in, and the ticket of the codes (its `Debug` redacts it).
+    Identified {
+        /// The request's.
+        serial: u64,
+        answer: fluxer_proto::IdentifyResponse,
+    },
+    /// [`ApiRequest::SendSignInCode`](crate::ApiRequest::SendSignInCode): a code was emailed.
+    SignInCodeSent {
+        /// The request's.
+        serial: u64,
+        answer: fluxer_proto::EmailCodeSendResponse,
+    },
+    /// [`ApiRequest::VerifySignInCode`](crate::ApiRequest::VerifySignInCode): the code was
+    /// right; a session, a second-factor ticket, or an account waiting for approval.
+    SignInCodeVerified {
+        /// The request's.
+        serial: u64,
+        answer: Box<fluxer_proto::EmailCodeVerifyResponse>,
+    },
+    /// One of the three requests above: the server refused, naming the fields (400
+    /// `INVALID_FORM_BODY`).
+    IdentifyRefused {
+        /// The request's.
+        serial: u64,
+        fields: Vec<fluxer_proto::errors::ApiFieldError>,
+    },
     /// [`ApiRequest::RecoverAccount`](crate::ApiRequest::RecoverAccount) or
     /// [`ApiRequest::ResetPassword`](crate::ApiRequest::ResetPassword): the server refused,
     /// naming the fields (400 `INVALID_FORM_BODY`).
@@ -1016,6 +1080,9 @@ pub enum UserAction {
     Recovery(crate::recovery::RecoveryAction),
     /// "Sign in with your browser" and its waiting card (#1534).
     BrowserSignIn(crate::browser_signin::BrowserAction),
+    /// The identifier-first sign-in: "Continue", the emailed code and the way back (official
+    /// fluxer #4950).
+    Identify(crate::identify::IdentifyAction),
     /// Log out; while a login is in progress, cancel it.
     Logout,
     /// Select a guild, or `None` for the DM list.
@@ -1967,6 +2034,7 @@ pub enum UserAction {
     NotificationClicked {
         channel_id: Snowflake,
         message_id: Snowflake,
+        scope: Option<crate::NotificationScope>,
     },
     /// Seek an audio attachment to a share of its length, 0 to 1 (Daily use 25).
     SeekAttachment {
@@ -2575,6 +2643,9 @@ pub enum Dir {
 /// The navigation keybinds (spec §3.7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavAction {
+    /// An already resolved, expected channel route in this account. Use the ordinary keynav
+    /// selection sequence so crossing guild/DM boundaries never opens an intermediate channel.
+    OpenLocation { guild: Option<Snowflake>, channel: Snowflake },
     Guild(Dir),
     Channel(Dir),
     Unread(Dir),

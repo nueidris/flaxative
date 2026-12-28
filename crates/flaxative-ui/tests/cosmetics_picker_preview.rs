@@ -248,6 +248,7 @@ fn frames(base: u8) -> Vec<Handle> {
 /// The loader answers `url` with `handles`, a [`SLOW`] second each.
 fn arrives(daemon: &mut TestDaemon, url: &Url, handles: &[Handle]) {
     daemon.update(UiMessage::Images(flaxative_ui::images::Message::Loaded {
+        load_id: daemon.local().media.images.loading_id(url).expect("load in flight"),
         url: url.clone(),
         result: Ok(Picture::Animated {
             frames: handles
@@ -262,6 +263,7 @@ fn arrives(daemon: &mut TestDaemon, url: &Url, handles: &[Handle]) {
 /// The still `url` has loaded as `handle`.
 fn still_arrives(daemon: &mut TestDaemon, url: &Url, handle: &Handle) {
     daemon.update(UiMessage::Images(flaxative_ui::images::Message::Loaded {
+        load_id: daemon.local().media.images.loading_id(url).expect("load in flight"),
         url: url.clone(),
         result: Ok(Picture::Still(handle.clone())),
     }));
@@ -386,6 +388,7 @@ fn closing_the_sheet_drops_the_animation_and_stops_the_clock() {
     let daemon = &mut booted.daemon;
     open_sheet(daemon);
     let aurora = animation_of(daemon, Some(GUILD), AURORA);
+    let old_load = daemon.local().media.images.loading_id(&aurora).expect("old load");
     arrives(daemon, &aurora, &frames(10));
     assert!(daemon.clock_running());
     daemon.update(UiMessage::Main(
@@ -400,6 +403,15 @@ fn closing_the_sheet_drops_the_animation_and_stops_the_clock() {
     open_sheet(daemon);
     assert_eq!(requested(daemon), Some(aurora.clone()));
     let handles = frames(50);
+    // A result from the previous opening must neither replace the outstanding load nor
+    // restart its animation clock.
+    daemon.update(UiMessage::Images(flaxative_ui::images::Message::Loaded {
+        load_id: old_load,
+        url: aurora.clone(),
+        result: Ok(Picture::Still(frames(10).remove(0))),
+    }));
+    assert!(daemon.local().media.images.picture(&aurora).is_none());
+    assert!(!daemon.clock_running());
     arrives(daemon, &aurora, &handles);
     daemon.update(UiMessage::Tick(Instant::now()));
     assert_eq!(drawn(daemon, Some(GUILD)), Some(handles[0].id()));

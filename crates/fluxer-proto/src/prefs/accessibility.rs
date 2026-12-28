@@ -20,6 +20,7 @@
 //! | 13 | `show_user_avatars_in_compact_mode` | `optional bool` | `VARINT` |
 //! | 32 | `channel_typing_indicator_mode` | `ChannelTypingIndicatorMode` (enum) | `VARINT` |
 //! | 44 | `voice_channel_join_requires_double_click` | `optional bool` | `VARINT` |
+//! | 46 | `show_favorites` | `optional bool` | `VARINT` |
 //! | 48 | `dm_message_preview_mode` | `DmMessagePreviewMode` (enum) | `VARINT` |
 //! | 49 | `enable_tts_command` | `optional bool` | `VARINT` |
 //! | 50 | `tts_rate` | `optional double` | `I64` |
@@ -49,11 +50,11 @@ use super::wire::{self, I64, VARINT, WireValue, put_varint};
 const AUTO_SEND_KLIPY_GIFS: u32 = 20;
 
 /// The members owned, in field-number order.
-const OWNED: [u32; 20] = [
-    1, 2, 5, 6, 10, 12, 13, 32, 44, 48, 49, 50, 51, 53, 56, 57, 60, 62, 63, 68,
+const OWNED: [u32; 21] = [
+    1, 2, 5, 6, 10, 12, 13, 32, 44, 46, 48, 49, 50, 51, 53, 56, 57, 60, 62, 63, 68,
 ];
 /// The index of `dm_message_preview_mode` in [`OWNED`].
-const DM_INDEX: usize = 9;
+const DM_INDEX: usize = 10;
 
 /// Canonical `ChannelTypingIndicatorMode`, field 32 of accessibility.proto.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -208,6 +209,8 @@ pub struct AccessibilityValues {
     pub channel_typing_indicator_mode: ChannelTypingMode,
     /// A voice channel row needs a double click to join. Default off.
     pub voice_channel_join_requires_double_click: bool,
+    /// Show the Favorites navigation entry. Default on.
+    pub show_favorites: bool,
     /// "DM message previews". Default never (desktop).
     pub dm_message_preview_mode: DmPreview,
     /// Faded unread marker on muted channels. Default off.
@@ -247,6 +250,7 @@ impl Default for AccessibilityValues {
             show_user_avatars_in_compact_mode: false,
             channel_typing_indicator_mode: ChannelTypingMode::Avatars,
             voice_channel_join_requires_double_click: false,
+            show_favorites: true,
             // `getDefaultDmMessagePreviewMode`: NONE outside the mobile layout.
             dm_message_preview_mode: DmPreview::Never,
             show_faded_unread_on_muted_channels: false,
@@ -289,6 +293,8 @@ pub struct AccessibilityPrefs {
     pub channel_typing_indicator_mode: ChannelTypingIndicatorMode,
     /// `voice_channel_join_requires_double_click = 44`.
     pub voice_channel_join_requires_double_click: Option<bool>,
+    /// `show_favorites = 46` (default on).
+    pub show_favorites: Option<bool>,
     /// `dm_message_preview_mode = 48`.
     pub dm_message_preview_mode: DmMessagePreviewMode,
     /// `show_faded_unread_on_muted_channels = 51`.
@@ -316,7 +322,7 @@ pub struct AccessibilityPrefs {
     /// The block as decoded (every occurrence of field 1, concatenated, as protobuf merges).
     raw: Vec<u8>,
     /// The encoding of each [`OWNED`] member as decoded.
-    decoded: [Vec<u8>; 20],
+    decoded: [Vec<u8>; 21],
 }
 
 /// Equal when the owned members are (and the block's presence, which decides how
@@ -359,6 +365,7 @@ impl AccessibilityPrefs {
                 (44, WireValue::Varint(v)) => {
                     prefs.voice_channel_join_requires_double_click = Some(v != 0);
                 }
+                (46, WireValue::Varint(v)) => prefs.show_favorites = Some(v != 0),
                 (48, WireValue::Varint(v)) => {
                     prefs.dm_message_preview_mode = DmMessagePreviewMode::from_wire(int32(v));
                 }
@@ -426,6 +433,7 @@ impl AccessibilityPrefs {
             voice_channel_join_requires_double_click: self
                 .voice_channel_join_requires_double_click
                 .unwrap_or(d.voice_channel_join_requires_double_click),
+            show_favorites: self.show_favorites.unwrap_or(d.show_favorites),
             dm_message_preview_mode: dm,
             show_faded_unread_on_muted_channels: self
                 .show_faded_unread_on_muted_channels
@@ -482,7 +490,7 @@ impl AccessibilityPrefs {
     }
 
     /// Each [`OWNED`] member as this client writes it (tag included), empty when left out.
-    fn encodings(&self) -> [Vec<u8>; 20] {
+    fn encodings(&self) -> [Vec<u8>; 21] {
         [
             double(1, self.saturation_factor),
             implicit_bool(2, self.always_underline_links),
@@ -493,6 +501,7 @@ impl AccessibilityPrefs {
             optional_bool(13, self.show_user_avatars_in_compact_mode),
             enum_member(32, self.channel_typing_indicator_mode.to_wire()),
             optional_bool(44, self.voice_channel_join_requires_double_click),
+            optional_bool(46, self.show_favorites),
             enum_member(48, self.dm_message_preview_mode.to_wire()),
             optional_bool(49, self.enable_tts_command),
             double(50, self.tts_rate),

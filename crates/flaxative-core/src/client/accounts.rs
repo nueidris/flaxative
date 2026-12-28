@@ -11,6 +11,10 @@
 //!   deletion), drops it, saves the list and moves the front to its neighbour; removing the
 //!   last one starts adding an account on its instance (the login screen). Storage then
 //!   deletes its folder, its cache and its keyring entries.
+//! - An account the server deletes (official fluxer #4953) is dropped the same way, but
+//!   without the server's logout, its sessions being revoked already: when the deletion asked
+//!   for here succeeds, or when its own gateway reports its user's `pending_deletion_at`
+//!   ([`Client::confirms_deletion`]). A refused token or a disabled account only signs out.
 //! - "Log out" (`UserAction::Logout`, from the user settings, the tray, a keybind, or
 //!   [`ClientAction::LogOut`] from the Accounts tab) is the account's own, as in the
 //!   one-account build: the server's logout, the token's deletion (storage empties its
@@ -35,22 +39,26 @@
 //!   the signed-out one stays as it was. A record that never had a user (an upgraded install signed out) is on
 //!   whatever instance its login screen is on, and a login there takes it over, its half and
 //!   cache included: no record is ever dropped but by the user's own removal (review of
-//!   #1408, F1).
+//!   #1408, F1) or by the account's deletion on the server.
 //!
 //! Identities are compared by origin (scheme, host and port) and user id, never by host
-//! alone (spec §11).
+//! alone (spec §11). Two installations under different paths of one origin can therefore not
+//! be told apart where accounts, their files and their tokens are kept: a sign-in as a user
+//! listed on another path of that origin is refused, and the listed account stays as it was
+//! ([`Client::refuse_ambiguous_login`], #29).
 
 use std::sync::Arc;
 
-use fluxer_proto::Snowflake;
+use fluxer_proto::{GatewayEvent, Snowflake};
 use url::{Origin, Url};
 
-use crate::app::{App, CoreConfig};
+use crate::app::{App, CoreConfig, same_installation};
 use crate::client::health::listed_health;
 use crate::client::{Account, AccountKey, Client, ClientAction};
-use crate::desktop_tabs::{DesktopTabAction, DesktopTabSide};
+use crate::desktop_tabs::{DesktopTabAction, DesktopTabSide, OrdinaryRoute, OrdinaryRouteNotice};
 use crate::effect::{ApiRequest, Effect};
 use crate::event::{ApiResult, CoreEvent, PersistResult, UserAction};
+use crate::ids::EffectId;
 use crate::machine::settings::{AccountLocal, AccountRecord};
 use crate::machine::{AccountBrief, Scope, effect_scope};
 use crate::persist::{LocalSettings, PersistOp};
@@ -58,6 +66,18 @@ use crate::selectors::accounts::group_label;
 
 /// Effects as [`Client::apply`] returns them.
 type Out = Vec<(Option<AccountKey>, Effect)>;
+
+/// Whether `app` has a request to delete the account on its way, other than `refused`.
+fn deletion_out(app: &App, refused: Option<EffectId>) -> bool {
+    let sudo = &app.admin.sudo;
+    // `kept_requests` goes through `sent` in the same order.
+    sudo.sent
+        .keys()
+        .zip(sudo.kept_requests())
+        .any(|(id, request)| {
+            Some(*id) != refused && matches!(request, ApiRequest::DeleteAccount { .. })
+        })
+}
 
 impl Client {
     fn desktop_tabs_enabled(&self) -> bool {
@@ -75,7 +95,9 @@ impl Client {
         channel: Snowflake,
         out: &mut Out,
     ) {
-        if self.front != Some(key) || !self.desktop_tabs_enabled() {
+        if self.front != Some(key) || !self.desktop_tabs_enabled()
+            || self.expected_tab_route_owner == Some(key)
+        {
             return;
         }
         let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else {
@@ -96,6 +118,121 @@ impl Client {
         out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(
             settings.clone(),
         )))));
+        self.share_machine(None, out);
+    }
+
+    /// An ordinary channel-row click, distinct from a tab activation or a generated follow-up.
+    /// Only the account already on screen can consume it.
+    fn ordinary_tab_route(&mut self, key: AccountKey, channel: Snowflake, out: &mut Out) {
+        if self.front != Some(key) || self.adding.is_some() {
+            return;
+        }
+        let Some(account) = self.account(key) else { return; };
+        let Some(target) = account.app.channels.by_id.get(&channel) else { return; };
+        if account.app.session.user().is_none() || !crate::selectors::sidebar::can_view(&account.app, target) {
+            return;
+        }
+        // The optional strip and explicit pending chooser keep their existing behavior.
+        // Other channel types (including voice/stage) retain their own navigation path.
+        // A pending chooser started after this row was drawn belongs to that chooser.
+        if self.machine.settings.as_ref().is_some_and(|settings| settings.desktop_tabs.pending_new_tab) {
+            return;
+        }
+        if !self.desktop_tabs_enabled()
+            || !crate::desktop_tabs::conversation_channel(target.r#type)
+        {
+            self.route(key, CoreEvent::User(UserAction::SelectChannel(channel)), out);
+            return;
+        }
+        let Some(settings) = self.machine.settings.as_ref() else { return; };
+        let valid_pair = settings.desktop_tabs.split.is_some_and(|split|
+            self.split_tabs_eligible(split.left, split.right)
+                && [split.left, split.right].into_iter().all(|id| {
+                    settings.desktop_tabs.tabs.iter().find(|tab| tab.id == id)
+                        .filter(|tab| tab.account == key)
+                        .and_then(|tab| account.app.channels.by_id.get(&tab.channel))
+                        .is_some_and(|c| crate::selectors::sidebar::can_view(&account.app, c))
+                }));
+        let valid_shown_pair = valid_pair && settings.desktop_tabs.shown_split().is_some_and(|split| {
+            settings.desktop_tabs.tabs.iter().find(|tab| tab.id == split.left)
+                .is_some_and(|left| account.app.ui.selected_channel == Some(left.channel))
+        });
+        let plan = settings.desktop_tabs.plan_ordinary(key, channel, valid_shown_pair);
+        match plan {
+            OrdinaryRoute::NoOwnedActive => {
+                // A first account without a saved tab is a separate switch policy, not permission
+                // to overwrite a location belonging to another account.
+                return;
+            }
+            OrdinaryRoute::RefuseCap => {
+                self.ordinary_route_notice(key, OrdinaryRouteNotice::CapRefused, out);
+                return;
+            }
+            OrdinaryRoute::FocusRight => {
+                self.desktop_tab_action(&DesktopTabAction::FocusSplit(DesktopTabSide::Right), out);
+                self.ordinary_route_notice(key, OrdinaryRouteNotice::FocusComposer, out);
+                return;
+            }
+            OrdinaryRoute::SameMain if account.app.ui.selected_channel == Some(channel)
+                && account.app.ui.selected_guild == target.guild_id => return,
+            _ => {}
+        }
+        // Work out the layout on a clone. Publish it only after the actual account selection
+        // succeeds: sharing a new wide/left focus while the old main channel still owns the
+        // account could otherwise make a previously hidden channel appear read.
+        let before = settings.desktop_tabs.clone();
+        let mut tabs = before.clone();
+        match plan {
+            OrdinaryRoute::UseExisting(id) => {
+                // Selecting the right half of an invalid saved pair must not activate an
+                // unrelated left route.
+                if tabs.split.is_some_and(|pair| pair.left == id || pair.right == id) && !valid_pair {
+                    tabs.exit_split();
+                }
+                tabs.select(id);
+            }
+            OrdinaryRoute::InsertAdjacent => {
+                let Some(id) = tabs.open_new(key, channel) else { return; };
+                tabs.select(id);
+            }
+            OrdinaryRoute::ReplaceActive => {
+                if tabs.replace_ordinary_active(key, channel).is_none() { return; }
+            }
+            OrdinaryRoute::SameMain => {} // reconcile an already-saved location
+            _ => return,
+        }
+        let Some(active) = tabs.tabs.iter().find(|tab| Some(tab.id) == tabs.active && tab.account == key) else { return; };
+        let selected = active.channel;
+        // An existing right tab of a valid recalled pair can select its left as the main.
+        // Resolve that actual selected location in this same account before dispatching.
+        let Some(selected_guild) = self.account(key).and_then(|owner|
+            owner.app.channels.by_id.get(&selected)
+                .filter(|c| crate::selectors::sidebar::can_view(&owner.app, c))
+                .map(|c| c.guild_id)) else { return; };
+        let previous = self.expected_tab_route_owner.replace(key);
+        self.route(key, CoreEvent::User(UserAction::Navigate(crate::event::NavAction::OpenLocation {
+            guild: selected_guild,
+            channel: selected,
+        })), out);
+        self.expected_tab_route_owner = previous;
+        if self.front != Some(key) || !self.account(key).is_some_and(|owner|
+            owner.app.ui.selected_channel == Some(selected) && owner.app.ui.selected_guild == selected_guild)
+        {
+            return;
+        }
+        if before != tabs {
+            let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() else { return; };
+            if settings.desktop_tabs != before { return; }
+            settings.desktop_tabs = tabs;
+            out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(settings.clone())))));
+        }
+        self.ordinary_route_notice(key, OrdinaryRouteNotice::FocusComposer, out);
+    }
+
+    fn ordinary_route_notice(&mut self, key: AccountKey, notice: OrdinaryRouteNotice, out: &mut Out) {
+        let ui = &mut Arc::make_mut(&mut self.machine).ui;
+        let sequence = ui.ordinary_tab_notice.map_or(1, |(_, sequence, _)| sequence.wrapping_add(1));
+        ui.ordinary_tab_notice = Some((key, sequence, notice));
         self.share_machine(None, out);
     }
 
@@ -211,7 +348,8 @@ impl Client {
                 key,
                 channel_id,
                 message_id,
-            } => self.notification_clicked(*key, *channel_id, *message_id, &mut out),
+                scope,
+            } => self.notification_clicked(*key, *channel_id, *message_id, *scope, &mut out),
         }
         out
     }
@@ -223,6 +361,10 @@ impl Client {
         let mut begin_new = false;
         let before = self.machine.settings.as_ref().map(|settings| settings.desktop_tabs.clone());
         match action {
+            DesktopTabAction::NavigateOrdinary { account, channel } => {
+                self.ordinary_tab_route(*account, *channel, out);
+                return;
+            }
             DesktopTabAction::SetEnabled(enabled) => {
                 let current = self.front.and_then(|key| {
                     self.account(key).and_then(|account| account.app.ui.selected_channel.map(|channel| (key, channel)))
@@ -504,17 +646,7 @@ impl Client {
         };
         [left.channel, right.channel].into_iter().all(|channel_id| {
             account.app.channels.by_id.get(&channel_id).is_some_and(|channel| {
-                matches!(
-                    channel.r#type,
-                    fluxer_proto::ChannelType::GuildText
-                        | fluxer_proto::ChannelType::GuildAnnouncement
-                        | fluxer_proto::ChannelType::AnnouncementThread
-                        | fluxer_proto::ChannelType::PublicThread
-                        | fluxer_proto::ChannelType::PrivateThread
-                        | fluxer_proto::ChannelType::Dm
-                        | fluxer_proto::ChannelType::GroupDm
-                        | fluxer_proto::ChannelType::DmPersonalNotes
-                )
+                crate::desktop_tabs::conversation_channel(channel.r#type)
             })
         })
     }
@@ -795,9 +927,19 @@ impl Client {
             }
             out.push((Some(key), Effect::Persist(PersistOp::ClearToken)));
         }
+        self.forget(key, out);
+    }
+
+    /// The listed account `key`, signed out by now, leaves the client and the list, which is
+    /// saved; when it was in front, its neighbour comes forward. The other accounts stay as
+    /// they were. The last one gone, an account is being added on its instance.
+    pub(super) fn forget(&mut self, key: AccountKey, out: &mut Out) {
         let Some(at) = self.accounts.iter().position(|account| account.key == key) else {
             return;
         };
+        self.awaiting_deletion.remove(&key);
+        self.token_unreadable.remove(&key);
+        let was_front = self.front == Some(key) || self.front.is_none();
         let removed = self.accounts.remove(at);
         let instance = removed.app.session.instance.clone();
         tracing::info!(account = %key, "the account is removed");
@@ -805,7 +947,7 @@ impl Client {
         if machine.voice.owner == Some(key) {
             machine.voice.owner = None;
         }
-        if self.front == Some(key) || self.front.is_none() {
+        if was_front {
             let neighbour = self
                 .accounts
                 .get(at)
@@ -823,29 +965,30 @@ impl Client {
                 stored.last_instance = Some(instance.clone());
             }
         }
-        let mut tabs_changed = false;
         if let Some(settings) = Arc::make_mut(&mut self.machine).settings.as_mut() {
             let before = settings.desktop_tabs.clone();
             settings.desktop_tabs.remove_account(key);
-            tabs_changed = before != settings.desktop_tabs;
-            if tabs_changed {
+            // The new tab the account in front is choosing a channel for is not this one's.
+            settings.desktop_tabs.pending_new_tab = before.pending_new_tab && !was_front;
+            if before != settings.desktop_tabs {
                 out.push((None, Effect::Persist(PersistOp::SaveMachineSettings(Box::new(
                     settings.clone(),
                 )))));
             }
         }
-        if let Some((active_key, channel)) = self
-            .machine
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.desktop_tabs.active.and_then(|active| {
-                settings
-                    .desktop_tabs
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == active)
-                    .map(|tab| (tab.account, tab.channel))
-            }))
+        if was_front
+            && self.desktop_tabs_enabled()
+            && let Some((active_key, channel)) =
+                self.machine.settings.as_ref().and_then(|settings| {
+                    settings.desktop_tabs.active.and_then(|active| {
+                        settings
+                            .desktop_tabs
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == active)
+                            .map(|tab| (tab.account, tab.channel))
+                    })
+                })
             && self.accounts.iter().any(|account| account.key == active_key)
         {
             self.front = Some(active_key);
@@ -999,20 +1142,94 @@ impl Client {
         Arc::new(app)
     }
 
-    /// Who listed account `key` is: its record's origin and user (a client without records:
-    /// its session's); `None` while that is not known.
-    fn identity(&self, key: AccountKey) -> Option<(Origin, Snowflake)> {
+    /// The instance and user of listed account `key`: its record's (a client without
+    /// records: its session's); `None` while that is not known.
+    fn placement(&self, key: AccountKey) -> Option<(&Url, Snowflake)> {
         match &self.stored {
             Some(stored) => stored
                 .accounts
                 .iter()
                 .find(|record| record.key == key)
-                .and_then(|record| Some((record.instance.origin(), record.user_id?))),
+                .and_then(|record| Some((&record.instance, record.user_id?))),
             None => self.account(key).and_then(|account| {
-                let user = account.app.session.user()?;
-                Some((account.app.session.instance.origin(), user.id))
+                let session = &account.app.session;
+                Some((&session.instance, session.user()?.id))
             }),
         }
+    }
+
+    /// Who listed account `key` is: the origin and user of its [`Client::placement`].
+    fn identity(&self, key: AccountKey) -> Option<(Origin, Snowflake)> {
+        self.placement(key)
+            .map(|(instance, user)| (instance.origin(), user))
+    }
+
+    /// The store and the recorded user of listed account `key`, while its session is on the
+    /// record's instance.
+    fn on_recorded_instance(&self, key: AccountKey) -> Option<(&App, Snowflake)> {
+        let account = self.accounts.iter().find(|account| account.key == key)?;
+        let (instance, user) = self.placement(key)?;
+        same_installation(instance, &account.app.session.instance).then_some((&*account.app, user))
+    }
+
+    /// The user listed account `key` is signed in as, when it is the one its record names.
+    fn signed_in_as_recorded(&self, key: AccountKey) -> Option<Snowflake> {
+        self.on_recorded_instance(key)
+            .filter(|(app, user)| app.session.user().is_some_and(|me| me.id == *user))
+            .map(|(_, user)| user)
+    }
+
+    /// Whether listed account `key`, signed in as its record's user, waits for the answer of
+    /// its deletion while it takes `event`, which is not that request's own refusal.
+    pub(super) fn deletion_pending(&self, key: AccountKey, event: &CoreEvent) -> bool {
+        let refused = match event {
+            CoreEvent::EffectFailed { id, .. } => Some(*id),
+            _ => None,
+        };
+        self.accounts
+            .iter()
+            .any(|account| account.key == key && deletion_out(&account.app, refused))
+            && self.signed_in_as_recorded(key).is_some()
+    }
+
+    /// Whether `event` says that the server deletes listed account `key` (official fluxer
+    /// #4953), which is then forgotten: its gateway reports its own user's pending deletion,
+    /// or the deletion the user asked for succeeded. Both must be about the user and the
+    /// instance its record names. A refused token says nothing of the kind.
+    /// Returns None for unrelated events, Some(false) for stale deletion signals.
+    pub(super) fn confirms_deletion(&self, key: AccountKey, event: &CoreEvent) -> Option<bool> {
+        match event {
+            CoreEvent::Gateway(GatewayEvent::UserUpdate(updated))
+                if updated.pending_deletion_at.is_some() =>
+            {
+                Some(self.signed_in_as_recorded(key) == Some(updated.id))
+            }
+            CoreEvent::Api(ApiResult::AccountDeleted(_)) => Some(
+                self.deletion_pending(key, event)
+                    || (self.awaiting_deletion.contains(&key)
+                        && self.on_recorded_instance(key).is_some()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The listed account that is `user` on `instance`'s origin under another base URL: a
+    /// session of `user` on `instance` would share its identity, its files and its token.
+    pub(super) fn other_installation(
+        &self,
+        instance: &Url,
+        user: Snowflake,
+    ) -> Option<AccountKey> {
+        self.accounts
+            .iter()
+            .map(|account| account.key)
+            .find(|key| {
+                self.placement(*key).is_some_and(|(listed, known)| {
+                    known == user
+                        && listed.origin() == instance.origin()
+                        && !same_installation(listed, instance)
+                })
+            })
     }
 
     /// Whether a login of `user` on `origin` belongs in listed account `key`: its record
@@ -1037,24 +1254,31 @@ impl Client {
     /// in already on that origin comes to the front instead (the answer goes to that account
     /// when it is signed out), and a login that does not belong in a listed account (another
     /// user, or another instance than its record's) is moved to a new account being added.
-    /// Returns whether the answer was handled here.
+    /// A user listed on another path of that origin is refused before any of it
+    /// ([`Client::refuse_ambiguous_login`]). Returns whether the answer was handled here.
     pub(super) fn divert_login(
         &mut self,
         key: AccountKey,
         event: &CoreEvent,
         out: &mut Out,
     ) -> bool {
+        if self.refuse_ambiguous_login(key, event, out) {
+            return true;
+        }
         let CoreEvent::Api(result) = event else {
             return false;
         };
         if !matches!(
             result,
             ApiResult::Login(_)
+                | ApiResult::LoginAnswered { .. }
                 | ApiResult::LoginTotp(_)
+                | ApiResult::LoginTotpAnswered { .. }
                 | ApiResult::Registered(_)
                 | ApiResult::AccountRecovered(_)
                 | ApiResult::PasswordReset(_)
                 | ApiResult::BrowserSignInStatus { .. }
+                | ApiResult::SignInCodeVerified { .. }
         ) {
             return false;
         }
@@ -1094,7 +1318,7 @@ impl Client {
                 if used_hand_off {
                     self.forget_hand_off(key);
                 }
-                self.deliver(key, CoreEvent::User(UserAction::Logout), out);
+                self.end_attempt(key, out);
                 self.close_recovery_of(key);
             }
             // A link kept for `key` goes with the login, or is dropped (#1381).
@@ -1112,14 +1336,7 @@ impl Client {
                 // the server issued for it is ended there (#1366), under `key`, whose link
                 // sends it with that token before it stops. A server that answers with the
                 // session an account holds already (the devserver does) keeps it.
-                let mut effects = crate::effect::Effects::new(&mut self.next_id);
-                effects.api(ApiRequest::RevokeLogin { token });
-                out.extend(
-                    effects
-                        .finish()
-                        .into_iter()
-                        .map(|effect| (Some(key), effect)),
-                );
+                self.revoke_login(key, session.instance.clone(), token, out);
             }
             self.bring_to_front(other, out);
             for action in run_now {
@@ -1136,7 +1353,7 @@ impl Client {
         if used_hand_off {
             self.forget_hand_off(key);
         }
-        self.deliver(key, CoreEvent::User(UserAction::Logout), out);
+        self.end_attempt(key, out);
         self.close_recovery_of(key);
         if let Some(adding) = self.adding.as_ref().map(|adding| adding.key) {
             self.withdraw_browser(adding, out);
@@ -1153,6 +1370,69 @@ impl Client {
         true
     }
 
+    /// Refuses the sign-in `event` would finish on account `key` when its user is listed on
+    /// the same origin under another base URL ([`Client::other_installation`], #29). The
+    /// attempt ends on its own login screen with the reason; no record, stored token or
+    /// signed-in session changes, nor the front. Returns whether it was refused.
+    fn refuse_ambiguous_login(
+        &mut self,
+        key: AccountKey,
+        event: &CoreEvent,
+        out: &mut Out,
+    ) -> bool {
+        let Some(session) = self.account(key).map(|account| &account.app.session) else {
+            return false;
+        };
+        let Some((user, token)) = session.completes_sign_in(event) else {
+            return false;
+        };
+        let instance = session.instance.clone();
+        let Some(other) = self.other_installation(&instance, user) else {
+            return false;
+        };
+        tracing::info!(account = %key, listed = %other, "that user is listed on another path of this origin; the sign-in is refused");
+        // A token the keyring did not give at the start may be this very one: it is left alone.
+        let maybe_held = self.token_held(&token)
+            || self.accounts.iter().any(|account| {
+                self.token_unreadable.contains(&account.key)
+                    && account.app.session.token().is_none()
+                    && self.identity(account.key) == Some((instance.origin(), user))
+            });
+        if let Some(account) = self
+            .accounts
+            .iter_mut()
+            .chain(self.adding.as_mut())
+            .find(|account| account.key == key)
+        {
+            Arc::make_mut(&mut account.app)
+                .session
+                .refuse_sign_in(event);
+        }
+        if !maybe_held {
+            self.revoke_login(key, instance, token, out);
+        }
+        true
+    }
+
+    /// Ends on `instance`, which issued it, the session `token` of a login on account `key`
+    /// that the client does not keep. The caller has checked that no account holds it.
+    fn revoke_login(
+        &mut self,
+        key: AccountKey,
+        instance: Url,
+        token: secrecy::SecretString,
+        out: &mut Out,
+    ) {
+        let mut effects = crate::effect::Effects::new(&mut self.next_id);
+        effects.api(ApiRequest::RevokeLogin { instance, token });
+        out.extend(
+            effects
+                .finish()
+                .into_iter()
+                .map(|effect| (Some(key), effect)),
+        );
+    }
+
     /// Whether a listed account's session is `token`'s.
     fn token_held(&self, token: &secrecy::SecretString) -> bool {
         use secrecy::ExposeSecret;
@@ -1163,6 +1443,14 @@ impl Client {
                 .token()
                 .is_some_and(|held| held.expose_secret() == token.expose_secret())
         })
+    }
+
+    /// Ends the login on account `key`, whose answer goes to another account.
+    fn end_attempt(&mut self, key: AccountKey, out: &mut Out) {
+        if let Some(account) = self.accounts.iter_mut().find(|account| account.key == key) {
+            Arc::make_mut(&mut account.app).session.answered_elsewhere();
+        }
+        self.deliver(key, CoreEvent::User(UserAction::Logout), out);
     }
 
     /// Account `key`'s browser sign-in is over without it (its answer went to another

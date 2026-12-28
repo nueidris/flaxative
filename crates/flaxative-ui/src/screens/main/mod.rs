@@ -1448,6 +1448,9 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
     };
     match message {
         Message::SelectFavorites => {
+            if !rail_model::show_favorites(app) {
+                return Vec::new();
+            }
             if std::mem::replace(&mut local.account.favorites_open, true) {
                 return Vec::new();
             }
@@ -1465,6 +1468,9 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             actions
         }
         Message::SelectGuild(guild) => {
+            if guild.is_some() {
+                local.account.friends.opened_over = None;
+            }
             local.account.favorites_open = false;
             local.account.favorite_category_draft = None;
             local.account.menus.open = None;
@@ -1497,6 +1503,9 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             ))]
         }
         Message::SelectFavoriteChannel(channel) => {
+            if !rail_model::show_favorites(app) {
+                return Vec::new();
+            }
             let actions = favorite_navigation(app, channel);
             if !actions.is_empty() {
                 close_voice_chat_preview(local);
@@ -1507,6 +1516,11 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             voice_channel_action(local, app, channel_id, action)
         }
         Message::SelectChannel(channel) => {
+            // Friends can cover the already selected DM. Reselecting that row
+            // won't change the store's channel, so dismiss the cover here.
+            if local.account.friends.opened_over == Some(channel) {
+                local.account.friends.opened_over = None;
+            }
             // An ordinary rail DM/channel is not a Favorites shortcut.
             if local.account.favorites_open && favorite_navigation(app, channel).is_empty() {
                 local.account.favorites_open = false;
@@ -2372,7 +2386,17 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             Vec::new()
         }
         Message::StreamMenu(message) => stream_menu::update(&mut local.stream_menu, message),
-        // A watched stream drawn small was clicked: it is drawn large (view state).
+        Message::Call(call::Message::FocusParticipant {
+            channel_id,
+            participant,
+        }) => {
+            local.call.focus_participant(app, channel_id, participant);
+            Vec::new()
+        }
+        Message::Call(call::Message::BackToGrid(channel_id)) => {
+            local.call.back_to_grid(app, channel_id);
+            Vec::new()
+        }
         Message::Call(call::Message::FocusStream(key)) => {
             local.call.focus_stream(app, &key);
             Vec::new()
@@ -2641,6 +2665,9 @@ fn route(local: &mut Local, message: Message, app: &App) -> Vec<UserAction> {
             message @ (call::Message::SetGridView(_) | call::Message::SetShowNonVideo(_)),
         ) => {
             local.call.more_options = None;
+            if matches!(message, call::Message::SetGridView(_)) {
+                local.call.reset_stage();
+            }
             message.into_action().into_iter().collect()
         }
         Message::Call(call::Message::MembersRowScrolled(offset)) => {
@@ -3192,9 +3219,10 @@ pub fn view_with_split<'a>(
             channel_header(header::Tools { compact: true, ..tools }),
         )
     };
+    let favorites_open = local.account.favorites_open && rail_model::show_favorites(app);
     let spaces = Spaces::of(
         crate::theme::view_theme().skin().as_deref(),
-        model.sidebar.dms.is_some() && !local.account.favorites_open,
+        model.sidebar.dms.is_some() && !favorites_open,
         sidebar == voice_chat::Sidebar::Search,
     );
     let conversation: Element<'a, Message> = match right {
@@ -3335,7 +3363,7 @@ pub fn view_with_split<'a>(
         media::name_images(app, &local.media).as_ref(),
         // Enter and Space are the layer's over the rail (#1576 review).
         !app.switcher.open && open_modals(local, app).is_empty(),
-        local.account.favorites_open,
+        favorites_open,
     );
     let (lists, user_area) = sidebar::view(
         &model.sidebar,
@@ -3343,7 +3371,7 @@ pub fn view_with_split<'a>(
         app,
         &local.sidebar,
         local.account.favorite_category_draft.as_ref(),
-        local.account.favorites_open,
+        favorites_open,
         &local.media,
         local.account.messages.now_unix.checked_mul(1000),
         local.soundboard.open && local.soundboard.anchor.is_some(),
@@ -4069,6 +4097,31 @@ fn tag_card_over<'a>(
         elapsed: std::time::Duration::ZERO,
     });
     tag_card::over(screen, app, state, images.as_ref(), Message::TagCard)
+}
+
+/// Follow a new guild voice target once, after the store accepts a join. Never
+/// redirect another guild, a DM, or a later navigation within the same call.
+pub fn joined_voice_chat(
+    local: &mut Local,
+    app: &App,
+    previous: Option<Snowflake>,
+) -> Option<UserAction> {
+    let id = call::pip::call_channel(app)?;
+    if Some(id) == previous {
+        return None;
+    }
+    let guild = app.voice.connection.target()?.guild_id?;
+    let channel = app.channels.by_id.get(&id)?;
+    if app.ui.selected_guild != Some(guild)
+        || channel.guild_id != Some(guild)
+        || channel.r#type != fluxer_proto::ChannelType::GuildVoice
+        || !flaxative_core::selectors::sidebar::can_view(app, channel)
+    {
+        return None;
+    }
+    local.account.voice_chat_preview = None;
+    local.call.server_voice_chat_open = true;
+    (app.ui.selected_channel != Some(id)).then_some(UserAction::SelectChannel(id))
 }
 
 /// Ordinary navigation or hiding chat closes only the disconnected preview, not an

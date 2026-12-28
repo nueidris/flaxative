@@ -189,6 +189,7 @@ fn click_selects_jumps_and_raises() {
     let effects = app.apply(CoreEvent::User(UserAction::NotificationClicked {
         channel_id: TEXT,
         message_id: Snowflake(NEW),
+        scope: None,
     }));
     assert!(
         effects
@@ -225,6 +226,7 @@ fn click_selects_jumps_and_raises() {
     app.apply(CoreEvent::User(UserAction::NotificationClicked {
         channel_id: STAFF,
         message_id: Snowflake(NEW),
+        scope: None,
     }));
     assert_eq!(app.ui.selected_guild, Some(GUILD));
     assert_eq!(app.ui.selected_channel, Some(STAFF));
@@ -233,6 +235,7 @@ fn click_selects_jumps_and_raises() {
     let effects = app.apply(CoreEvent::User(UserAction::NotificationClicked {
         channel_id: DM,
         message_id: Snowflake(NEW),
+        scope: None,
     }));
     assert_eq!(app.ui.selected_guild, None);
     assert_eq!(app.ui.selected_channel, Some(DM));
@@ -244,6 +247,25 @@ fn click_selects_jumps_and_raises() {
 }
 
 #[test]
+fn a_legacy_unscoped_click_does_not_guess_its_unknown_channel_is_a_dm() {
+    let mut app = app();
+    app.apply(CoreEvent::User(UserAction::SelectGuild(Some(GUILD))));
+    app.apply(CoreEvent::User(UserAction::SelectChannel(TEXT)));
+    let unknown = Snowflake(NEW + 1);
+    assert!(!app.channels.by_id.contains_key(&unknown));
+    let effects = app.apply(CoreEvent::User(UserAction::NotificationClicked {
+        channel_id: unknown,
+        message_id: Snowflake(NEW),
+        scope: None,
+    }));
+    assert_eq!(app.ui.selected_guild, Some(GUILD));
+    assert_eq!(app.ui.selected_channel, Some(unknown));
+    let jump = app.chat.nav.jump.expect("the legacy channel's jump");
+    assert_eq!((jump.channel_id, jump.message_id), (unknown, Snowflake(NEW)));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::Window(WindowCommand::Raise))));
+}
+
+#[test]
 fn click_while_logged_out_only_raises() {
     let mut app = App::new(CoreConfig::new(
         Url::parse("https://fluxer.forked.io").expect("instance URL"),
@@ -251,6 +273,7 @@ fn click_while_logged_out_only_raises() {
     let effects = app.apply(CoreEvent::User(UserAction::NotificationClicked {
         channel_id: TEXT,
         message_id: Snowflake(NEW),
+        scope: None,
     }));
     assert!(
         effects

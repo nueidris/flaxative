@@ -262,7 +262,7 @@ impl fmt::Debug for RegisterForm {
         f.debug_struct("RegisterForm")
             .field("email", &"[redacted]")
             .field("global_name", &self.global_name)
-            .field("username", &self.username)
+            .field("username", &"[redacted]")
             .field("password", &"[redacted]")
             .field("confirm_password", &"[redacted]")
             .field("date_of_birth", &"[redacted]")
@@ -281,6 +281,22 @@ impl RegisterForm {
     /// Forgets everything typed (after the account was created).
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Fills in the login an identifier-first sign-in found no account for: the username on
+    /// a username instance, else the e-mail address.
+    pub(super) fn prefill(&mut self, login: &str, username_sign_in: bool) {
+        let field = if username_sign_in {
+            &mut self.username
+        } else {
+            &mut self.email
+        };
+        login.clone_into(field);
+    }
+
+    /// The display name typed; a sign-up by emailed code asks for it too.
+    pub(super) fn global_name(&self) -> &str {
+        &self.global_name
     }
 
     /// "The passwords don't match." is shown: the last submit found them different, and
@@ -716,7 +732,7 @@ fn date_of_birth_field<'a>(
 /// `RegistrationLegalNotice`: what creating the account accepts, with the instance's links;
 /// nothing when it publishes neither (`.legalNotice`: 14 px, `--text-primary`, the links in
 /// `--text-link`, underlined).
-fn legal_notice<'a>(model: &RegisterModel) -> Option<Element<'a, LoginMessage>> {
+pub(super) fn legal_notice<'a>(model: &RegisterModel) -> Option<Element<'a, LoginMessage>> {
     use iced::widget::span;
     use iced::widget::text::{Rich, Span};
 

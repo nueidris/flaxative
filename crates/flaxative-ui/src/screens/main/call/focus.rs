@@ -443,6 +443,7 @@ pub fn view<'a>(
     state: &State,
     window_extra: f32,
 ) -> Element<'a, Message> {
+    let channel_id = call.channel_id;
     let faces = super::faces(call, media);
     let others = others(call, focused);
     let tiles = call.tiles.clone();
@@ -520,18 +521,16 @@ pub fn view<'a>(
         let tile_view = |entry: &Entry, width: f32, height: f32, radius: f32| match *entry {
             Entry::Participant(index) => {
                 tiles.get(index).zip(faces.get(index)).map(|(model, face)| {
-                    super::grid::participant_in(model, face.clone(), bus, width, height, false)
+                    grid::selectable(
+                        channel_id,
+                        model,
+                        grid::participant_in(model, face.clone(), bus, width, height, false),
+                    )
                 })
             }
-            // A watched stream drawn small: a click makes it the large one.
-            Entry::Stream(index) => streams.get(index).map(|model| {
-                let small = stream_tile::view_with_radius(model, bus, width, height, radius);
-                if model.shows_large() {
-                    stream_tile::small(small, &model.key)
-                } else {
-                    small
-                }
-            }),
+            Entry::Stream(index) => streams
+                .get(index)
+                .map(|model| stream_tile::stage_tile(model, bus, width, height, radius)),
         };
         let main = match &focused {
             Focused::Stream(stream) => stream_tile::view_with_radius(
@@ -555,7 +554,15 @@ pub fn view<'a>(
                 },
             ),
         };
-        let toggle = (!others.is_empty()).then(|| participants_toggle(fullscreen, hidden));
+        let toggle = Row::new()
+            .align_y(Center)
+            .spacing(TOGGLE_GAP)
+            .push(
+                button(text("Back to grid").size(13))
+                    .on_press(Message::BackToGrid(channel_id))
+                    .style(palette::button::secondary),
+            )
+            .push((!others.is_empty()).then(|| participants_toggle(fullscreen, hidden)));
         if fullscreen {
             let row = match geometry.members {
                 Members::BottomRow { height, tile } => {

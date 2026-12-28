@@ -572,6 +572,7 @@ mod tests {
         for url in [&old, &other] {
             let _ = images.request(url);
             images.update(Message::Loaded {
+                load_id: images.loading_id(url).expect("load in flight"),
                 url: url.clone(),
                 result: Ok(Picture::Still(iced::widget::image::Handle::from_rgba(
                     1,

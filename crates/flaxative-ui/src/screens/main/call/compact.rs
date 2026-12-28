@@ -118,39 +118,6 @@ fn face<'a>(name: &str, source: avatar::Source, speaking: bool, edge: f32) -> El
     tooltip_for(avatar, name, Position::Top).into()
 }
 
-/// A row of still participant faces, reusing the compact stage's avatar sizing and widgets.
-pub(super) fn preview_faces<'a>(faces: Vec<(String, avatar::Source)>) -> Element<'a, Message> {
-    if faces.is_empty() {
-        return iced::widget::text("No one is in voice")
-            .color(super::VOICE_TEXT_MUTED)
-            .into();
-    }
-    let strip = responsive(move |size| {
-        let edge = avatar_size(size.width);
-        let avatars = faces.iter().fold(
-            Row::new().spacing(AVATAR_GAP + ring_width(edge) * 2.0),
-            |row, (name, source)| {
-                row.push(
-                    column![
-                        face(name, source.clone(), false, edge),
-                        iced::widget::text(name.clone())
-                            .size(12)
-                            .color(super::VOICE_TEXT_STRONG)
-                    ]
-                    .align_x(Center)
-                    .spacing(4),
-                )
-            },
-        );
-        scrollable(container(avatars).padding(4))
-            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()))
-            .width(Fill)
-            .height(Length::Fixed(edge + 42.0))
-            .into()
-    });
-    container(strip).width(Fill).height(120.0).into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -854,6 +854,50 @@ fn favorite_shortcut_selects_owning_guild_and_rechecks_current_access() {
 }
 
 #[test]
+fn favorites_visibility_hides_selected_workspace_without_changing_channel_or_data() {
+    use flaxative_core::settings::{PrefsChange, SettingsAction};
+    use fluxer_proto::prefs::FavoriteChannelEdit;
+    let mut app = dailyuse_app();
+    user(&mut app, UserAction::Settings(SettingsAction::EditFavoriteChannel(FavoriteChannelEdit {
+        channel_id: GENERAL.to_string(),
+        guild_id: GUILD.to_string(),
+        favorite: true,
+    })));
+    let mut local = Local::default();
+    let _ = main::update(&mut local, Message::SelectFavorites, &app);
+    assert!(local.account.favorites_open);
+    let before = app.user_settings.queue.prefs().unwrap().favorites.clone();
+    let selected = app.ui.selected_channel;
+    user(&mut app, UserAction::Settings(SettingsAction::WritePrefs(vec![
+        PrefsChange::ShowFavorites(false),
+    ])));
+    assert!(main::update(&mut local, Message::SelectFavorites, &app).is_empty());
+    assert!(main::update(&mut local, Message::SelectFavoriteChannel(GENERAL), &app).is_empty());
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    assert!(!rail.groups[0].show_favorites);
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    let labels = harness.placed_texts(&mut frame);
+    assert!(labels.iter().any(|(label, _)| label == "Lobby"));
+    assert!(!labels.iter().any(|(label, _)| label == "Favourite channels"));
+    drop(frame);
+    assert_eq!(app.ui.selected_channel, selected);
+    assert_eq!(app.user_settings.queue.prefs().unwrap().favorites, before);
+    // Candidate retains raw overlay selection; re-enabling reveals the same workspace.
+    assert!(local.account.favorites_open);
+    user(&mut app, UserAction::Settings(SettingsAction::WritePrefs(vec![
+        PrefsChange::ShowFavorites(true),
+    ])));
+    let model = main::model(&app);
+    let rail = main::RailModel::solo(&app);
+    let mut frame = harness.frame(main::view(&model, &rail, &local, &app));
+    assert!(harness.placed_texts(&mut frame).iter().any(|(label, _)| label == "Favourite channels"));
+    assert_eq!(app.ui.selected_channel, selected);
+    assert_eq!(app.user_settings.queue.prefs().unwrap().favorites, before);
+}
+
+#[test]
 fn favorites_hide_muted_switch_is_synced_and_only_filters_favorite_rows() {
     use flaxative_core::settings::SettingsAction;
     use fluxer_proto::prefs::FavoriteChannelEdit;

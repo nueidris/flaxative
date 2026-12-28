@@ -367,6 +367,8 @@ pub const SMOOTH_SCROLLING_DESCRIPTION: &str =
 pub const DEVELOPER: &str = "Developer";
 /// `DEVELOPER_MODE_DESCRIPTOR` (`SharedDescriptors.ts:515-516`).
 pub const DEVELOPER_MODE: &str = "Developer mode";
+/// The account-synced Favorites rail control.
+pub const ENABLE_FAVORITES: &str = "Enable favorites";
 /// `ENABLE_DEVELOPER_MODE_DESCRIPTOR` (`UserMessageDescriptors.ts:417-418`), the row's
 /// description (`ClientDeveloperSettingsIndex.ts:23`).
 pub const DEVELOPER_MODE_DESCRIPTION: &str = "Enable developer mode";
@@ -388,6 +390,9 @@ pub struct AppearanceRows {
     /// On unless `hide_keyboard_hints` (`HideKeyboardHintsControl` inverts it).
     pub keyboard_hints: bool,
     pub require_double_click: bool,
+    /// Account-synced visibility of the Favorites rail entry.
+    pub show_favorites: bool,
+    pub favorites_writable: bool,
     /// "Confirm before joining voice channels": off and disabled while a double click is
     /// required (`settings::accessibility::confirm_join_switch`).
     pub confirm_join: bool,
@@ -399,6 +404,7 @@ pub struct AppearanceRows {
 pub enum RowMessage {
     KeyboardHints(bool),
     RequireDoubleClick(bool),
+    ShowFavorites(bool),
     ConfirmBeforeJoining(bool),
     DeveloperMode(bool),
     SmoothScrolling(bool),
@@ -413,6 +419,8 @@ pub fn appearance_rows(app: &App) -> RowsSection {
     RowsSection::Appearance(AppearanceRows {
         keyboard_hints: !values.hide_keyboard_hints,
         require_double_click: values.voice_channel_join_requires_double_click,
+        show_favorites: values.show_favorites,
+        favorites_writable: app.user_settings.queue.prefs().is_some(),
         confirm_join,
         confirm_join_disabled,
     })
@@ -447,6 +455,7 @@ pub fn row_action(message: RowMessage) -> flaxative_core::UserAction {
         RowMessage::RequireDoubleClick(on) => {
             prefs(PrefsChange::VoiceChannelJoinRequiresDoubleClick(on))
         }
+        RowMessage::ShowFavorites(on) => prefs(PrefsChange::ShowFavorites(on)),
         RowMessage::ConfirmBeforeJoining(on) => {
             prefs(PrefsChange::ConfirmBeforeJoiningVoiceChannels(on))
         }
@@ -483,6 +492,13 @@ pub fn rows_view<'a>(section_model: RowsSection) -> Element<'a, Message> {
             ]
             .spacing(spacing.s3);
             let content = column![
+                control_row(
+                    ENABLE_FAVORITES,
+                    None,
+                    compact_switch(rows.show_favorites, !rows.favorites_writable, move |on| {
+                        message(RowMessage::ShowFavorites(on))
+                    }),
+                ),
                 control_row(
                     KEYBOARD_HINTS,
                     Some(KEYBOARD_HINTS_DESCRIPTION),

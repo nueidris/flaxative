@@ -338,6 +338,7 @@ fn allowed_mentions_follow_toggle() {
     let mut replying = draft(TEXT, "sure");
     replying.reply = Some(ReplyTo {
         message_id: Snowflake(1_554_250_000_000_000_002),
+        can_mention: true,
         mention: true,
     });
     assert_eq!(
@@ -357,6 +358,19 @@ fn allowed_mentions_follow_toggle() {
             replied_user: false,
             ..AllowedMentions::default()
         })
+    );
+    replying.reply = Some(ReplyTo {
+        message_id: Snowflake(1_554_250_000_000_000_002),
+        can_mention: false,
+        mention: true,
+    });
+    assert_eq!(
+        to_wire(&replying, &app).allowed_mentions,
+        Some(AllowedMentions {
+            replied_user: false,
+            ..AllowedMentions::default()
+        }),
+        "stale mention state is clamped for an ineligible target",
     );
     // Without a reply the original sends no `allowed_mentions` at all.
     assert_eq!(to_wire(&draft(TEXT, "sure"), &app).allowed_mentions, None);

@@ -223,7 +223,7 @@ pub enum AssetKind {
     /// A zip archive (parseable, no longer produced).
     Zip,
     /// The Windows Velopack `Setup.exe` (Text chat 63). The asset's extra `velopack` object is
-    /// for the feed scripts; the client ignores it.
+    /// trusted only for canonical Aurora installer receipts; historical metadata is ignored.
     Velopack,
     Unknown(String),
 }
@@ -269,6 +269,27 @@ impl<'de> Deserialize<'de> for AssetKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuroraFeedVariant {
+    Standard,
+    Preview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VelopackReceipt {
+    pub package_id: String,
+    pub version: String,
+    pub feed: String,
+    pub package: VelopackPackageReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VelopackPackageReceipt {
+    pub name: String,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
 /// One downloadable file of a release, validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asset {
@@ -280,6 +301,8 @@ pub struct Asset {
     /// 1 ..= [`MAX_ASSET_SIZE`] bytes.
     pub size: u64,
     pub kind: AssetKind,
+    /// Present only for valid metadata on a canonical Aurora Setup.exe asset.
+    pub velopack: Option<VelopackReceipt>,
 }
 
 /// The most versions of a manifest's [`Manifest::changelog`] the client keeps.
@@ -354,6 +377,8 @@ impl Manifest {
 /// Why one asset of a known platform was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetProblem {
+    /// The Velopack receipt on a canonical Aurora installer is malformed.
+    Velopack,
     /// `sha256` is not 64 hex digits.
     Sha256,
     /// `size` is not an integer in 1 ..= [`MAX_ASSET_SIZE`].
@@ -373,6 +398,7 @@ impl fmt::Display for AssetProblem {
         f.write_str(match self {
             AssetProblem::Sha256 => "sha256 is not 64 hex digits",
             AssetProblem::Size => "size is out of range",
+            AssetProblem::Velopack => "Velopack receipt is invalid",
             AssetProblem::Name => "name is not a plain file name",
             AssetProblem::Origin => "url leaves the feed's origin",
             AssetProblem::Scheme => "url is neither https nor loopback http",
@@ -484,7 +510,7 @@ pub fn parse_manifest(
     let mut assets = BTreeMap::new();
     for (key, value) in raw.assets {
         let platform = PlatformKey::from_wire(&key);
-        match parse_asset(&value, feed_url) {
+        match parse_asset(&value, feed_url, &key, &version, expected) {
             Ok(asset) => {
                 assets.insert(platform, asset);
             }
@@ -614,7 +640,143 @@ fn clean_changelog_text(raw: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn parse_asset(value: &Value, feed_url: &Url) -> Result<Asset, AssetProblem> {
+fn canonical_aurora_feed(feed_url: &Url, channel: Channel) -> Option<AuroraFeedVariant> {
+    if feed_url.scheme() != "https"
+        || feed_url.host_str() != Some("github.com")
+        || feed_url.port_or_known_default() != Some(443)
+        || !feed_url.username().is_empty()
+        || feed_url.password().is_some()
+        || feed_url.query().is_some()
+        || feed_url.fragment().is_some()
+    {
+        return None;
+    }
+
+    let standard = format!(
+        "/nueidris/flaxative/releases/download/update-feed/{}.json",
+        channel.as_str()
+    );
+    if feed_url.path() == standard {
+        return Some(AuroraFeedVariant::Standard);
+    }
+
+    if channel == Channel::Nightly
+        && feed_url.path()
+            == "/nueidris/flaxative/releases/download/update-feed-preview/nightly.json"
+    {
+        return Some(AuroraFeedVariant::Preview);
+    }
+
+    None
+}
+
+fn is_aurora_setup_candidate(name: &str) -> bool {
+    name.starts_with("Aurora-") && name.ends_with("-win-x64-Setup.exe")
+}
+
+fn parse_aurora_velopack(
+    value: Option<&Value>,
+    name: &str,
+    url: &Url,
+    feed_variant: AuroraFeedVariant,
+    manifest_version: &ReleaseVersion,
+    channel: Channel,
+) -> Result<Option<VelopackReceipt>, AssetProblem> {
+    let release_version = manifest_version.to_string();
+    let pack_version = manifest_version.velopack_version();
+    let (asset_prefix, package_id) = match feed_variant {
+        AuroraFeedVariant::Standard => ("Aurora", "AuroraFluxer"),
+        AuroraFeedVariant::Preview => ("Aurora-Preview", "AuroraFluxerPreview"),
+    };
+
+    let expected_name = format!("{asset_prefix}-{release_version}-win-x64-Setup.exe");
+    if name != expected_name {
+        return Err(AssetProblem::Velopack);
+    }
+
+    let release_prefix = match feed_variant {
+        AuroraFeedVariant::Standard => "native-",
+        AuroraFeedVariant::Preview => "preview-",
+    };
+    let expected_url = Url::parse(&format!(
+        "https://github.com/nueidris/flaxative/releases/download/{release_prefix}{release_version}/{name}"
+    ))
+    .map_err(|_| AssetProblem::Velopack)?;
+    if url != &expected_url || url.query().is_some() || url.fragment().is_some() {
+        return Err(AssetProblem::Velopack);
+    }
+
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or(AssetProblem::Velopack)?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or(AssetProblem::Velopack)?;
+    let feed = object
+        .get("feed")
+        .and_then(Value::as_str)
+        .ok_or(AssetProblem::Velopack)?;
+    let package = object
+        .get("package")
+        .and_then(Value::as_object)
+        .ok_or(AssetProblem::Velopack)?;
+
+    if version != pack_version
+        || !matches!(feed, "releases.nightly.json" | "releases.stable.json")
+        || (channel == Channel::Nightly && feed != "releases.nightly.json")
+        || (feed_variant == AuroraFeedVariant::Preview && feed != "releases.nightly.json")
+    {
+        return Err(AssetProblem::Velopack);
+    }
+
+    let feed_channel = if feed == "releases.nightly.json" {
+        "nightly"
+    } else {
+        "stable"
+    };
+    let expected_package_name = format!("{package_id}-{pack_version}-{feed_channel}-full.nupkg");
+
+    let package_name = package
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| is_safe_name(name))
+        .ok_or(AssetProblem::Velopack)?;
+    let package_sha256 = package
+        .get("sha256")
+        .and_then(Value::as_str)
+        .and_then(decode_sha256)
+        .ok_or(AssetProblem::Velopack)?;
+    let package_size = package
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|size| (1..=MAX_ASSET_SIZE).contains(size))
+        .ok_or(AssetProblem::Velopack)?;
+
+    if package_name != expected_package_name {
+        return Err(AssetProblem::Velopack);
+    }
+
+    Ok(Some(VelopackReceipt {
+        package_id: package_id.to_owned(),
+        version: version.to_owned(),
+        feed: feed.to_owned(),
+        package: VelopackPackageReceipt {
+            name: package_name.to_owned(),
+            sha256: package_sha256,
+            size: package_size,
+        },
+    }))
+}
+
+fn parse_asset(
+    value: &Value,
+    feed_url: &Url,
+    platform_key: &str,
+    manifest_version: &ReleaseVersion,
+    channel: Channel,
+) -> Result<Asset, AssetProblem> {
     let empty = Map::new();
     let object = value.as_object().unwrap_or(&empty);
     let name = object
@@ -638,12 +800,31 @@ fn parse_asset(value: &Value, feed_url: &Url) -> Result<Asset, AssetProblem> {
         .filter(|size| (1..=MAX_ASSET_SIZE).contains(size))
         .ok_or(AssetProblem::Size)?;
     let kind = AssetKind::from_wire(object.get("kind").and_then(Value::as_str).unwrap_or(""));
+
+    let velopack = match canonical_aurora_feed(feed_url, channel) {
+        Some(variant) if is_aurora_setup_candidate(name) => {
+            if platform_key != "windows-x86_64" || kind != AssetKind::Velopack {
+                return Err(AssetProblem::Velopack);
+            }
+            parse_aurora_velopack(
+                object.get("velopack"),
+                name,
+                &url,
+                variant,
+                manifest_version,
+                channel,
+            )?
+        }
+        _ => None,
+    };
+
     Ok(Asset {
         name: name.to_owned(),
         url,
         sha256,
         size,
         kind,
+        velopack,
     })
 }
 
@@ -704,4 +885,171 @@ fn resolve(feed_url: &Url, reference: &str) -> Result<Url, AssetProblem> {
         return Err(AssetProblem::Origin);
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod aurora_velopack_receipt_tests {
+    use super::*;
+    use serde_json::json;
+
+    const RELEASES: &str = "https://github.com/nueidris/flaxative/releases/download";
+    const SHA256: &str = "8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85";
+    const WINDOWS: &str = "windows-x86_64";
+    /// Release tag prefix, asset prefix and package ID.
+    const STANDARD: [&str; 3] = ["native", "Aurora", "AuroraFluxer"];
+    const PREVIEW: [&str; 3] = ["preview", "Aurora-Preview", "AuroraFluxerPreview"];
+
+    fn asset([tag, prefix, package_id]: [&str; 3]) -> Value {
+        let name = format!("{prefix}-2026.0105.412-win-x64-Setup.exe");
+        json!({
+            "name": name,
+            "url": format!("{RELEASES}/{tag}-2026.0105.412/{name}"),
+            "sha256": SHA256,
+            "size": 100,
+            "kind": "velopack",
+            "velopack": {
+                "version": "2026.105.412",
+                "feed": "releases.nightly.json",
+                "package": {
+                    "name": format!("{package_id}-2026.105.412-nightly-full.nupkg"),
+                    "sha256": SHA256,
+                    "size": 22
+                }
+            }
+        })
+    }
+
+    fn parse(
+        feed: &str,
+        channel: Channel,
+        platform: &str,
+        asset: &Value,
+    ) -> Result<Option<VelopackReceipt>, AssetProblem> {
+        let feed = Url::parse(feed).unwrap();
+        let version = "2026.0105.412".parse().unwrap();
+        parse_asset(asset, &feed, platform, &version, channel).map(|asset| asset.velopack)
+    }
+
+    #[test]
+    fn canonical_feed_selects_variant_and_requires_its_exact_installer_route() {
+        let nightly = format!("{RELEASES}/update-feed/nightly.json");
+        let stable = format!("{RELEASES}/update-feed/stable.json");
+        let preview = format!("{RELEASES}/update-feed-preview/nightly.json");
+        for (feed, channel, names) in [
+            (&nightly, Channel::Nightly, STANDARD),
+            (&stable, Channel::Stable, STANDARD),
+            (&preview, Channel::Nightly, PREVIEW),
+        ] {
+            let receipt = parse(feed, channel, WINDOWS, &asset(names))
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.package_id, names[2]);
+            assert_eq!(receipt.version, "2026.105.412");
+            assert_eq!(receipt.package.size, 22);
+        }
+
+        let refused = Err(AssetProblem::Velopack);
+        for (feed, names) in [(&nightly, PREVIEW), (&preview, STANDARD)] {
+            let result = parse(feed, Channel::Nightly, WINDOWS, &asset(names));
+            assert_eq!(result, refused);
+        }
+        let result = parse(&nightly, Channel::Nightly, "linux-x86_64", &asset(STANDARD));
+        assert_eq!(result, refused);
+        let setup = "Aurora-2026.0105.412-win-x64-Setup.exe";
+        for (key, value) in [
+            ("kind", "exe".to_owned()),
+            ("name", "Aurora-2026.0105.411-win-x64-Setup.exe".to_owned()),
+            ("url", format!("{RELEASES}/native-2026.0105.411/{setup}")),
+            (
+                "url",
+                format!("{RELEASES}/native-2026.0105.412/{setup}?x=1"),
+            ),
+        ] {
+            let mut asset = asset(STANDARD);
+            asset[key] = json!(value);
+            let result = parse(&nightly, Channel::Nightly, WINDOWS, &asset);
+            assert_eq!(result, refused);
+        }
+    }
+
+    #[test]
+    fn historical_feed_and_missing_aurora_receipt_are_untrusted_but_readable() {
+        let mut missing = asset(STANDARD);
+        missing.as_object_mut().unwrap().remove("velopack");
+        let nightly = format!("{RELEASES}/update-feed/nightly.json");
+        let result = parse(&nightly, Channel::Nightly, WINDOWS, &missing);
+        assert_eq!(result, Ok(None));
+
+        let mut relative = asset(STANDARD);
+        relative["url"] = json!("Setup.exe");
+        for (feed, channel) in [
+            (
+                "https://git.forked.io/charles/fluxer-native/latest.json".to_owned(),
+                Channel::Nightly,
+            ),
+            (
+                "https://github.com/other/flaxative/releases/download/update-feed/nightly.json"
+                    .to_owned(),
+                Channel::Nightly,
+            ),
+            (format!("{nightly}?x=1"), Channel::Nightly),
+            (nightly.clone(), Channel::Stable),
+            (
+                format!("{RELEASES}/update-feed-preview/stable.json"),
+                Channel::Stable,
+            ),
+        ] {
+            let result = parse(&feed, channel, WINDOWS, &relative);
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    #[test]
+    fn another_scheme_host_or_port_is_refused() {
+        for origin in [
+            "http://github.com",
+            "https://github.com:444",
+            "https://github.com.example",
+        ] {
+            let feed = format!("{RELEASES}/update-feed/nightly.json")
+                .replace("https://github.com", origin);
+            let result = parse(&feed, Channel::Nightly, WINDOWS, &asset(STANDARD));
+            assert_eq!(result, Err(AssetProblem::Origin));
+        }
+    }
+
+    #[test]
+    fn malformed_canonical_receipts_are_rejected() {
+        let nightly = format!("{RELEASES}/update-feed/nightly.json");
+        for (field, value) in [
+            ("/velopack", json!("receipt")),
+            ("/velopack/version", json!("2026.105.411")),
+            ("/velopack/version", json!("2026.0105.412")),
+            ("/velopack/feed", json!("releases.other.json")),
+            ("/velopack/package", Value::Null),
+            (
+                "/velopack/package/name",
+                json!("OtherApp-2026.105.412-nightly-full.nupkg"),
+            ),
+            (
+                "/velopack/package/name",
+                json!("../AuroraFluxer-2026.105.412-nightly-full.nupkg"),
+            ),
+            ("/velopack/package/sha256", json!("bad")),
+            ("/velopack/package/size", json!(0)),
+            ("/velopack/package/size", json!(MAX_ASSET_SIZE + 1)),
+        ] {
+            let mut asset = asset(STANDARD);
+            *asset.pointer_mut(field).unwrap() = value;
+            let result = parse(&nightly, Channel::Nightly, WINDOWS, &asset);
+            assert_eq!(result, Err(AssetProblem::Velopack), "{field}");
+        }
+
+        let mut stable = asset(STANDARD);
+        stable["velopack"]["feed"] = json!("releases.stable.json");
+        stable["velopack"]["package"]["name"] =
+            json!("AuroraFluxer-2026.105.412-stable-full.nupkg");
+        let result = parse(&nightly, Channel::Nightly, WINDOWS, &stable);
+        assert_eq!(result, Err(AssetProblem::Velopack));
+    }
 }

@@ -40,7 +40,7 @@ pub const GATEWAY_FILE: &str = "gateway.jsonl";
 pub const REST_FILE: &str = "rest.jsonl";
 
 /// Member names whose values are secrets or personal data, compared case-insensitively.
-const SECRET_KEYS: [&str; 20] = [
+const SECRET_KEYS: [&str; 22] = [
     "authorization",
     // A recovery kit's key (#1350; the Settings kit's answer too), the authenticator's
     // secret, backup codes, a data export's download link, a session's id hash.
@@ -54,6 +54,8 @@ const SECRET_KEYS: [&str; 20] = [
     "token",
     "e2ee_key",
     "email",
+    // What an account signs in with: often its address.
+    "login",
     "password",
     "new_password",
     "mfa_code",
@@ -67,10 +69,12 @@ const SECRET_KEYS: [&str; 20] = [
     // A browser sign-in's poll secret and grant (#1534; its `token` is covered above).
     "poll_secret",
     "grant",
+    // What lets a known device skip the mailed code (its `ticket` and `email` are above).
+    "device_proof",
 ];
 
 /// Whether the value under `key` is replaced: one of the names above (credentials, the
-/// e-mail address and phone number of the account, MFA tickets, the identity check's
+/// login, e-mail address and phone number of the account, MFA tickets, the identity check's
 /// password and authenticator code, the end-to-end key of a voice channel, a stream
 /// preview's presigned upload URL and its inline JPEG) or anything ending in `_token`. `code` is not among them: it is also the member the API's error bodies name
 /// the error with, and a TOTP code is worthless half a minute later.
@@ -114,21 +118,40 @@ fn redacted_path(url: &Url) -> String {
 /// is an authenticator or backup code (an answer's is the API's error code, kept).
 pub fn redact_request(value: &mut Value) {
     redact(value);
-    redact_codes(value);
+    redact_member("code", value);
 }
 
-fn redact_codes(value: &mut Value) {
+/// Path tails of the identifier-first sign-in's routes (official fluxer #4950).
+const SIGN_IN_PATH_TAILS: [&str; 3] = [
+    "/auth/identify",
+    "/auth/email-code/send",
+    "/auth/email-code/verify",
+];
+
+/// [`redact`] for a refusal of the [`SIGN_IN_PATH_TAILS`] routes, which also loses its
+/// messages: they can repeat the login or the code that was refused.
+fn redact_sign_in_refusal(value: &mut Value) {
+    redact(value);
+    redact_member("message", value);
+}
+
+/// Replaces the members called `name` in `value`, at any depth.
+fn redact_member(name: &str, value: &mut Value) {
     match value {
         Value::Object(members) => {
             for (key, member) in members.iter_mut() {
-                if key.eq_ignore_ascii_case("code") && !member.is_null() {
+                if key.eq_ignore_ascii_case(name) && !member.is_null() {
                     *member = Value::String(REDACTED.to_owned());
                 } else {
-                    redact_codes(member);
+                    redact_member(name, member);
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(redact_codes),
+        Value::Array(items) => {
+            for item in items {
+                redact_member(name, item);
+            }
+        }
         _ => {}
     }
 }
@@ -287,6 +310,10 @@ impl Recorder {
         status: u16,
         response_body: &[u8],
     ) {
+        let ok = (200..300).contains(&status);
+        let signs_in = SIGN_IN_PATH_TAILS
+            .iter()
+            .any(|tail| url.path().ends_with(tail));
         let line = json!({
             "at_ms": self.elapsed_ms(),
             "method": method,
@@ -295,8 +322,10 @@ impl Recorder {
             "status": status,
             "request": request_body.map_or(Value::Null, |body| body_value_with(body, redact_request)),
             // A browser sign-in's answer names its code (#1534): lost too, as a request's.
-            "response": if url.path().contains(HANDOFF_PREFIX) && (200..300).contains(&status) {
+            "response": if url.path().contains(HANDOFF_PREFIX) && ok {
                 body_value_with(response_body, redact_request)
+            } else if signs_in && !ok {
+                body_value_with(response_body, redact_sign_in_refusal)
             } else {
                 body_value(response_body)
             },
@@ -618,7 +647,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["path"], "/api/v1/auth/login");
         assert_eq!(lines[0]["query"], Value::Null);
-        assert_eq!(lines[0]["request"]["login"], "demo");
+        assert_eq!(lines[0]["request"]["login"], REDACTED);
         assert_eq!(lines[0]["request"]["password"], REDACTED);
         assert_eq!(lines[0]["response"]["token"], REDACTED);
         assert_eq!(lines[0]["response"]["user_id"], "1");
@@ -671,7 +700,7 @@ mod tests {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
         let lines = lines(&path);
-        assert_eq!(lines[0]["request"]["login"], "charles");
+        assert_eq!(lines[0]["request"]["login"], REDACTED);
         assert_eq!(lines[0]["request"]["recovery_key"], REDACTED);
         assert_eq!(lines[0]["response"]["recovery_key"], REDACTED);
         assert_eq!(
@@ -737,6 +766,68 @@ mod tests {
         assert_eq!(lines[1]["response"]["token"], REDACTED);
         assert_eq!(lines[1]["response"]["status"], "completed");
         assert_eq!(lines[2]["path"], format!("/api/v1/auth/handoff/{REDACTED}"));
+    }
+
+    /// Identifier-first sign-in (official fluxer #4950): the login however it is sent, the
+    /// ticket, the emailed code and the session, and a refusal that repeats what was typed.
+    #[test]
+    fn identifier_first_sign_in_secrets_are_redacted() {
+        const EMAIL: &str = "ada@example.com";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let recorder = Recorder::create(dir.path()).expect("recorder");
+        let route = |path: &str| {
+            Url::parse(&format!("https://fluxer.example/api/v1/auth/{path}")).expect("url")
+        };
+        recorder.rest_exchange(
+            "POST",
+            &route("identify"),
+            Some(include_bytes!(
+                "../../../fixtures/rest/identify_request.json"
+            )),
+            200,
+            include_bytes!("../../../fixtures/rest/identify_existing_code.json"),
+        );
+        recorder.rest_exchange(
+            "POST",
+            &route("identify"),
+            Some(format!(r#"{{"login":"{EMAIL}"}}"#).as_bytes()),
+            400,
+            format!(
+                r#"{{"code":"INVALID_FORM_BODY","message":"{EMAIL} is odd","errors":[{{"path":"login","message":"not {EMAIL}"}}]}}"#
+            )
+            .as_bytes(),
+        );
+        recorder.rest_exchange(
+            "POST",
+            &route("email-code/send"),
+            Some(br#"{"ticket":"fixture-identify-ticket-0002"}"#),
+            200,
+            include_bytes!("../../../fixtures/rest/email_code_sent.json"),
+        );
+        recorder.rest_exchange(
+            "POST",
+            &route("email-code/verify"),
+            Some(include_bytes!(
+                "../../../fixtures/rest/email_code_verify_request.json"
+            )),
+            200,
+            include_bytes!("../../../fixtures/rest/login_ok.json"),
+        );
+        let path = dir.path().join(REST_FILE);
+        let text = std::fs::read_to_string(&path).expect("read");
+        for secret in [EMAIL, "fixture-identify-ticket", "123456", TOKEN] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        let lines = lines(&path);
+        assert_eq!(lines[0]["request"]["email"], REDACTED);
+        assert_eq!(lines[0]["response"]["ticket"], REDACTED);
+        assert_eq!(lines[0]["response"]["sign_in_method"], "code");
+        assert_eq!(lines[1]["request"]["login"], REDACTED);
+        assert_eq!(lines[1]["response"]["code"], "INVALID_FORM_BODY");
+        assert_eq!(lines[1]["response"]["errors"][0]["path"], "login");
+        assert_eq!(lines[2]["response"]["purpose"], "sign_in");
+        assert_eq!(lines[3]["request"]["code"], REDACTED);
+        assert_eq!(lines[3]["response"]["token"], REDACTED);
     }
 
     /// The other durable secrets the API carries: the authenticator's secret, backup codes

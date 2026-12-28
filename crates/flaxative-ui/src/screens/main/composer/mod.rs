@@ -205,6 +205,32 @@ pub struct ComposerView {
     pub draft: bool,
 }
 
+impl ComposerView {
+    /// A correction edits an existing message. The channel cooldown still applies to sends.
+    #[must_use]
+    pub fn send_enabled(&self, app: &App) -> bool {
+        if !self.draft
+            && app
+                .chat
+                .composer
+                .by_channel
+                .get(&self.channel)
+                .is_some_and(|draft| draft.is_correction())
+        {
+            return true;
+        }
+        !self
+            .counter
+            .as_ref()
+            .is_some_and(|counter| counter.text.starts_with('-'))
+            && !self
+                .slowmode
+                .as_ref()
+                .is_some_and(|slowmode| slowmode.active)
+            && (self.has_text || !self.attachments.is_empty())
+    }
+}
+
 /// The composer of `channel` as `options` set it up.
 #[must_use]
 pub fn model(app: &App, channel: Snowflake, options: &ComposerOptions) -> ComposerView {
@@ -224,7 +250,7 @@ pub fn model(app: &App, channel: Snowflake, options: &ComposerOptions) -> Compos
         message_id: reply.message_id,
         author_name: reply.author_name.clone(),
         mention: reply.mention,
-        can_mention: guild.is_some() && Some(reply.author_id) != me,
+        can_mention: reply.can_mention,
     });
     let counter = core.counter.map(|counter| CounterView {
         text: counter.remaining.to_string(),
@@ -1206,18 +1232,7 @@ pub fn view_with<'a>(
     let mut right = Row::new().spacing(buttons::GAP);
     for button in &view.buttons {
         let on_press = match button {
-            InputButton::Send => {
-                let blocked = view
-                    .counter
-                    .as_ref()
-                    .is_some_and(|counter| counter.text.starts_with('-'))
-                    || view
-                        .slowmode
-                        .as_ref()
-                        .is_some_and(|slowmode| slowmode.active)
-                    || !view.has_text && view.attachments.is_empty();
-                (!blocked).then_some(Message::Button(*button))
-            }
+            InputButton::Send => view.send_enabled(app).then_some(Message::Button(*button)),
             _ => Some(Message::Button(*button)),
         };
         if *button == InputButton::Send {

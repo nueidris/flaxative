@@ -150,6 +150,30 @@ pub struct TileModel {
     pub details_open: bool,
 }
 
+/// A participant seen before joining, from the gateway only. No room, camera, stream,
+/// speaking or menu state is needed to draw the avatar card.
+pub(in crate::screens::main) struct PreviewParticipant {
+    pub name: String,
+    pub avatar: flaxative_core::Avatar,
+    pub placeholder: u32,
+    pub icons: VoiceStateIcons,
+}
+
+/// The normal avatar tile surface and nameplate, without any call actions.
+pub(super) fn preview<'a>(
+    participant: &PreviewParticipant,
+    face: avatar::Source,
+    width: f32,
+    height: f32,
+) -> Element<'a, Message> {
+    let background = placeholder_background(participant.placeholder);
+    let icons = plate_icons(participant.icons);
+    frame(width, height)
+        .push(avatar_surface(face, width, height, false, background))
+        .push(plate_position(name_plate(&participant.name, &icons)))
+        .into()
+}
+
 impl TileModel {
     /// Whether the call view counts this tile among the camera tiles it shows (spec §9):
     /// a camera on, someone else's (the own camera is local).
@@ -284,11 +308,7 @@ pub fn view_in<'a>(
     let menu =
         (grid && !tile.current_user).then(|| menu_button(tile.user_id, tile.connection_id.clone()));
     let activity = tile.activity.as_deref().filter(|_| shows_activity(width));
-    let plate = container(plate_with_menu(&tile.name, activity, &icons, menu))
-        .width(Fill)
-        .height(Fill)
-        .padding(PLATE_INSET)
-        .align_bottom(Fill);
+    let plate = plate_position(plate_with_menu(&tile.name, activity, &icons, menu));
 
     // `.effect { pointer-events: none }`: the badge's `title` never shows, so no tooltip.
     let effect = tile.effect.as_ref().zip(glyph).map(|(_, glyph)| {
@@ -299,9 +319,7 @@ pub fn view_in<'a>(
             .align_x(Right)
     });
 
-    let tile_view: Element<'a, Message> = Stack::new()
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
+    let tile_view: Element<'a, Message> = frame(width, height)
         .push(surface)
         .push(ring)
         .push(plate)
@@ -322,6 +340,22 @@ pub fn view_in<'a>(
         }
         None => tile_view,
     }
+}
+
+/// The common tile frame and nameplate position, also used by read-only cards.
+fn frame<'a>(width: f32, height: f32) -> Stack<'a, Message, Theme> {
+    Stack::new()
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(height))
+}
+
+fn plate_position<'a>(plate: Element<'a, Message>) -> Element<'a, Message> {
+    container(plate)
+        .width(Fill)
+        .height(Fill)
+        .padding(PLATE_INSET)
+        .align_bottom(Fill)
+        .into()
 }
 
 /// The avatar on the tile surface, the participant's dimmed colour (`.lkParticipantPlaceholder`

@@ -79,12 +79,14 @@ impl Fixture {
     }
     fn fail(&mut self, error: &str) {
         self.images.update(Message::Loaded {
+            load_id: self.images.loading_id(&self.url).expect("load in flight"),
             url: self.url.clone(),
             result: Err(ImageError(error.to_owned())),
         });
     }
     fn succeed(&mut self) {
         self.images.update(Message::Loaded {
+            load_id: self.images.loading_id(&self.url).expect("load in flight"),
             url: self.url.clone(),
             result: Ok(Picture::Still(Handle::from_rgba(1, 1, vec![0, 0, 0, 255]))),
         });
@@ -170,12 +172,14 @@ fn delay_is_capped_at_ten_seconds() {
     let url = Url::parse("https://media.example/a.png").expect("url");
     let _ = images.request(&url);
     images.update(Message::Loaded {
+        load_id: images.loading_id(&url).expect("load in flight"),
         url: url.clone(),
         result: Err(ImageError("x".to_owned())),
     });
     clock.advance(secs(9));
     let _ = images.request(&url);
     images.update(Message::Loaded {
+        load_id: images.loading_id(&url).expect("load in flight"),
         url: url.clone(),
         result: Err(ImageError("x".to_owned())),
     });

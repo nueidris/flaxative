@@ -500,11 +500,17 @@ impl Picture {
 /// this floor only keeps a zero delay from spinning the clock.
 pub const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 
+/// Identity of a load when it started. Unlike the last-use stamp, it does not
+/// change while a picture is requested again in subsequent frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadId(u64);
+
 /// Result of one load, fed back to [`Images::update`].
 #[derive(Clone, Debug)]
 pub enum Message {
     Loaded {
         url: Url,
+        load_id: LoadId,
         result: Result<Picture, ImageError>,
     },
     /// A cosmetics font asked for with [`Images::request_restricted`]. [`Images`] keeps only
@@ -512,6 +518,7 @@ pub enum Message {
     /// bytes are for the font registry, which the application hands them to.
     FontLoaded {
         url: Url,
+        load_id: LoadId,
         result: Result<FontBytes, ImageError>,
     },
 }
@@ -607,7 +614,7 @@ impl Retry {
 
 #[derive(Clone, Debug)]
 enum Slot {
-    Loading(Retry),
+    Loading(Retry, LoadId),
     Ready(Picture),
     /// A font's bytes were delivered ([`Message::FontLoaded`]); they are not kept here.
     Delivered,
@@ -894,16 +901,11 @@ impl Images {
             return Task::none();
         };
         let future = loader.load_shared(url.clone());
-        self.entries.insert(
-            url.clone(),
-            Entry {
-                slot: Slot::Loading(retry),
-                last_used: used,
-            },
-        );
+        let load_id = self.begin_loading(url.clone(), retry, used);
         let url = url.clone();
         Task::perform(future, move |result| Message::Loaded {
             url: url.clone(),
+            load_id,
             result: result.map(Picture::from_shared_loaded),
         })
     }
@@ -968,39 +970,39 @@ impl Images {
             RestrictedKind::Font | RestrictedKind::GameIcon | RestrictedKind::GameCover => {}
         }
         let future = loader.load_restricted_shared(url.clone(), kind);
-        self.entries.insert(
-            url.clone(),
-            Entry {
-                slot: Slot::Loading(retry),
-                last_used: used,
-            },
-        );
+        let load_id = self.begin_loading(url.clone(), retry, used);
         let url = url.clone();
         Task::perform(future, move |result| {
             let url = url.clone();
             match (kind.is_image(), result) {
                 (true, Ok(RestrictedBytes::Image(image))) => Message::Loaded {
                     url,
+                    load_id,
                     result: Ok(Picture::from_shared_loaded(image)),
                 },
                 (false, Ok(RestrictedBytes::Font(font))) => Message::FontLoaded {
                     url,
+                    load_id,
                     result: Ok(font),
                 },
                 (true, Ok(RestrictedBytes::Font(_))) => Message::Loaded {
                     url,
+                    load_id,
                     result: Err(ImageError("a font where an image was asked for".to_owned())),
                 },
                 (false, Ok(RestrictedBytes::Image(_))) => Message::FontLoaded {
                     url,
+                    load_id,
                     result: Err(ImageError("an image where a font was asked for".to_owned())),
                 },
                 (true, Err(error)) => Message::Loaded {
                     url,
+                    load_id,
                     result: Err(error),
                 },
                 (false, Err(error)) => Message::FontLoaded {
                     url,
+                    load_id,
                     result: Err(error),
                 },
             }
@@ -1060,7 +1062,7 @@ impl Images {
                 }
                 Some(entry) if entry.last_used >= in_view_since => {}
                 Some(Entry {
-                    slot: Slot::Ready(_) | Slot::Loading(_),
+                    slot: Slot::Ready(_) | Slot::Loading(..),
                     ..
                 }) => {
                     banners.remove(&url);
@@ -1090,28 +1092,51 @@ impl Images {
         urls.into_iter().map(|url| self.request(url)).collect()
     }
 
+    /// Identity of the in-flight load for an exact fetched URL (not a density alias).
+    /// Also used by synthetic loaders to correlate their manually delivered answers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn loading_id(&self, url: &Url) -> Option<LoadId> {
+        match self.entries.get(url).map(|entry| &entry.slot) {
+            Some(Slot::Loading(_, id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Whether this result still belongs to the one in-flight load for its exact URL.
+    /// Check before shell side effects as well as before mutating the image map.
+    #[must_use]
+    pub(crate) fn accepts(&self, message: &Message) -> bool {
+        let (url, load_id) = match message {
+            Message::Loaded { url, load_id, .. } | Message::FontLoaded { url, load_id, .. } => {
+                (url, load_id)
+            }
+        };
+        self.loading_id(url) == Some(*load_id)
+    }
+
     /// Records the outcome of a load.
     pub fn update(&mut self, message: Message) {
-        let (url, result) = match message {
-            Message::Loaded { url, result } => (url, result.map(Some)),
-            Message::FontLoaded { url, result } => (url, result.map(|_| None)),
-        };
-        // A URL forgotten while loading is not resurrected.
-        if !self.entries.contains_key(&url) {
+        // A forgotten/replaced load, or a duplicate result after completion, has no effect.
+        if !self.accepts(&message) {
             return;
         }
+        let (url, result) = match message {
+            Message::Loaded { url, result, .. } => (url, result.map(Some)),
+            Message::FontLoaded { url, result, .. } => (url, result.map(|_| None)),
+        };
         match result {
             Ok(Some(picture)) => self.store(url, picture),
             Ok(None) => {
                 if let Some(entry) = self.entries.get_mut(&url)
-                    && matches!(entry.slot, Slot::Loading(_))
+                    && matches!(entry.slot, Slot::Loading(..))
                 {
                     entry.slot = Slot::Delivered;
                 }
             }
             Err(error) if error.is_refused() => {
                 if let Some(entry) = self.entries.get_mut(&url)
-                    && matches!(entry.slot, Slot::Loading(_))
+                    && matches!(entry.slot, Slot::Loading(..))
                 {
                     // It can never succeed: not retried, as an image over the budget.
                     entry.slot = Slot::TooLarge;
@@ -1122,7 +1147,7 @@ impl Images {
                 let random = (self.random)();
                 if let Some(entry) = self.entries.get_mut(&url) {
                     // Only a load in flight fails; a stray result for anything else is old.
-                    if let Slot::Loading(retry) = entry.slot {
+                    if let Slot::Loading(retry, _) = entry.slot {
                         let (retry, delay) = retry.failed(random);
                         entry.slot = Slot::Failed {
                             retry,
@@ -1179,15 +1204,10 @@ impl Images {
     pub fn insert_failure(&mut self, url: Url, error: ImageError) {
         let now = self.tick();
         self.restricted.insert(url.clone());
-        self.entries.insert(
-            url.clone(),
-            Entry {
-                slot: Slot::Loading(Retry::FRESH),
-                last_used: now,
-            },
-        );
+        let load_id = self.begin_loading(url.clone(), Retry::FRESH, now);
         self.update(Message::Loaded {
             url,
+            load_id,
             result: Err(error),
         });
     }
@@ -1197,14 +1217,27 @@ impl Images {
     pub fn insert(&mut self, url: Url, image: LoadedImage) {
         let url = self.key(&url).into_owned();
         let now = self.tick();
-        self.entries.insert(
-            url.clone(),
-            Entry {
-                slot: Slot::Loading(Retry::FRESH),
-                last_used: now,
-            },
-        );
+        self.begin_loading(url.clone(), Retry::FRESH, now);
         self.store(url, Picture::from_loaded(image));
+    }
+
+    /// A new generation replaces the old slot. Ordinary requests only start when absent or
+    /// due; the synthetic insert helpers can replace a Ready picture as well.
+    fn begin_loading(&mut self, url: Url, retry: Retry, used: u64) -> LoadId {
+        let load_id = LoadId(used);
+        if let Some(Entry {
+            slot: Slot::Ready(picture),
+            ..
+        }) = self.entries.insert(
+            url,
+            Entry {
+                slot: Slot::Loading(retry, load_id),
+                last_used: used,
+            },
+        ) {
+            self.bytes = self.bytes.saturating_sub(picture.byte_size());
+        }
+        load_id
     }
 
     fn store(&mut self, url: Url, picture: Picture) {
@@ -1304,7 +1337,7 @@ impl Images {
             .map(|entry| &entry.slot)
         {
             None => ImageState::Unknown,
-            Some(Slot::Loading(_)) => ImageState::Loading,
+            Some(Slot::Loading(..)) => ImageState::Loading,
             Some(Slot::Ready(_) | Slot::Delivered) => ImageState::Ready,
             Some(Slot::Failed { retry, retry_at }) => ImageState::Failed {
                 attempts: retry.attempts,
@@ -1400,9 +1433,10 @@ mod tests {
         Url::parse(&format!("https://media.example/{path}")).expect("url")
     }
 
-    fn loaded(url: &Url, result: Result<Picture, ImageError>) -> Message {
+    fn loaded(images: &Images, url: &Url, result: Result<Picture, ImageError>) -> Message {
         Message::Loaded {
             url: url.clone(),
+            load_id: images.loading_id(url).expect("load in flight"),
             result,
         }
     }
@@ -1467,7 +1501,7 @@ mod tests {
         let image = Arc::new(image);
         let owner = Arc::downgrade(&image);
         let _ = images.request(url);
-        images.update(loaded(url, Ok(Picture::from_shared_loaded(image))));
+        images.update(loaded(images, url, Ok(Picture::from_shared_loaded(image))));
         owner
     }
 
@@ -1518,7 +1552,7 @@ mod tests {
         let _ = images.request(&a);
         assert_eq!(loader.0.load(Ordering::Relaxed), 1);
 
-        images.update(loaded(&a, Ok(handle())));
+        images.update(loaded(&images, &a, Ok(handle())));
         assert_eq!(images.state(&a), ImageState::Ready);
         assert!(images.get(&a).is_some());
         let _ = images.request(&a);
@@ -1532,7 +1566,7 @@ mod tests {
         let a = url("a.webp");
 
         let _ = images.request(&a);
-        images.update(loaded(&a, Err(ImageError("404".to_owned()))));
+        images.update(loaded(&images, &a, Err(ImageError("404".to_owned()))));
         assert!(matches!(
             images.state(&a),
             ImageState::Failed {
@@ -1584,7 +1618,7 @@ mod tests {
         let b = url("b.webp");
         for each in [&a, &b] {
             let _ = images.request(each);
-            images.update(loaded(each, Ok(handle())));
+            images.update(loaded(&images, each, Ok(handle())));
         }
         images.sync_forgotten();
         assert_eq!(images.state(&a), ImageState::Ready, "nothing forgotten yet");
@@ -1594,7 +1628,7 @@ mod tests {
         assert_eq!(images.state(&b), ImageState::Ready);
         // Loaded again afterwards, it is not dropped by the same forget twice.
         let _ = images.request(&a);
-        images.update(loaded(&a, Ok(handle())));
+        images.update(loaded(&images, &a, Ok(handle())));
         images.sync_forgotten();
         assert_eq!(images.state(&a), ImageState::Ready);
     }
@@ -1625,7 +1659,7 @@ mod tests {
         let b = url("b.webp");
         for each in [&a, &b] {
             let _ = images.request(each);
-            images.update(loaded(each, Ok(handle())));
+            images.update(loaded(&images, each, Ok(handle())));
             assert_eq!(images.state(each), ImageState::Ready);
         }
         images.sync_forgotten();
@@ -1640,9 +1674,183 @@ mod tests {
         let a = url("a.webp");
 
         let _ = images.request(&a);
+        let late = loaded(&images, &a, Ok(handle()));
         images.forget(&a);
-        images.update(loaded(&a, Ok(handle())));
+        images.update(late);
         assert_eq!(images.state(&a), ImageState::Unknown);
+    }
+
+    #[test]
+    fn retired_media_load_cannot_replace_or_charge_a_new_generation() {
+        for old_first in [true, false] {
+            let loader = Arc::new(CountingLoader::default());
+            let mut images = Images::new(loader.clone());
+            let a = url("soundboard/animated.webp");
+            let _ = images.request_all([&a]);
+            let old = loaded(&images, &a, Ok(handle()));
+            let mut tracked = HashSet::from([a.clone()]);
+            let _ = images.request_all([]);
+            images.retain_tracked(&mut tracked, &[]);
+            assert_eq!(images.state(&a), ImageState::Unknown);
+
+            let _ = images.request_all([&a]);
+            let newer = Picture::from_loaded(still(2));
+            let current = loaded(&images, &a, Ok(newer));
+            let _ = images.request_all([&a]); // only last_used changes, not load identity
+            assert_eq!(loader.0.load(Ordering::Relaxed), 2);
+            assert!(!images.accepts(&old));
+            assert!(images.accepts(&current));
+            if old_first {
+                images.update(old.clone());
+                assert_eq!(images.state(&a), ImageState::Loading);
+                assert_eq!(images.bytes(), 0);
+            }
+            images.update(current.clone());
+            if !old_first {
+                images.update(old);
+            }
+            images.update(current); // duplicate completion
+            assert_eq!(images.state(&a), ImageState::Ready);
+            assert_eq!(images.bytes(), 16);
+            assert_eq!(images.picture(&a).expect("new picture").byte_size(), 16);
+            images.forget(&a);
+            assert_eq!(images.bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn stale_failures_and_refusals_do_not_poison_a_retry() {
+        let start = Instant::now();
+        let clock = Arc::new(std::sync::Mutex::new(start));
+        let read = clock.clone();
+        let loader = Arc::new(CountingLoader::default());
+        let mut images = Images::new(loader.clone())
+            .with_clock(move || *read.lock().expect("clock"))
+            .with_random(|| 0.0);
+        let a = url("a.png");
+        let _ = images.request(&a);
+        let old_failure = loaded(&images, &a, Err(ImageError("503".to_owned())));
+        let old_refusal = loaded(&images, &a, Err(ImageError::refused("too large")));
+        images.update(old_failure.clone());
+        let _ = images.request(&a);
+        assert_eq!(loader.0.load(Ordering::Relaxed), 1);
+        *clock.lock().expect("clock") = start + RETRY_INITIAL_DELAY;
+        let _ = images.request(&a);
+        assert_eq!(loader.0.load(Ordering::Relaxed), 2);
+        assert!(!images.accepts(&old_failure));
+        assert!(!images.accepts(&old_refusal));
+        images.update(old_failure);
+        images.update(old_refusal);
+        assert_eq!(images.state(&a), ImageState::Loading);
+        images.update(loaded(&images, &a, Ok(handle())));
+        assert_eq!(images.state(&a), ImageState::Ready);
+        assert_eq!(images.bytes(), 4);
+    }
+
+    #[test]
+    fn restricted_load_does_not_accept_a_displaced_ordinary_result() {
+        let mut images = Images::new(Arc::new(CountingLoader::default()));
+        let a = url("nameplates/1/a.webp");
+        let _ = images.request(&a);
+        let ordinary = loaded(&images, &a, Ok(handle()));
+        let _ = images.request_restricted(&a, RestrictedKind::NameplateStill);
+        let restricted = loaded(&images, &a, Ok(Picture::from_loaded(still(2))));
+        images.update(ordinary);
+        assert_eq!(images.state(&a), ImageState::Loading);
+        assert_eq!(images.bytes(), 0);
+        images.update(restricted);
+        assert_eq!(images.bytes(), 16);
+    }
+
+    #[test]
+    fn stale_font_result_and_refusal_are_rejected_before_delivery() {
+        let mut images = Images::new(Arc::new(CountingLoader::default()));
+        let font = url("cosmetic-fonts/1/a.ttf");
+        let _ = images.request_restricted(&font, RestrictedKind::Font);
+        let load_id = images.loading_id(&font).expect("old load");
+        let stale = Message::FontLoaded {
+            url: font.clone(),
+            load_id,
+            result: Ok(FontBytes {
+                bytes: Arc::from(&b"font"[..]),
+                hash: [7; 32],
+                metrics: test_metrics(),
+            }),
+        };
+        let refusal = Message::FontLoaded {
+            url: font.clone(),
+            load_id,
+            result: Err(ImageError::refused("invalid old font")),
+        };
+        images.forget(&font);
+        let _ = images.request_restricted(&font, RestrictedKind::Font);
+        assert!(!images.accepts(&stale));
+        assert!(!images.accepts(&refusal));
+        images.update(stale.clone());
+        images.update(refusal);
+        assert_eq!(images.state(&font), ImageState::Loading);
+        let Message::FontLoaded { result, .. } = stale else {
+            unreachable!()
+        };
+        let current = Message::FontLoaded {
+            load_id: images.loading_id(&font).expect("new load"),
+            url: font.clone(),
+            result,
+        };
+        assert!(images.accepts(&current));
+        images.update(current.clone());
+        assert!(!images.accepts(&current));
+        assert_eq!(images.state(&font), ImageState::Ready);
+        assert_eq!(images.bytes(), 0);
+    }
+
+    #[test]
+    fn load_identity_is_scoped_to_the_exact_fetched_url() {
+        let mut images = Images::new(Arc::new(CountingLoader::default()));
+        let low = url("avatars/1/a.webp?size=80");
+        let different_host = Url::parse("https://other.invalid/avatars/1/a.webp?size=80")
+            .expect("url");
+        let _ = images.request(&low);
+        let old = loaded(&images, &low, Ok(handle()));
+        images.set_density(2.0);
+        let high = at_density(&low, images.density()).expect("new density");
+        let _ = images.request(&low);
+        let current = loaded(&images, &high, Ok(handle()));
+        let other_high = at_density(&different_host, images.density()).expect("other host");
+        let _ = images.request(&different_host);
+        let other = loaded(&images, &other_high, Ok(handle()));
+        let Message::Loaded { load_id, result, .. } = old.clone() else {
+            unreachable!()
+        };
+        let mismatched = Message::Loaded { url: high.clone(), load_id, result };
+        assert!(!images.accepts(&mismatched));
+        images.update(mismatched);
+        assert!(images.accepts(&current));
+        assert!(images.accepts(&other));
+        images.update(old); // still-kept old-density entry may finish independently
+        assert_eq!(images.state(&low), ImageState::Loading);
+        images.update(current);
+        images.update(other);
+        assert_eq!(images.state(&low), ImageState::Ready);
+        assert_eq!(images.state(&different_host), ImageState::Ready);
+        assert_eq!(images.bytes(), 12);
+    }
+
+    #[test]
+    fn replacing_a_synthetic_ready_picture_releases_only_its_cache_charge() {
+        let mut images = Images::default();
+        let a = url("a.png");
+        images.insert(a.clone(), still(1));
+        let held = images.get(&a).expect("first").clone();
+        assert_eq!(images.bytes(), 4);
+        images.insert(a.clone(), still(1));
+        assert_eq!(images.bytes(), 4);
+        images.insert(a.clone(), still(2));
+        assert_eq!(images.bytes(), 16);
+        assert_eq!(rgba(&held).len(), 4);
+        images.forget(&a);
+        assert_eq!(images.bytes(), 0);
+        assert_eq!(rgba(&held).len(), 4);
     }
 
     fn still(edge: u32) -> LoadedImage {
@@ -1694,6 +1902,7 @@ mod tests {
         let mut images = Images::with_budget(loader.clone(), 900);
         let load = |images: &mut Images, url: &Url| {
             images.update(Message::Loaded {
+                load_id: images.loading_id(url).expect("load in flight"),
                 url: url.clone(),
                 result: Ok(Picture::from_loaded(still(10))),
             });
@@ -1845,7 +2054,7 @@ mod tests {
         assert_eq!(loader.plain.load(Ordering::Relaxed), 0);
 
         // A banner is kept as any picture.
-        images.update(loaded(&banner, Ok(handle())));
+        images.update(loaded(&images, &banner, Ok(handle())));
         assert!(images.get(&banner).is_some());
         // A font is delivered, not kept, and not fetched again.
         let bytes = FontBytes {
@@ -1854,6 +2063,7 @@ mod tests {
             metrics: test_metrics(),
         };
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&font).expect("load in flight"),
             url: font.clone(),
             result: Ok(bytes),
         });
@@ -1866,6 +2076,7 @@ mod tests {
         let other = url("cosmetic-fonts/3/c.ttf");
         let _ = images.request_restricted(&other, RestrictedKind::Font);
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&other).expect("load in flight"),
             url: other.clone(),
             result: Err(ImageError("refused".to_owned())),
         });
@@ -1891,6 +2102,7 @@ mod tests {
         let _ = images.request_restricted(&font, RestrictedKind::Font);
         assert!(!images.is_due(&font), "on its way");
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&font).expect("load in flight"),
             url: font.clone(),
             result: Err(ImageError("503".to_owned())),
         });
@@ -1901,6 +2113,7 @@ mod tests {
         assert!(images.is_due(&font), "its retry is due");
         let _ = images.request_restricted(&font, RestrictedKind::Font);
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&font).expect("load in flight"),
             url: font.clone(),
             result: Ok(FontBytes {
                 bytes: Arc::from(&b"font"[..]),
@@ -1912,6 +2125,7 @@ mod tests {
         let refused = url("cosmetic-fonts/3/b.ttf");
         let _ = images.request_restricted(&refused, RestrictedKind::Font);
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&refused).expect("load in flight"),
             url: refused.clone(),
             result: Err(ImageError::refused("breaks the font rules")),
         });
@@ -1932,8 +2146,9 @@ mod tests {
         let refused = ImageError::refused("banner is larger than 640 x 128");
         assert!(refused.is_refused());
         assert!(!ImageError("404".to_owned()).is_refused());
-        images.update(loaded(&banner, Err(refused.clone())));
+        images.update(loaded(&images, &banner, Err(refused.clone())));
         images.update(Message::FontLoaded {
+            load_id: images.loading_id(&font).expect("load in flight"),
             url: font.clone(),
             result: Err(refused),
         });
@@ -1974,7 +2189,7 @@ mod tests {
         let mut images = Images::new(loader.clone());
         let banner = url("nameplates/1/a.webp");
         let _ = images.request(&banner);
-        images.update(loaded(&banner, Ok(handle())));
+        images.update(loaded(&images, &banner, Ok(handle())));
         assert_eq!(images.state(&banner), ImageState::Ready);
 
         let _ = images.request_restricted(&banner, RestrictedKind::NameplateStill);
@@ -2048,7 +2263,7 @@ mod tests {
         let _ = images.request_all([]);
         for banner in [&a, &b, &c] {
             let _ = images.request_restricted(banner, RestrictedKind::NameplateStill);
-            images.update(loaded(banner, Ok(handle())));
+            images.update(loaded(&images, banner, Ok(handle())));
         }
         assert_eq!(images.still_banners_decoded(), 3);
         assert_eq!(images.bytes(), 3 * 4);
@@ -2064,22 +2279,23 @@ mod tests {
 
         // A load in flight that is no longer wanted is not kept when it arrives.
         let _ = images.request_restricted(&a, RestrictedKind::NameplateStill);
+        let late = loaded(&images, &a, Ok(handle()));
         let _ = images.request_all([]);
         images.retain_still_banners(&[]);
-        images.update(loaded(&a, Ok(handle())));
+        images.update(late);
         assert_eq!(images.state(&a), ImageState::Unknown);
         assert_eq!(images.still_banners_decoded(), 0);
 
         // A failed banner keeps its retry state: scrolling back does not skip its backoff.
         let _ = images.request_restricted(&c, RestrictedKind::NameplateStill);
-        images.update(loaded(&c, Err(ImageError("404".to_owned()))));
+        images.update(loaded(&images, &c, Err(ImageError("404".to_owned()))));
         let _ = images.request_all([]);
         images.retain_still_banners(&[]);
         assert!(matches!(images.state(&c), ImageState::Failed { .. }));
 
         // A URL the screen shows through the ordinary set this frame is not dropped.
         let _ = images.request_restricted(&b, RestrictedKind::NameplateStill);
-        images.update(loaded(&b, Ok(handle())));
+        images.update(loaded(&images, &b, Ok(handle())));
         let _ = images.request_all([&b]);
         images.retain_still_banners(&[]);
         assert_eq!(images.state(&b), ImageState::Ready);

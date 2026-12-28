@@ -848,6 +848,7 @@ impl RealBackend {
             sha256: spec.sha256,
             size: spec.size,
             kind: AssetKind::AppImage,
+            velopack: None,
         };
         let mut downloader =
             Downloader::new(UpdateHttp::with_hosts(fluxer_api::USER_AGENT, self.policy));

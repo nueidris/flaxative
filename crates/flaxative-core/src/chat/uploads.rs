@@ -209,13 +209,13 @@ impl Uploads {
             self.started_messages.push(started.message);
             self.waiting.entry(channel_id).or_default().push_back(nonce);
         }
-        self.start_due(ctx.sequential_file_send, effects);
+        self.start_due(ctx.sequential_file_send, ctx, effects);
     }
 
     /// Starts the waiting jobs that may go: all of them while sends are not ordered, else
     /// a channel's oldest one once none of that channel is on its way.
-    fn start_due(&mut self, in_order: bool, effects: &mut Effects<'_>) {
-        let jobs = &self.jobs;
+    fn start_due(&mut self, in_order: bool, ctx: &ChatCtx<'_>, effects: &mut Effects<'_>) {
+        let jobs = &mut self.jobs;
         self.waiting.retain(|channel_id, queue| {
             queue.retain(|nonce| {
                 jobs.get(nonce)
@@ -234,7 +234,18 @@ impl Uploads {
                 let Some(nonce) = queue.pop_front() else {
                     break;
                 };
-                if let Some(job) = jobs.get(&nonce) {
+                if let Some(job) = jobs.get_mut(&nonce) {
+                    // Waiting/retried requests may have been prepared before the
+                    // target's webhook identity was known. This is the last reducer
+                    // boundary before the runtime owns the request.
+                    if let Some(reply) = job.draft.reply.as_mut() {
+                        reply.recheck_known_target(ctx, job.channel_id);
+                        if !reply.can_mention
+                            && let Some(mentions) = job.spec.request.allowed_mentions.as_mut()
+                        {
+                            mentions.replied_user = false;
+                        }
+                    }
                     effects.push(Effect::Upload(UploadCommand::Start(job.spec.clone())));
                 }
             }

@@ -19,7 +19,10 @@ mod preview {
         ("APP_NAME", "flaxative"),
         ("APP_DISPLAY_NAME", "Aurora"),
         ("APP_ID", "flaxative"),
-        ("WINDOWS_APP_USER_MODEL_ID", "Forked.Flaxative"),
+        (
+            "WINDOWS_APP_USER_MODEL_ID",
+            "AuroraContributors.AuroraFluxer",
+        ),
         ("secrets::SERVICE", "flaxative"),
         ("desktop_entry::OUR_SCHEME", "flaxative"),
         ("desktop_entry::DESKTOP_FILE", "flaxative.desktop"),
@@ -47,11 +50,17 @@ mod preview {
         assert_eq!(APP_NAME, "flaxative-preview");
         assert_eq!(APP_ID, "flaxative-preview");
         assert_eq!(APP_DISPLAY_NAME, "Aurora Preview");
-        assert_eq!(WINDOWS_APP_USER_MODEL_ID, "Forked.FlaxativePreview");
+        assert_eq!(
+            WINDOWS_APP_USER_MODEL_ID,
+            "AuroraContributors.AuroraFluxerPreview"
+        );
         assert_eq!(secrets::SERVICE, "flaxative-preview");
         assert_eq!(desktop_entry::OUR_SCHEME, "flaxative-preview");
         assert_eq!(desktop_entry::DESKTOP_FILE, "flaxative-preview.desktop");
-        assert_eq!(update::http::FEED_BASE, "http://127.0.0.1:0/updates-unconfigured");
+        assert_eq!(
+            update::http::FEED_BASE,
+            "http://127.0.0.1:0/updates-unconfigured"
+        );
     }
 
     #[test]

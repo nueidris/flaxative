@@ -40,8 +40,8 @@ pub struct State {
     pub input: String,
     /// The friend whose "More" menu is open, and where.
     pub menu: Option<(Snowflake, Point)>,
-    /// The page was opened while this DM was selected: it shows until the store selects
-    /// another channel. `None`: the page shows only while no channel is selected.
+    /// Friends covers this DM until the user reopens it or selects another channel.
+    /// `None`: the page shows only while no channel is selected.
     pub opened_over: Option<Snowflake>,
     /// The "Add friend" answer was "Friend request sent" at the last snapshot.
     sent: bool,
@@ -51,6 +51,10 @@ impl State {
     /// Takes in a new snapshot: once the store says the request was sent, the field empties
     /// (`setInput('')`, `AddFriendForm.tsx:111`); a refused one keeps what was typed.
     pub fn sync(&mut self, app: &App) {
+        // A later return to the old DM must not reopen Friends.
+        if app.ui.selected_guild.is_none() && self.opened_over != app.ui.selected_channel {
+            self.opened_over = None;
+        }
         let sent = matches!(
             app.social.add_friend.status,
             Some(flaxative_core::social::AddFriendStatus::Sent(_))

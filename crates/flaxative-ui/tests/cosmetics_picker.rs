@@ -892,6 +892,7 @@ fn a_long_font_list_loads_the_rows_in_view_first() {
         .media
         .images
         .update(flaxative_ui::images::Message::FontLoaded {
+            load_id: local.media.images.loading_id(&url(55)).expect("load in flight"),
             url: url(55),
             result: Err(flaxative_ui::images::ImageError("503".to_owned())),
         });

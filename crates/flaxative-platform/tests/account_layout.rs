@@ -173,6 +173,7 @@ fn account_toml_holds_exactly_the_account_tables() {
     assert_eq!(
         keys(table("voice")),
         names(&[
+            "cubic_volume_curve",
             "entrance",
             "local_mutes",
             "soundboard",
@@ -249,7 +250,7 @@ fn machine_settings_toml_has_no_account_table() {
     let voice = file["voice"].as_table().expect("[voice]");
     assert_eq!(
         keys(voice),
-        names(&["self_deaf", "self_mute", "settings"]),
+        names(&["cubic_volume_curve", "self_deaf", "self_mute", "settings"]),
         "only the machine's voice values"
     );
     let chat = file["chat"].as_table().expect("[chat]");
@@ -921,6 +922,109 @@ fn layout(paths: &Paths, listed: &[AccountRecord], front: u32, folders: &[Accoun
         )
         .expect("save");
     }
+}
+
+#[test]
+fn volume_migration_rewrites_each_legacy_half_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = paths(&dir);
+    let first = ident(1, "https://one.example/", Some(USER));
+    let second = ident(2, "https://two.example/", Some(USER));
+    layout(
+        &paths,
+        &[first.record.clone(), second.record.clone()],
+        1,
+        &[first.clone(), second],
+    );
+    let machine_path = settings::file(&paths);
+    let account_path = account_toml(&paths, key(1));
+    for file in [&machine_path, &account_path] {
+        let mut data = parse(file);
+        let voice = data.get_mut("voice").unwrap().as_table_mut().unwrap();
+        assert!(voice.remove("cubic_volume_curve").is_some());
+        if file == &machine_path {
+            let settings = voice.get_mut("settings").unwrap().as_table_mut().unwrap();
+            settings.insert("input_volume".into(), toml::Value::Integer(200));
+            settings.insert("output_volume".into(), toml::Value::Integer(50));
+        } else {
+            voice
+                .get_mut("volumes")
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert(OTHER_USER.0.to_string(), toml::Value::Integer(50));
+        }
+        fs::write(file, toml::to_string(&data).unwrap()).unwrap();
+    }
+
+    // Generic diagnostic reads must not save the one-account projection over the list.
+    let old_machine = fs::read(&machine_path).unwrap();
+    let old_account = fs::read(&account_path).unwrap();
+    let generic = settings::load(&paths);
+    assert_eq!(generic.voice_settings.input_volume, 150);
+    assert_eq!(generic.voice_settings.output_volume, 63);
+    assert_eq!(fs::read(&machine_path).unwrap(), old_machine);
+    assert_eq!(fs::read(&account_path).unwrap(), old_account);
+
+    // Even generated values cannot trigger a generic single-account rewrite.
+    let mut missing_id = parse(&machine_path);
+    missing_id.remove("installation_id");
+    fs::write(&machine_path, toml::to_string(&missing_id).unwrap()).unwrap();
+    let missing_id_bytes = fs::read(&machine_path).unwrap();
+    let _ = settings::load(&paths);
+    assert_eq!(fs::read(&machine_path).unwrap(), missing_id_bytes);
+    fs::write(&machine_path, &old_machine).unwrap();
+
+    // A process without the instance lock sees the migrated values but does not
+    // initiate a migration-only rewrite of the machine or any account.
+    let read_only = flaxative_platform::accounts::load_client_with(&paths, false).expect("layout");
+    assert_eq!(read_only.machine.voice_settings.input_volume, 150);
+    assert_eq!(read_only.locals[&key(1)].participant_volumes.volume(OTHER_USER), 63);
+    assert!(read_only.identity_stale.is_empty());
+    assert_eq!(fs::read(&machine_path).unwrap(), old_machine);
+    assert_eq!(fs::read(&account_path).unwrap(), old_account);
+
+    let loaded = load_client(&paths).expect("layout");
+    assert_eq!(loaded.machine.voice_settings.input_volume, 150);
+    assert_eq!(loaded.machine.voice_settings.output_volume, 63);
+    assert_eq!(
+        parse(&machine_path)["voice"]["cubic_volume_curve"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(loaded.identity_stale, BTreeSet::from([key(1)]));
+    let migrated = &loaded.locals[&key(1)];
+    assert_eq!(migrated.participant_volumes.volume(OTHER_USER), 63);
+    assert_eq!(
+        migrated
+            .stream_audio
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .volume,
+        63
+    );
+    assert_eq!(migrated.entrance.volume(OTHER_USER), 30);
+    assert_eq!(
+        loaded.locals[&key(2)]
+            .stream_audio
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .volume,
+        50
+    );
+
+    // The runtime rewrites stale accounts through its normal read-only and identity guards.
+    save_account_local(&paths, &first, migrated).expect("save migrated account");
+    let reloaded = load_client(&paths).expect("second start");
+    assert!(reloaded.identity_stale.is_empty());
+    assert_eq!(reloaded.locals, loaded.locals);
+    assert_eq!(
+        reloaded.machine.voice_settings,
+        loaded.machine.voice_settings
+    );
 }
 
 fn listed_keys(stored: &flaxative_platform::accounts::StoredClient) -> Vec<u32> {

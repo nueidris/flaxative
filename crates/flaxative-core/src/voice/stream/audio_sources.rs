@@ -1,5 +1,6 @@
 //! The Linux "Audio sources" submenu of the stream settings menu and the stream audio rule
-//! of a screen share (audio spec §1, §3.3). Pure functions, ports of the original's
+//! of a screen, window or capture device share (audio spec §1, §3.3; a device share's rule
+//! is [`device_audio`], from lists of its own). Pure functions, ports of the original's
 //! `app/utils/LinuxAudioSourceRules.ts` (node → menu items, pattern normalisation),
 //! `ScreenShareAudioSummary.ts` (the submenu's label), the picks of
 //! `AudioSourcePickerLinux.tsx` and `ScreenShareStartFlow.ts` `buildLinuxNativeAudioRule`.
@@ -14,8 +15,8 @@ use std::fmt::Write as _;
 
 use crate::voice::port::{AppMatch, AudioMode, AudioNode, AudioRule};
 use crate::voice::settings::{
-    AudioSourceMatch, LinuxAudioCapture, ScreenShareAudioSourceMode, VideoSettings,
-    VoiceSettingChange, WindowShareAudioMode,
+    AudioSourceMatch, DeviceShareAudioMode, LinuxAudioCapture, ScreenShareAudioSourceMode,
+    VideoSettings, VoiceSettingChange, WindowShareAudioMode,
 };
 
 /// The pattern key naming the sink objects a stream must play to (`serial\nname`).
@@ -361,18 +362,20 @@ pub fn audio_summary(video: &VideoSettings) -> AudioSummary {
     if video.audio_source_mode == ScreenShareAudioSourceMode::None {
         return AudioSummary::NoAudio;
     }
-    let selected: Vec<&AudioSourceMatch> = video
-        .audio_include_sources
-        .iter()
-        .filter(|source| routable(source).is_some())
-        .collect();
-    if video.audio_source_mode != ScreenShareAudioSourceMode::Specific || selected.is_empty() {
+    if video.audio_source_mode != ScreenShareAudioSourceMode::Specific {
         return AudioSummary::EntireSystem;
     }
-    match selected.as_slice() {
-        [one] => display_name(one).map_or(AudioSummary::Custom, AudioSummary::Source),
-        many => AudioSummary::Apps(many.len()),
-    }
+    sources_summary(&video.audio_include_sources).unwrap_or(AudioSummary::EntireSystem)
+}
+
+/// The summary of picked sources, `None` when none is routable.
+pub(crate) fn sources_summary(include: &[AudioSourceMatch]) -> Option<AudioSummary> {
+    let mut selected = include.iter().filter(|source| routable(source).is_some());
+    let first = selected.next()?;
+    Some(match selected.count() {
+        0 => display_name(first).map_or(AudioSummary::Custom, AudioSummary::Source),
+        more => AudioSummary::Apps(more + 1),
+    })
 }
 
 /// `list` with `source` added at the end, or removed when it is there.
@@ -442,39 +445,13 @@ pub fn pick_none() -> Vec<VoiceSettingChange> {
 /// sound at all (`share_desktop_audio`) is the caller's.
 #[must_use]
 pub fn screen_share_rule(video: &VideoSettings) -> Option<AudioRule> {
-    let capture = &video.linux_capture;
-    let system = AudioRule {
-        mode: AudioMode::System,
-        only_speakers: capture.only_speakers,
-        only_default_speakers: capture.only_default_speakers,
-        ignore_devices: capture.ignore_devices,
-        ignore_input_media: capture.ignore_input_media,
-        ignore_virtual: capture.ignore_virtual,
-        exclude: Vec::new(),
-    };
+    let system = || system_rule(video, &video.audio_exclude_sources);
     match video.audio_source_mode {
         ScreenShareAudioSourceMode::None => None,
         ScreenShareAudioSourceMode::Specific => {
-            let include = routable_patterns(&video.audio_include_sources);
-            if include.is_empty() {
-                return Some(AudioRule {
-                    exclude: routable_patterns(&video.audio_exclude_sources),
-                    ..system
-                });
-            }
-            let targets_a_device = include
-                .iter()
-                .any(|pattern| pattern.contains_key(TARGET_OBJECTS_KEY));
-            Some(AudioRule {
-                mode: AudioMode::Applications(include.into_iter().map(AppMatch::Props).collect()),
-                ignore_devices: capture.ignore_devices && !targets_a_device,
-                ..system
-            })
+            Some(sources_rule(video, &video.audio_include_sources, &[]).unwrap_or_else(system))
         }
-        ScreenShareAudioSourceMode::System => Some(AudioRule {
-            exclude: routable_patterns(&video.audio_exclude_sources),
-            ..system
-        }),
+        ScreenShareAudioSourceMode::System => Some(system()),
     }
 }
 
@@ -498,8 +475,12 @@ pub fn game_apps(pids: &[u32], exe: Option<&str>) -> Vec<AppMatch> {
     apps
 }
 
-/// The rule that sends only `apps`, with the settings' Linux switches and exclude list.
-fn apps_rule(video: &VideoSettings, apps: Vec<AppMatch>) -> AudioRule {
+/// The rule that sends only `apps`, with the settings' Linux switches, without `exclude`.
+fn apps_rule(
+    video: &VideoSettings,
+    apps: Vec<AppMatch>,
+    exclude: &[AudioSourceMatch],
+) -> AudioRule {
     let capture = &video.linux_capture;
     AudioRule {
         mode: AudioMode::Applications(apps),
@@ -508,16 +489,36 @@ fn apps_rule(video: &VideoSettings, apps: Vec<AppMatch>) -> AudioRule {
         ignore_devices: capture.ignore_devices,
         ignore_input_media: capture.ignore_input_media,
         ignore_virtual: capture.ignore_virtual,
-        exclude: routable_patterns(&video.audio_exclude_sources),
+        exclude: routable_patterns(exclude),
     }
 }
 
-/// The system mix without this client and without the "Exclude from system" list.
-fn system_rule(video: &VideoSettings) -> AudioRule {
+/// The system mix without this client and without `exclude`.
+fn system_rule(video: &VideoSettings, exclude: &[AudioSourceMatch]) -> AudioRule {
     AudioRule {
         mode: AudioMode::System,
-        ..apps_rule(video, Vec::new())
+        ..apps_rule(video, Vec::new(), exclude)
     }
+}
+
+/// The rule that sends only the picked `include` sources, `None` when none is routable. A
+/// picked sink is a hardware device, so those are not ignored then.
+fn sources_rule(
+    video: &VideoSettings,
+    include: &[AudioSourceMatch],
+    exclude: &[AudioSourceMatch],
+) -> Option<AudioRule> {
+    let include = routable_patterns(include);
+    if include.is_empty() {
+        return None;
+    }
+    let targets_a_device = include
+        .iter()
+        .any(|pattern| pattern.contains_key(TARGET_OBJECTS_KEY));
+    let apps = include.into_iter().map(AppMatch::Props).collect();
+    let mut rule = apps_rule(video, apps, exclude);
+    rule.ignore_devices &= !targets_a_device;
+    Some(rule)
 }
 
 /// The stream audio of a quick share's game: only the game's sound ([`game_apps`]), chosen
@@ -525,7 +526,7 @@ fn system_rule(video: &VideoSettings) -> AudioRule {
 #[must_use]
 pub fn game_rule(video: &VideoSettings, pids: &[u32], exe: Option<&str>) -> Option<AudioRule> {
     let apps = game_apps(pids, exe);
-    (!apps.is_empty()).then(|| apps_rule(video, apps))
+    (!apps.is_empty()).then(|| apps_rule(video, apps, &video.audio_exclude_sources))
 }
 
 /// What a share's stream audio sends, in words a log or a menu can say without naming any
@@ -561,6 +562,8 @@ pub enum AudioReason {
     ApplicationSoundFailed,
     /// The user chose "Entire system audio" or applications for window shares.
     WindowSetting,
+    /// The user chose "Entire system audio" or applications for device shares.
+    DeviceSetting,
 }
 
 /// A share's stream audio: the rule the capture gets (`None`: no stream audio), what it
@@ -626,6 +629,7 @@ pub fn application_audio(video: &VideoSettings, app: &SharedApplication) -> Shar
     if !video.share_app_audio {
         return ShareAudio::off();
     }
+    let exclude = &video.audio_exclude_sources;
     let shared = || {
         let (apps, reason) = match app {
             SharedApplication::Window(pid) if *pid != 0 => {
@@ -646,13 +650,13 @@ pub fn application_audio(video: &VideoSettings, app: &SharedApplication) -> Shar
                 AudioReason::ApplicationUnknown
             };
             return ShareAudio {
-                rule: Some(system_rule(video)),
+                rule: Some(system_rule(video, exclude)),
                 target: AudioTarget::EntireSystem,
                 reason,
             };
         }
         ShareAudio {
-            rule: Some(apps_rule(video, apps)),
+            rule: Some(apps_rule(video, apps, exclude)),
             target: AudioTarget::SharedApplication,
             reason,
         }
@@ -660,27 +664,96 @@ pub fn application_audio(video: &VideoSettings, app: &SharedApplication) -> Shar
     match video.window_audio_mode {
         WindowShareAudioMode::SharedWindow => shared(),
         WindowShareAudioMode::System => ShareAudio {
-            rule: Some(system_rule(video)),
+            rule: Some(system_rule(video, exclude)),
             target: AudioTarget::EntireSystem,
             reason: AudioReason::WindowSetting,
         },
         WindowShareAudioMode::Specific => {
-            let include = routable_patterns(&video.window_audio_include_sources);
-            if include.is_empty() {
-                return shared();
-            }
-            let targets_a_device = include
-                .iter()
-                .any(|pattern| pattern.contains_key(TARGET_OBJECTS_KEY));
-            let mut rule = apps_rule(video, include.into_iter().map(AppMatch::Props).collect());
-            rule.ignore_devices = video.linux_capture.ignore_devices && !targets_a_device;
-            ShareAudio {
-                rule: Some(rule),
-                target: AudioTarget::ChosenApplications,
-                reason: AudioReason::WindowSetting,
+            match sources_rule(video, &video.window_audio_include_sources, exclude) {
+                None => shared(),
+                Some(rule) => ShareAudio {
+                    rule: Some(rule),
+                    target: AudioTarget::ChosenApplications,
+                    reason: AudioReason::WindowSetting,
+                },
             }
         }
     }
+}
+
+/// The stream audio of a capture device share whose sound is not an audio input (Linux):
+/// the picked applications or the system mix, from the device share's own lists. `None`
+/// when it is an input (the line input's part), when the sound switch is off, and when no
+/// picked application can be routed: that share is silent, never the whole system.
+#[must_use]
+pub fn device_audio(video: &VideoSettings) -> Option<ShareAudio> {
+    if !video.share_device_audio {
+        return None;
+    }
+    let (rule, target) = match video.device_audio_mode {
+        DeviceShareAudioMode::Device | DeviceShareAudioMode::Microphone => return None,
+        DeviceShareAudioMode::System => (
+            system_rule(video, &video.device_audio_exclude_sources),
+            AudioTarget::EntireSystem,
+        ),
+        DeviceShareAudioMode::Apps => (
+            sources_rule(video, &video.device_audio_include_sources, &[])?,
+            AudioTarget::ChosenApplications,
+        ),
+    };
+    Some(ShareAudio {
+        rule: Some(rule),
+        target,
+        reason: AudioReason::DeviceSetting,
+    })
+}
+
+/// The applications a device share's menu shows as picked: none unless the mode is
+/// [`DeviceShareAudioMode::Apps`].
+#[must_use]
+pub fn device_include_sources(video: &VideoSettings) -> &[AudioSourceMatch] {
+    if video.device_audio_mode == DeviceShareAudioMode::Apps {
+        &video.device_audio_include_sources
+    } else {
+        &[]
+    }
+}
+
+/// "Entire system audio" in a device share's menu.
+#[must_use]
+pub fn pick_device_system() -> Vec<VoiceSettingChange> {
+    vec![VoiceSettingChange::DeviceAudioMode(
+        DeviceShareAudioMode::System,
+    )]
+}
+
+/// Checking or unchecking an "Include apps" item in a device share's menu. The list goes
+/// first, so that a running share never sends the applications picked before. Without a
+/// picked application the share is silent.
+#[must_use]
+pub fn toggle_device_include(
+    video: &VideoSettings,
+    source: &AudioSourceMatch,
+) -> Vec<VoiceSettingChange> {
+    vec![
+        VoiceSettingChange::DeviceAudioIncludeSources(toggled(
+            device_include_sources(video),
+            source,
+        )),
+        VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::Apps),
+    ]
+}
+
+/// Checking or unchecking an "Exclude from system" item in a device share's menu.
+#[must_use]
+pub fn toggle_device_exclude(
+    video: &VideoSettings,
+    source: &AudioSourceMatch,
+) -> Vec<VoiceSettingChange> {
+    vec![VoiceSettingChange::DeviceAudioExcludeSources(toggled(
+        &video.device_audio_exclude_sources,
+        source,
+    ))]
 }
 
 /// "Shared window audio" in an application share's menu: the window setting back to the
@@ -727,18 +800,8 @@ pub fn toggle_window_include(
 pub fn window_audio_summary(video: &VideoSettings) -> AudioSummary {
     match video.window_audio_mode {
         WindowShareAudioMode::System => AudioSummary::EntireSystem,
-        WindowShareAudioMode::Specific => {
-            let selected: Vec<&AudioSourceMatch> = video
-                .window_audio_include_sources
-                .iter()
-                .filter(|source| routable(source).is_some())
-                .collect();
-            match selected.as_slice() {
-                [] => AudioSummary::SharedWindow,
-                [one] => display_name(one).map_or(AudioSummary::Custom, AudioSummary::Source),
-                many => AudioSummary::Apps(many.len()),
-            }
-        }
+        WindowShareAudioMode::Specific => sources_summary(&video.window_audio_include_sources)
+            .unwrap_or(AudioSummary::SharedWindow),
         WindowShareAudioMode::SharedWindow => AudioSummary::SharedWindow,
     }
 }

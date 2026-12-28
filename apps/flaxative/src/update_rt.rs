@@ -143,11 +143,24 @@ fn parse_channel(name: &str) -> Option<Channel> {
 #[must_use]
 pub fn detect() -> (InstallTarget, InstallCapability) {
     let exe = std::env::current_exe().unwrap_or_default();
-    detect_install(
+    manual_until_managed_update_is_safe(detect_install(
         &ProcessEnv,
         &exe,
         &flaxative_platform::update::velopack::VelopackInstallProbe,
-    )
+    ))
+}
+
+/// Installed Windows copies are manual-only until a reviewed fail-closed staging/apply
+/// design exists. Keep the detected target for diagnostics/install location, but do not
+/// connect the SDK installer (including when an explicit feed is configured).
+fn manual_until_managed_update_is_safe(
+    (target, capability): (InstallTarget, InstallCapability),
+) -> (InstallTarget, InstallCapability) {
+    if target == InstallTarget::Velopack {
+        (target, InstallCapability::Manual(ManualReason::Unsupported))
+    } else {
+        (target, capability)
+    }
 }
 
 /// Which installer carries out downloads to the staging place and installs.
@@ -175,7 +188,8 @@ pub fn choose_installer(
     }
     match (target, capability) {
         (InstallTarget::AppImage { .. }, InstallCapability::Restart) => InstallerKind::AppImage,
-        (InstallTarget::Velopack, InstallCapability::Restart) => InstallerKind::Velopack,
+        // Even a stale Restart capability must not connect the unsafe managed installer.
+        (InstallTarget::Velopack, _) => InstallerKind::Manual,
         _ => InstallerKind::Manual,
     }
 }
@@ -1211,6 +1225,103 @@ mod tests {
     }
 
     #[test]
+    fn detected_velo_install_stays_manual_until_safe_apply_is_reviewed() {
+        let (target, capability) = manual_until_managed_update_is_safe((
+            InstallTarget::Velopack,
+            InstallCapability::Restart,
+        ));
+        assert_eq!(target, InstallTarget::Velopack);
+        assert_eq!(
+            capability,
+            InstallCapability::Manual(ManualReason::Unsupported)
+        );
+        assert_eq!(
+            choose_installer(&target, capability, false),
+            InstallerKind::Manual
+        );
+        assert_eq!(
+            choose_installer(&target, InstallCapability::Restart, false),
+            InstallerKind::Manual
+        );
+        assert_eq!(
+            choose_installer(&target, capability, true),
+            InstallerKind::DryRun
+        );
+        let appimage = InstallTarget::AppImage {
+            path: PathBuf::from("fixture.AppImage"),
+        };
+        assert_eq!(
+            manual_until_managed_update_is_safe((appimage.clone(), InstallCapability::Restart)),
+            (appimage.clone(), InstallCapability::Restart)
+        );
+        // Mirror the devserver-gated integration chooser matrix without starting a server.
+        for (target, capability, devserver, expected) in [
+            (
+                &appimage,
+                InstallCapability::Restart,
+                false,
+                InstallerKind::AppImage,
+            ),
+            (
+                &appimage,
+                InstallCapability::Manual(ManualReason::ReadOnlyLocation),
+                false,
+                InstallerKind::Manual,
+            ),
+            (
+                &InstallTarget::Velopack,
+                InstallCapability::Restart,
+                false,
+                InstallerKind::Manual,
+            ),
+            (
+                &InstallTarget::Unsupported,
+                InstallCapability::Manual(ManualReason::NotAnAppImage),
+                false,
+                InstallerKind::Manual,
+            ),
+            (
+                &InstallTarget::Unsupported,
+                InstallCapability::Manual(ManualReason::PackageFormatChanged),
+                false,
+                InstallerKind::Manual,
+            ),
+            (
+                &appimage,
+                InstallCapability::Restart,
+                true,
+                InstallerKind::DryRun,
+            ),
+            (
+                &InstallTarget::Unsupported,
+                InstallCapability::Manual(ManualReason::NotAnAppImage),
+                true,
+                InstallerKind::DryRun,
+            ),
+        ] {
+            assert_eq!(choose_installer(target, capability, devserver), expected);
+        }
+    }
+
+    #[test]
+    fn debug_info_update_section_uses_isolated_paths() {
+        // Exercise the real update diagnostic collector, not the full CLI report, which
+        // resolves real Windows user directories and also probes camera/GPU hardware.
+        let dir = tempfile::tempdir().expect("temporary diagnostic data root");
+        let paths = flaxative_platform::Paths::under(dir.path());
+        let info = crate::debug_info::UpdatesInfo::collect(&paths);
+        assert_eq!(info.target, InstallTarget::Unsupported);
+        assert!(info.install_root.is_none());
+        assert!(matches!(info.capability, InstallCapability::Manual(_)));
+        let text = info.render();
+        assert!(text.contains("update channel: "));
+        assert!(text.contains("install: Unsupported"));
+        assert!(text.contains("update capability: manual"));
+        assert!(!paths.config_dir.exists());
+        assert!(!paths.data_dir.exists());
+    }
+
+    #[test]
     fn no_feed_default_is_unavailable_and_explicit_feeds_win() {
         let base = FeedBase::resolve(None, None);
         assert_eq!(base.url.as_str(), FEED_BASE);
@@ -1284,6 +1395,7 @@ mod tests {
                 sha256: [0; 32],
                 size: 1,
                 kind: AssetKind::AppImage,
+                velopack: None,
             },
         };
         runtime.execute(UpdateCommand::Download {

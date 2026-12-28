@@ -6,7 +6,7 @@ This guide is for anyone who wants to use the app. You don't need a developer se
 
 ## Release status
 
-- **Windows x86_64:** a portable ZIP preview has been prepared and tested on Windows; obtain it from a trusted Aurora maintainer until our own [Releases page](https://github.com/nueidris/flaxative/releases) has published assets.
+- **Windows x86_64:** [Aurora-Preview-1-Windows-x64.zip](https://github.com/nueidris/flaxative/releases/download/aurora-preview-1/Aurora-Preview-1-Windows-x64.zip) is published. The portable preview was tested on Windows; use this exact version and verify its SHA-256 below.
 - **Linux x86_64:** an Aurora AppImage is planned. The following Linux walkthroughs describe the intended package format and inherited runtime requirements. Aurora's own Linux packages have not yet been built and tested across these distributions.
 - **Windows installer and automatic updates:** planned; not currently published. The original Flaxative update feed is disabled by default. See [issue #24](https://github.com/nueidris/flaxative/issues/24). Until our feed is ready, use manual Aurora preview updates.
 
@@ -16,9 +16,9 @@ Do not download an original Flaxative release if you intend to install Aurora. T
 
 ### Install a portable preview
 
-1. Save the complete Aurora Windows preview ZIP to Downloads. Only use the copy from a trusted Aurora maintainer or the fork's own release page.
+1. Save [Aurora-Preview-1-Windows-x64.zip](https://github.com/nueidris/flaxative/releases/download/aurora-preview-1/Aurora-Preview-1-Windows-x64.zip) to Downloads. Use this published ZIP, not an original Flaxative release.
 2. Right-click it and choose **Extract All…**. For example, extract to Documents → Aurora → your version number.
-3. Open the extracted folder. Double-click **Open Aurora.cmd** if included. This launcher finds the FFmpeg, eSpeak and ONNX runtime files that came in your ZIP.
+3. Open the extracted folder and double-click **Open Aurora.cmd**. Keep the FFmpeg, eSpeak and ONNX runtime files together in the extracted folder.
 4. Don't move only the EXE out of its folder or overwrite individual DLLs. The preview needs its accompanying runtime files.
 5. Enter `https://fluxer.com` in Aurora's Instance field for the public service, or the address given by the administrator of your Fluxer instance. Use your normal Fluxer login. If offered and supported, browser sign-in is an alternative.
 6. Open Settings → Themes to choose a theme. The bundled Luna's Theme is the intended starting theme for a fresh profile; an existing preference is preserved.
@@ -40,10 +40,10 @@ A supported user-scoped installer will simplify this once the fork's packaging a
 Open PowerShell in the Downloads folder and use:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 ".\Aurora-Windows-x64.zip"
+Get-FileHash -Algorithm SHA256 ".\Aurora-Preview-1-Windows-x64.zip"
 ```
 
-Replace the filename with the exact ZIP name. Compare the returned Hash with the maintainer's checksum for that specific version, not another version.
+For Preview 1, compare the returned Hash with this maintainer-provided SHA-256: `843dd3b14d711548043d39200c6502f1c5b332c0fd48aad3c0e166b63b71b57e`. A different version has a different checksum.
 
 ## 🐧 Linux (Ubuntu, Debian, Arch and Fedora)
 

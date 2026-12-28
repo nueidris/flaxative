@@ -63,6 +63,11 @@ pub use models::{
     VoiceChannelEffectSend, WellKnown,
 };
 pub use models::{
+    EmailCodePurpose, EmailCodeSendRequest, EmailCodeSendResponse, EmailCodeVerifyRequest,
+    EmailCodeVerifyResponse, IdentifiedAccount, IdentifiedRegistration, IdentifiedRegistrationMode,
+    IdentifyRequest, IdentifyResponse, SignInMethod,
+};
+pub use models::{
     BIO_MAX, DEFAULT_PROFILE_ACCENT_COLOR, GLOBAL_NAME_MAX, PROFILE_FIELD_EVERYONE,
     PROFILE_FIELD_FRIENDS, PROFILE_FIELD_MUTUAL_GUILDS, PRONOUNS_MAX, ProfileFieldPrivacyFlags,
     USERNAME_MAX,

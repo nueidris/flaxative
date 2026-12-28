@@ -490,6 +490,7 @@ mod tests {
             body: "ping".to_owned(),
             channel_id: Snowflake(channel),
             message_id: Snowflake(2),
+            scope: None,
             icon: None,
         }
     }

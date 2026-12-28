@@ -10,7 +10,7 @@
 //!   `:472-483` (missing → off), `DisabledBySystem` when the desktop turned it off (`Hidden=true`
 //!   or `X-GNOME-Autostart-enabled=false`, never overwritten; #926), and `Stale` when its
 //!   command is gone.
-//! - Windows ([`WindowsAutostart`]): the value `Forked.Flaxative` under
+//! - Windows ([`WindowsAutostart`]): the value `AuroraContributors.AuroraFluxer` under
 //!   `HKCU\…\CurrentVersion\Run` = `"<Velopack stub or exe>" --autostart`
 //!   (`D/Autostart.ts:117-143`); `…\Explorer\StartupApproved\Run` is read (first byte 3 →
 //!   `DisabledBySystem`, the user turned it off in "Startup apps") and never written. It runs

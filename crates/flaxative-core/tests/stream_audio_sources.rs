@@ -8,16 +8,18 @@ use flaxative_core::voice::LocalPublication;
 use std::collections::BTreeMap;
 
 use flaxative_core::voice::stream::audio_sources::{
-    AudioSourceFilter, AudioSourceItem, AudioSummary, audio_summary, display_name, items_for_node,
-    menu_items, pick_none, pick_system, routable_patterns, toggle_exclude, toggle_include,
+    AudioReason, AudioSourceFilter, AudioSourceItem, AudioSummary, AudioTarget, audio_summary,
+    device_audio, device_include_sources, display_name, items_for_node, menu_items,
+    pick_device_system, pick_none, pick_system, routable_patterns, toggle_device_exclude,
+    toggle_device_include, toggle_exclude, toggle_include,
 };
 use flaxative_core::voice::stream::{AudioTargets, GoLive};
 use flaxative_core::voice::{
     AppMatch, AudioMode, AudioNode, AudioRule, AudioSourceMatch, CaptureCapabilities,
-    CaptureCommand, CaptureEvent, CaptureSourceInfo, CaptureSources, LinuxAudioCapture,
-    LinuxAudioCaptureChange, ScreenShareAudioSourceMode, SourceChoice, SourceKind, StoredValue,
-    TrackSource, VideoSettings, VoiceCommand, VoiceConnection, VoiceEvent, VoiceSettingChange,
-    VoiceSettings, WindowShareAudioMode,
+    CaptureCommand, CaptureEvent, CaptureSourceInfo, CaptureSources, DeviceShareAudioMode,
+    LinuxAudioCapture, LinuxAudioCaptureChange, ScreenShareAudioSourceMode, SourceChoice,
+    SourceKind, StoredValue, TrackSource, VideoSettings, VoiceCommand, VoiceConnection, VoiceEvent,
+    VoiceSettingChange, VoiceSettings, WindowShareAudioMode,
 };
 use flaxative_core::{ApiResult, App, CoreConfig, CoreEvent, Effect, UserAction};
 use fluxer_proto::{GatewayEvent, Snowflake};
@@ -1331,6 +1333,145 @@ fn live_setting_change_updates_the_capture_rule() {
         VoiceSettingChange::AudioExcludeSources(vec![excluded]),
     );
     assert!(updates(&effects).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// A capture device share's rule and picks
+
+#[test]
+fn device_rule_comes_from_the_device_lists_only() {
+    use DeviceShareAudioMode as Mode;
+    let app = |name: &str| vec![pattern(&[("application.name", name)])];
+    // The screen and window shares send other applications.
+    let others = [
+        VoiceSettingChange::AudioSourceMode(ScreenShareAudioSourceMode::Specific),
+        VoiceSettingChange::AudioIncludeSources(app("Screen")),
+        VoiceSettingChange::AudioExcludeSources(app("Not screen")),
+        VoiceSettingChange::WindowAudioMode(WindowShareAudioMode::Specific),
+        VoiceSettingChange::WindowAudioIncludeSources(app("Window")),
+    ];
+    let with = |changes: &[VoiceSettingChange]| video_with(&[&others[..], changes].concat());
+
+    // An input is the line input's part, never a rule.
+    assert_eq!(device_audio(&with(&[])), None);
+    let input = VoiceSettingChange::DeviceAudioInput(Some("mic".to_owned()));
+    let video = with(&[input]);
+    assert_eq!(video.device_audio_mode, Mode::Microphone);
+    assert_eq!(device_audio(&video), None);
+
+    // The system without the device share's own exclude list.
+    let system = [
+        VoiceSettingChange::DeviceAudioMode(Mode::System),
+        VoiceSettingChange::DeviceAudioExcludeSources(app("Discord")),
+    ];
+    let audio = device_audio(&with(&system)).expect("routed sound");
+    assert_eq!(audio.target, AudioTarget::EntireSystem);
+    assert_eq!(audio.reason, AudioReason::DeviceSetting);
+    assert_eq!(
+        audio.rule,
+        Some(system_rule(
+            &LinuxAudioCapture::default(),
+            vec![props(&[("application.name", "Discord")])]
+        ))
+    );
+
+    // The picked applications; a sink target lifts "ignore hardware devices".
+    let target = items_for_node(&speakers(), DEVICES)[0].pattern.clone();
+    let picked = [
+        VoiceSettingChange::DeviceAudioMode(Mode::Apps),
+        VoiceSettingChange::DeviceAudioIncludeSources([app("mpv"), vec![target]].concat()),
+        VoiceSettingChange::DeviceAudioExcludeSources(app("Discord")),
+    ];
+    let audio = device_audio(&with(&picked)).expect("routed sound");
+    assert_eq!(audio.target, AudioTarget::ChosenApplications);
+    assert_eq!(
+        audio.rule,
+        Some(AudioRule {
+            mode: AudioMode::Applications(vec![
+                AppMatch::Props(props(&[("application.name", "mpv")])),
+                AppMatch::Props(props(&[("fluxer.target.objects", SPEAKERS_TARGET)])),
+            ]),
+            ignore_devices: false,
+            ..system_rule(&LinuxAudioCapture::default(), vec![])
+        })
+    );
+
+    // The sound switch turns any of it off.
+    let mut off = system.to_vec();
+    off.push(VoiceSettingChange::ShareDeviceAudio(false));
+    assert_eq!(device_audio(&with(&off)), None);
+}
+
+/// Unlike a screen share, a device share never becomes the whole system by itself.
+#[test]
+fn device_apps_with_nothing_routable_are_silent() {
+    let ghost = pattern(&[("fluxer.display.name", "Ghost")]);
+    for include in [vec![], vec![ghost]] {
+        let video = video_with(&[
+            VoiceSettingChange::DeviceAudioMode(DeviceShareAudioMode::Apps),
+            VoiceSettingChange::DeviceAudioIncludeSources(include.clone()),
+        ]);
+        assert_eq!(device_audio(&video), None, "{include:?}");
+    }
+}
+
+#[test]
+fn device_picks_change_only_the_device_settings() {
+    use DeviceShareAudioMode as Mode;
+    let firefox = pattern(&[("application.name", "Firefox")]);
+    let mpv = pattern(&[("application.name", "mpv")]);
+    let mut changes = vec![
+        VoiceSettingChange::AudioIncludeSources(vec![mpv.clone()]),
+        VoiceSettingChange::WindowAudioIncludeSources(vec![mpv.clone()]),
+    ];
+    let before = video_with(&changes);
+
+    // The list first, then the mode.
+    let pick = toggle_device_include(&before, &firefox);
+    assert_eq!(
+        pick,
+        vec![
+            VoiceSettingChange::DeviceAudioIncludeSources(vec![firefox.clone()]),
+            VoiceSettingChange::DeviceAudioMode(Mode::Apps),
+        ]
+    );
+    changes.extend(pick);
+    let video = video_with(&changes);
+    assert_eq!(video.device_audio_mode, Mode::Apps);
+    assert_eq!(device_include_sources(&video), [firefox.clone()]);
+
+    // Unchecking the last one stays with the applications: no sound, not the system.
+    assert_eq!(
+        toggle_device_include(&video, &firefox),
+        vec![
+            VoiceSettingChange::DeviceAudioIncludeSources(vec![]),
+            VoiceSettingChange::DeviceAudioMode(Mode::Apps),
+        ]
+    );
+
+    // The system: nothing shows as picked, and a new pick starts a new list.
+    changes.extend(pick_device_system());
+    let video = video_with(&changes);
+    assert_eq!(video.device_audio_mode, Mode::System);
+    assert!(device_include_sources(&video).is_empty());
+    assert_eq!(
+        toggle_device_include(&video, &mpv)[0],
+        VoiceSettingChange::DeviceAudioIncludeSources(vec![mpv.clone()])
+    );
+    changes.extend(toggle_device_exclude(&video, &firefox));
+    let video = video_with(&changes);
+    assert_eq!(video.device_audio_exclude_sources, vec![firefox.clone()]);
+    assert_eq!(
+        toggle_device_exclude(&video, &firefox),
+        vec![VoiceSettingChange::DeviceAudioExcludeSources(vec![])]
+    );
+
+    // The screen and window shares keep theirs.
+    assert_eq!(video.audio_source_mode, before.audio_source_mode);
+    assert_eq!(video.audio_include_sources, vec![mpv.clone()]);
+    assert_eq!(video.audio_exclude_sources, before.audio_exclude_sources);
+    assert_eq!(video.window_audio_mode, before.window_audio_mode);
+    assert_eq!(video.window_audio_include_sources, vec![mpv]);
 }
 
 #[test]

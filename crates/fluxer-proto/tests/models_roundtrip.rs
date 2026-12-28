@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use fluxer_proto::errors::ApiErrorBody;
 use fluxer_proto::models::OwnGameIcon;
+use fluxer_proto::models::ExperimentAssignmentsResponse;
 use fluxer_proto::models::PreloadedMessages;
 use fluxer_proto::models::TypingCooldowns;
 use fluxer_proto::models::{
@@ -36,6 +37,11 @@ use fluxer_proto::models::{
 use fluxer_proto::models::{
     GuildDeleteRequest, GuildUpdateRequest, RoleCreateRequest, RolePosition, RoleUpdateRequest,
     TransferOwnershipRequest,
+};
+use fluxer_proto::models::{
+    EmailCodePurpose, EmailCodeSendRequest, EmailCodeSendResponse, EmailCodeVerifyRequest,
+    EmailCodeVerifyResponse, IdentifiedAccount, IdentifiedRegistrationMode, IdentifyRequest,
+    IdentifyResponse, SignInMethod,
 };
 use fluxer_proto::models::{HandoffInitiateResponse, HandoffStatusRequest, HandoffStatusResponse};
 use fluxer_proto::models::{
@@ -166,11 +172,6 @@ const IGNORED_FIELDS: &[(&str, &[&str])] = &[
             "content_warning_level",
             "content_warning_text",
         ],
-    ),
-    (
-        // The follower webhook of a crosspost copy; the copy is recognised by `IS_CROSSPOST`.
-        "crosspost_message.json",
-        &["webhook_id"],
     ),
     (
         // The 202 body is read for `retry_after` only.
@@ -524,6 +525,22 @@ const FIXTURES: &[(&str, Check)] = &[
         "handoff_status_request.json",
         roundtrip::<HandoffStatusRequest>,
     ),
+    // Identifier-first sign-in.
+    ("identify_request.json", roundtrip::<IdentifyRequest>),
+    (
+        "identify_existing_password.json",
+        roundtrip::<IdentifyResponse>,
+    ),
+    (
+        "identify_existing_code.json",
+        roundtrip::<IdentifyResponse>,
+    ),
+    ("identify_new.json", roundtrip::<IdentifyResponse>),
+    ("email_code_sent.json", roundtrip::<EmailCodeSendResponse>),
+    (
+        "email_code_verify_request.json",
+        roundtrip::<EmailCodeVerifyRequest>,
+    ),
     ("register_request.json", roundtrip::<RegisterRequest>),
     ("register_ok.json", roundtrip::<RegisterResponse>),
     ("register_pending.json", roundtrip::<RegisterResponse>),
@@ -551,6 +568,8 @@ const FIXTURES: &[(&str, Check)] = &[
     ("user_me_profile.json", roundtrip::<UserPrivate>),
     ("user_patch_profile_request.json", roundtrip::<UserPatch>),
     ("guild.json", roundtrip::<Guild>),
+    ("experiment_assignments.json", roundtrip::<ExperimentAssignmentsResponse>),
+    ("guild_self_assignable_roles.json", roundtrip::<Guild>),
     ("channel_text.json", roundtrip::<Channel>),
     ("channel_voice.json", roundtrip::<Channel>),
     ("channel_dm.json", roundtrip::<Channel>),
@@ -771,6 +790,30 @@ const UNKNOWN_FIELD_CHECKS: &[(&str, Check)] = &[
         tolerates_unknown_fields::<HandoffStatusRequest>,
     ),
     (
+        "identify_request.json",
+        tolerates_unknown_fields::<IdentifyRequest>,
+    ),
+    (
+        "identify_existing_password.json",
+        tolerates_unknown_fields::<IdentifyResponse>,
+    ),
+    (
+        "identify_existing_code.json",
+        tolerates_unknown_fields::<IdentifyResponse>,
+    ),
+    (
+        "identify_new.json",
+        tolerates_unknown_fields::<IdentifyResponse>,
+    ),
+    (
+        "email_code_sent.json",
+        tolerates_unknown_fields::<EmailCodeSendResponse>,
+    ),
+    (
+        "email_code_verify_request.json",
+        tolerates_unknown_fields::<EmailCodeVerifyRequest>,
+    ),
+    (
         "register_request.json",
         tolerates_unknown_fields::<RegisterRequest>,
     ),
@@ -824,6 +867,8 @@ const UNKNOWN_FIELD_CHECKS: &[(&str, Check)] = &[
         tolerates_unknown_fields::<UserPatch>,
     ),
     ("guild.json", tolerates_unknown_fields::<Guild>),
+    ("experiment_assignments.json", tolerates_unknown_fields::<ExperimentAssignmentsResponse>),
+    ("guild_self_assignable_roles.json", tolerates_unknown_fields::<Guild>),
     ("channel_text.json", tolerates_unknown_fields::<Channel>),
     ("channel_voice.json", tolerates_unknown_fields::<Channel>),
     ("channel_dm.json", tolerates_unknown_fields::<Channel>),
@@ -1288,6 +1333,24 @@ fn expected_output(name: &str) -> Value {
     expected
 }
 
+#[test]
+fn message_webhook_id_is_optional_and_round_trips() {
+    let fixture = fixture("crosspost_message.json");
+    let parsed: Message = parse("crosspost_message.json", fixture.clone());
+    assert_eq!(parsed.webhook_id, Some(Snowflake(1_569_950_000_000_000_801)));
+
+    let mut absent = fixture.clone();
+    absent.as_object_mut().expect("object").remove("webhook_id");
+    let parsed: Message = parse("message without webhook_id", absent);
+    assert_eq!(parsed.webhook_id, None);
+    assert!(serde_json::to_value(&parsed).unwrap().get("webhook_id").is_none());
+
+    let mut null = fixture;
+    null["webhook_id"] = Value::Null;
+    let parsed: Message = parse("message with null webhook_id", null);
+    assert_eq!(parsed.webhook_id, None);
+}
+
 fn roundtrip<T: DeserializeOwned + Serialize>(name: &str) {
     let model: T = parse(name, fixture(name));
     let actual = serde_json::to_value(&model).unwrap();
@@ -1689,6 +1752,127 @@ fn register_request_debug_hides_the_password_and_the_email() {
     assert!(!debug.contains("1990"), "{debug}");
     let ok: RegisterResponse = parse("register_ok.json", fixture("register_ok.json"));
     assert!(!format!("{ok:?}").contains("REGISTER"));
+}
+
+#[test]
+fn identify_types_hide_the_address_the_tickets_and_the_code_in_debug() {
+    let request: IdentifyRequest = parse("identify_request.json", fixture("identify_request.json"));
+    assert!(!format!("{request:?}").contains("ada@example.com"));
+    let by_login = IdentifyRequest {
+        email: None,
+        login: request.email.clone(),
+    };
+    assert!(by_login.login.is_some());
+    assert!(!format!("{by_login:?}").contains("ada@example.com"));
+    let answer: IdentifyResponse = parse("identify_new.json", fixture("identify_new.json"));
+    let send = EmailCodeSendRequest {
+        ticket: answer.ticket.clone(),
+    };
+    let verify: EmailCodeVerifyRequest = parse(
+        "email_code_verify_request.json",
+        fixture("email_code_verify_request.json"),
+    );
+    for debug in [
+        format!("{answer:?}"),
+        format!("{send:?}"),
+        format!("{verify:?}"),
+    ] {
+        assert!(!debug.contains("fixture-identify-ticket"), "{debug}");
+        assert!(!debug.contains("123456"), "{debug}");
+    }
+    let challenge: LoginResponse = parse("login_mfa.json", fixture("login_mfa.json"));
+    let debug = format!("{challenge:?}");
+    assert!(!debug.contains("fixture-mfa-ticket-0001"), "{debug}");
+    assert!(debug.contains("totp"), "{debug}");
+}
+
+#[test]
+fn identify_answers_tolerate_values_of_a_newer_server() {
+    let odd: IdentifyResponse = serde_json::from_value(json!({
+        "ticket": "t",
+        "account": "suspended",
+        "sign_in_method": "carrier_pigeon",
+        "registration": {
+            "mode": "lottery",
+            "consent_required": false,
+            "requires_password": false,
+        },
+    }))
+    .expect("unknown values are not an error");
+    assert_eq!(odd.account, IdentifiedAccount::Unknown);
+    assert_eq!(odd.sign_in_method, Some(SignInMethod::Unknown));
+    assert_eq!(
+        odd.registration.expect("registration").mode,
+        IdentifiedRegistrationMode::Unknown
+    );
+    let mut sent = fixture("email_code_sent.json");
+    sent["purpose"] = json!("step_up");
+    let sent: EmailCodeSendResponse = parse("email_code_sent.json", sent);
+    assert_eq!(sent.purpose, EmailCodePurpose::Unknown);
+}
+
+#[test]
+fn email_code_verify_response_picks_the_right_variant() {
+    let verify = |name: &str| parse::<EmailCodeVerifyResponse>(name, fixture(name));
+    assert!(matches!(
+        verify("login_ok.json"),
+        EmailCodeVerifyResponse::Login(answer) if matches!(*answer, LoginResponse::Ok(_))
+    ));
+    assert!(matches!(
+        verify("login_mfa.json"),
+        EmailCodeVerifyResponse::Login(answer)
+            if matches!(*answer, LoginResponse::Mfa { totp: true, .. })
+    ));
+    assert!(matches!(
+        verify("register_pending.json"),
+        EmailCodeVerifyResponse::PendingApproval {
+            registration_pending_approval: true,
+            ..
+        }
+    ));
+    for odd in [
+        json!({"code": "INVALID_SIGN_IN_CODE"}),
+        json!(null),
+        json!([]),
+    ] {
+        assert!(serde_json::from_value::<EmailCodeVerifyResponse>(odd).is_err());
+    }
+}
+
+#[test]
+fn email_code_verify_request_leaves_out_what_a_sign_in_does_not_send() {
+    let request = EmailCodeVerifyRequest {
+        ticket: "t".to_owned(),
+        code: "123456".to_owned(),
+        consent: None,
+        global_name: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({"ticket": "t", "code": "123456"})
+    );
+}
+
+/// Only an explicit `true` turns the identifier-first routes on.
+#[test]
+fn well_known_identifier_first_capabilities() {
+    let with = |features: Value| {
+        let mut value = fixture("well_known.json");
+        value["features"] = features;
+        let doc = parse::<WellKnown>("well_known.json", value);
+        (doc.identifier_first(), doc.email_codes())
+    };
+    assert_eq!(
+        with(json!({"identifier_first": true, "email_codes": true})),
+        (true, true)
+    );
+    assert_eq!(with(json!({"identifier_first": true})), (true, false));
+    assert_eq!(
+        with(json!({"identifier_first": "true", "email_codes": 1})),
+        (false, false)
+    );
+    assert_eq!(with(json!({})), (false, false));
+    assert_eq!(with(json!(null)), (false, false));
 }
 
 /// The community guidelines of "Create a community" (#604): `app_public.legal.guidelines_url`,

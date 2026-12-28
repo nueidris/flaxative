@@ -35,14 +35,14 @@
 //! [`LocalSettings::notifications_enabled`]: crate::LocalSettings::notifications_enabled
 
 use fluxer_proto::models::{MessageFlags, MessageNotifications};
-use fluxer_proto::{Channel, GatewayEvent, Message, MessageType, Snowflake, UserStatus};
+use fluxer_proto::{Channel, ChannelType, GatewayEvent, Message, MessageType, Snowflake, UserStatus};
 
 use crate::app::App;
 use crate::channels::Channels;
 use crate::chat::poll_summary;
 use crate::chat::threads::is_thread;
 use crate::client::{AccountKey, ClientView};
-use crate::effect::{Effect, Effects, Notification, WindowCommand};
+use crate::effect::{Effect, Effects, Notification, NotificationScope, WindowCommand};
 use crate::event::{CoreEvent, UserAction};
 use crate::media_urls::{
     AvatarSource, NOTIFICATION_ICON_SIZE, default_avatar_index, notification_avatar,
@@ -124,6 +124,7 @@ pub(crate) fn notification_for(
         body: body(app, message, channel.guild_id),
         channel_id: message.channel_id,
         message_id: message.id,
+        scope: Some(scope_for(channel)),
         icon: Some(icon(app, message, channel.guild_id)),
     })
 }
@@ -161,6 +162,17 @@ fn icon(app: &App, message: &Message, guild: Option<Snowflake>) -> AvatarSource 
     notification_avatar(endpoints, &message.author, member, NOTIFICATION_ICON_SIZE)
 }
 
+fn scope_for(channel: &Channel) -> NotificationScope {
+    match channel.r#type {
+        ChannelType::Dm | ChannelType::GroupDm | ChannelType::DmPersonalNotes => {
+            NotificationScope::DirectMessages
+        }
+        _ => channel
+            .guild_id
+            .map_or(NotificationScope::DirectMessages, NotificationScope::Guild),
+    }
+}
+
 /// A click on a notification (`NotificationsIpc.ts:175-183`): the window is raised
 /// (`Effect::Window(WindowCommand::Raise)`), then, while logged in, the events that go to
 /// the message, for [`App::apply`] to apply after this one: the channel's guild (or the DM
@@ -176,6 +188,7 @@ pub(crate) fn on_click(
     let CoreEvent::User(UserAction::NotificationClicked {
         channel_id,
         message_id,
+        scope,
     }) = event
     else {
         return Vec::new();
@@ -185,10 +198,15 @@ pub(crate) fn on_click(
         return Vec::new();
     }
     let mut follow_ups = Vec::new();
+    // Prefer the account's current record. A desktop toast lasts across READY, which can
+    // temporarily replace the private-channel cache. In that case the toast's original
+    // scope still distinguishes a DM from an unknown channel.
     let guild = channels
         .by_id
         .get(channel_id)
-        .map(|channel| channel.guild_id);
+        .map(scope_for)
+        .or(*scope)
+        .map(NotificationScope::guild);
     let guild_changes = guild.is_some_and(|guild| ui.selected_guild != guild);
     if let Some(guild) = guild.filter(|_| guild_changes) {
         follow_ups.push(UserAction::SelectGuild(guild));

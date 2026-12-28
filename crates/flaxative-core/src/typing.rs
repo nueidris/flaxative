@@ -164,7 +164,7 @@ pub fn composer_typing(
     if is_reaction_shorthand(value)
         || is_emoji_reaction_shorthand(value)
         || value.starts_with('/')
-        || is_replace_command(content)
+        || crate::chat::composer::is_replace_command(value)
     {
         return TypingDecision::None;
     }
@@ -201,23 +201,6 @@ fn is_emoji_reaction_shorthand(value: &str) -> bool {
     let rest = rest.strip_suffix(':').unwrap_or(rest);
     rest.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '~' | '-'))
-}
-
-/// `isReplaceCommand`, `/^s\/(.+?)\/(.*?)(?:\/(g)?)?$/`
-/// (`feat/messaging/utils/ReplaceCommandUtils.ts:5,48`): `s/`, at least one character, a
-/// `/`, then anything, all on one line.
-pub(crate) fn is_replace_command(content: &str) -> bool {
-    let Some(rest) = content.strip_prefix("s/") else {
-        return false;
-    };
-    if content
-        .chars()
-        .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-    {
-        return false;
-    }
-    let mut chars = rest.chars();
-    chars.next().is_some() && chars.as_str().contains('/')
 }
 
 /// The draft echo race of #400 (Daily use 22b): a composer whose view has not caught up

@@ -1574,7 +1574,8 @@ fn fallback_cover_then_icon_then_glyph() {
         let pixels = harness.draw(&frame, Point::ORIGIN, "game_icon_tile");
         (pixel(&pixels, 3, 20), pixel(&pixels, 32, 60))
     };
-    let loaded = |url: &Url, picture: image::RgbaImage| ImageMessage::Loaded {
+    let loaded = |images: &Images, url: &Url, picture: image::RgbaImage| ImageMessage::Loaded {
+        load_id: images.loading_id(url).expect("load in flight"),
         url: url.clone(),
         result: Ok(Picture::Still(Handle::from_rgba(
             picture.width(),
@@ -1601,6 +1602,7 @@ fn fallback_cover_then_icon_then_glyph() {
         close(tile_at(&images, &slot).0, tertiary, "loading");
         // The cover fails: the icon is wanted too, and drawn once it arrives.
         images.update(ImageMessage::Loaded {
+            load_id: images.loading_id(&cover).expect("load in flight"),
             url: cover.clone(),
             result: Err(refusal.clone()),
         });
@@ -1615,7 +1617,7 @@ fn fallback_cover_then_icon_then_glyph() {
             "the icon not there yet",
         );
         let _ = media::request_game_icons(&mut images, std::slice::from_ref(&icon));
-        images.update(loaded(&icon, quest_picture()));
+        images.update(loaded(&images, &icon, quest_picture()));
         assert_eq!(slot.shown(|url| images.state(url)), Some(&icon));
         let (left, bottom) = tile_at(&images, &slot);
         close(left, QUEST_BLUE, "the icon after the cover failed");
@@ -1624,6 +1626,7 @@ fn fallback_cover_then_icon_then_glyph() {
         images.forget(&icon);
         let _ = media::request_game_icons(&mut images, std::slice::from_ref(&icon));
         images.update(ImageMessage::Loaded {
+            load_id: images.loading_id(&icon).expect("load in flight"),
             url: icon.clone(),
             result: Err(ImageError("HTTP 404".to_owned())),
         });
@@ -1641,11 +1644,12 @@ fn fallback_cover_then_icon_then_glyph() {
     images.forget(&icon);
     let _ = media::request_game_icons(&mut images, std::slice::from_ref(&cover));
     images.update(ImageMessage::Loaded {
+        load_id: images.loading_id(&cover).expect("load in flight"),
         url: cover.clone(),
         result: Err(ImageError("HTTP 500".to_owned())),
     });
     let _ = media::request_game_icons(&mut images, std::slice::from_ref(&icon));
-    images.update(loaded(&icon, quest_picture()));
+    images.update(loaded(&images, &icon, quest_picture()));
     *now.lock().expect("clock") += Duration::from_secs(60);
     let before = loader.asked().len();
     let wanted: Vec<Url> = slot
@@ -1666,7 +1670,7 @@ fn fallback_cover_then_icon_then_glyph() {
         QUEST_BLUE,
         "the icon during the retry",
     );
-    images.update(loaded(&cover, cover_picture()));
+    images.update(loaded(&images, &cover, cover_picture()));
     assert_eq!(slot.shown(|url| images.state(url)), Some(&cover));
     assert!(
         is_dark_cover_blue(tile_at(&images, &slot).1),

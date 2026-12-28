@@ -335,6 +335,84 @@ fn device_dropdown_lists_devices_and_marks_default() {
     assert_eq!(unplugged.selected, DeviceId::system_default());
 }
 
+#[test]
+fn missing_microphone_notice_follows_the_effective_selector() {
+    let mut app = app();
+    let usb = DeviceId("private-test-usb-id".to_owned());
+    let notice = |label: &str| {
+        format!(
+            "The selected microphone is unavailable. The input selection is {label}; your saved choice is kept."
+        )
+    };
+
+    // Before enumeration the store cannot know whether the saved choice is missing.
+    assert_eq!(page(&app).devices.input_fallback_notice, None);
+    act(&mut app, VoiceMessage::InputDevice(usb.clone()));
+    let unresolved = page(&app).devices;
+    assert_eq!(unresolved.input.selected, usb);
+    assert_eq!(unresolved.input_fallback_notice, None);
+
+    // A reported empty list is different from an unresolved one.
+    app.apply(CoreEvent::Audio(AudioEvent::Devices(
+        AudioDevices::default(),
+    )));
+    let missing = page(&app).devices;
+    assert_eq!(missing.input.selected, DeviceId::system_default());
+    let generic = notice(&default_label(DefaultPlatform::current(), None));
+    assert_eq!(missing.input_fallback_notice.as_deref(), Some(generic.as_str()));
+    assert_eq!(app.machine.voice.settings.input_device, usb);
+
+    // The notice uses the same friendly default label as the dropdown, never the
+    // saved raw device ID. It describes selection, not a successful hardware open.
+    let built_in = device("private-test-default-id", "Built-in Microphone", true);
+    let alternate = device(&usb.0, "USB microphone", false);
+    app.apply(CoreEvent::Audio(AudioEvent::Devices(AudioDevices {
+        inputs: vec![built_in.clone()],
+        outputs: Vec::new(),
+    })));
+    let missing = page(&app).devices;
+    let expected = notice(&default_label(
+        DefaultPlatform::current(),
+        Some("Built-in Microphone"),
+    ));
+    let shown = missing.input_fallback_notice.as_deref().expect("missing selection notice");
+    assert_eq!(shown, expected.as_str());
+    assert!(!shown.contains(usb.0.as_str()));
+    assert!(!shown.contains(built_in.id.0.as_str()));
+    assert_eq!(app.machine.voice.settings.input_device, usb);
+    let mut harness = Harness::new();
+    let mut frame = harness.frame(voice_video::devices::view(&missing));
+    let placed = harness.placed(&mut frame);
+    assert!(placed.iter().any(|(text, _)| text == &expected));
+
+    // Reappearing exact saved input hides the notice without rewriting preferences.
+    app.apply(CoreEvent::Audio(AudioEvent::Devices(AudioDevices {
+        inputs: vec![built_in.clone(), alternate],
+        outputs: Vec::new(),
+    })));
+    let returned = page(&app).devices;
+    assert_eq!(returned.input.selected, usb);
+    assert_eq!(returned.input_fallback_notice, None);
+    assert_eq!(app.machine.voice.settings.input_device, usb);
+
+    // Intentionally selecting the system default has no missing-choice notice.
+    act(
+        &mut app,
+        VoiceMessage::InputDevice(DeviceId::system_default()),
+    );
+    app.apply(CoreEvent::Audio(AudioEvent::Devices(AudioDevices {
+        inputs: vec![built_in],
+        outputs: Vec::new(),
+    })));
+    let chosen_default = page(&app).devices;
+    assert_eq!(chosen_default.input.selected, DeviceId::system_default());
+    assert_eq!(chosen_default.input_fallback_notice, None);
+    assert_eq!(
+        app.machine.voice.settings.input_device,
+        DeviceId::system_default()
+    );
+}
+
 /// #933, #1000: "Sounds and streams output device", under the output device, "Same as
 /// output device" by default and then the output dropdown's options.
 #[test]
